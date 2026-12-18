@@ -25,6 +25,8 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import threading
+import time
 import uuid
 from typing import Iterable
 
@@ -71,14 +73,26 @@ AP_METRIC_FIELDS = (
     "client_count",
     "band_2g_clients",
     "band_5g_clients",
+    "band_6g_clients",
     "channel_util_2g",
     "channel_util_5g",
+    "channel_util_6g",
     "noise_2g",
     "noise_5g",
+    "noise_6g",
     "tx_power_2g",
     "tx_power_5g",
+    "tx_power_6g",
 )
 _AP_METRIC_NAME = "netguard_ap_{field}".format
+
+CLOUD_METRIC_FIELDS = (
+    "in_octets",
+    "out_octets",
+    "tunnel_up_count",
+    "tunnel_total_count",
+)
+_CLOUD_METRIC_NAME = "netguard_cloud_{field}".format
 
 INTERFACE_METRIC_FIELDS = (
     "octets_total",
@@ -98,13 +112,41 @@ _INTERFACE_METRIC_NAME = "netguard_interface_{field}".format
 _LATEST_LOOKBACK = "45d"
 
 _client: httpx.Client | None = None
+_client_lock = threading.Lock()
+_VM_COOLDOWN_SECONDS = 5.0
+_vm_down_until: float = 0.0
+
+
+def reset_client_state() -> None:
+    """Clear pooled client and circuit-breaker cooldown (used in tests)."""
+    global _client, _vm_down_until
+    with _client_lock:
+        _client = None
+        _vm_down_until = 0.0
+
+
+def _trip_vm_cooldown(exc: Exception) -> None:
+    global _vm_down_until
+    _vm_down_until = time.monotonic() + _VM_COOLDOWN_SECONDS
+    logger.warning(
+        "vm_client: VictoriaMetrics unreachable (%s); failing open for %.0fs",
+        exc,
+        _VM_COOLDOWN_SECONDS,
+    )
 
 
 def _get_client() -> httpx.Client:
     global _client
-    if _client is None:
-        _client = httpx.Client(base_url=settings.VICTORIAMETRICS_URL, timeout=10.0)
-    return _client
+    if _client is not None:
+        return _client
+    with _client_lock:
+        if _client is None:
+            _client = httpx.Client(
+                base_url=settings.VICTORIAMETRICS_URL,
+                timeout=httpx.Timeout(timeout=5.0, connect=1.5, read=5.0, write=3.0, pool=1.5),
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
+            )
+        return _client
 
 
 def _to_ms(ts: datetime.datetime) -> int:
@@ -130,7 +172,7 @@ def _write_samples(samples: Iterable[tuple[str, dict[str, str], float, datetime.
     event_bus.publish_event and notification_service.
     """
     samples = list(samples)
-    if not samples:
+    if not samples or time.monotonic() < _vm_down_until:
         return
     lines = []
     for metric_name, labels, value, timestamp in samples:
@@ -142,6 +184,8 @@ def _write_samples(samples: Iterable[tuple[str, dict[str, str], float, datetime.
             "/api/v1/import", content=body, headers={"Content-Type": "application/x-ndjson"}
         )
         resp.raise_for_status()
+    except (httpx.ConnectError, httpx.TimeoutException) as exc:
+        _trip_vm_cooldown(exc)
     except Exception:  # noqa: BLE001 - writes must never break the caller
         logger.warning("vm_client: write of %d sample(s) failed", len(lines), exc_info=True)
 
@@ -149,7 +193,7 @@ def _write_samples(samples: Iterable[tuple[str, dict[str, str], float, datetime.
 def write_device_poll(device_id: uuid.UUID, hostname: str, timestamp: datetime.datetime, values: dict) -> None:
     """One device-level poll's worth of gauges + info metrics, all stamped
     with the same timestamp so metric_history can zip per-field range
-    queries back into single rows."""
+    queries back into single rows. Also mirrors latest snapshot into Redis."""
     labels = {"device_id": str(device_id), "hostname": hostname}
     samples = []
     for field in DEVICE_METRIC_FIELDS:
@@ -160,6 +204,38 @@ def write_device_poll(device_id: uuid.UUID, hostname: str, timestamp: datetime.d
         value = values.get(field)
         if value is not None:
             samples.append((metric_name, {**labels, "value": str(value)}, 1.0, timestamp))
+    _write_samples(samples)
+
+    try:
+        from app.services import redis_cache
+
+        ts_utc = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=datetime.timezone.utc)
+        snapshot = {
+            "device_id": device_id,
+            "hostname": hostname,
+            "polled_at": ts_utc,
+            "id": uuid.uuid5(uuid.NAMESPACE_URL, f"netguard-metric:{device_id}:{int(ts_utc.timestamp() * 1000)}"),
+            **{k: v for k, v in values.items() if k in DEVICE_METRIC_FIELDS or k in DEVICE_INFO_FIELDS},
+        }
+        redis_cache.cache_latest_device_metric(device_id, snapshot)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def write_cloud_poll(
+    device_id: uuid.UUID,
+    hostname: str,
+    provider: str,
+    timestamp: datetime.datetime,
+    values: dict,
+) -> None:
+    """Write cloud/AWS network resource time-series gauges (traffic + VPN tunnels)."""
+    labels = {"device_id": str(device_id), "hostname": hostname, "cloud_provider": provider}
+    samples = []
+    for field in CLOUD_METRIC_FIELDS:
+        value = values.get(field)
+        if value is not None:
+            samples.append((_CLOUD_METRIC_NAME(field=field), labels, float(value), timestamp))
     _write_samples(samples)
 
 
@@ -224,16 +300,23 @@ def write_ap_polls(
 # Reads
 # ---------------------------------------------------------------------------
 def _instant_query(promql: str) -> list[dict]:
+    if time.monotonic() < _vm_down_until:
+        return []
     try:
         resp = _get_client().get("/api/v1/query", params={"query": promql})
         resp.raise_for_status()
         return resp.json().get("data", {}).get("result", [])
+    except (httpx.ConnectError, httpx.TimeoutException) as exc:
+        _trip_vm_cooldown(exc)
+        return []
     except Exception:  # noqa: BLE001 - a query failure should read as "no data", not crash the page
         logger.warning("vm_client: instant query failed: %s", promql, exc_info=True)
         return []
 
 
 def _range_query(promql: str, start: datetime.datetime, end: datetime.datetime, step_seconds: int) -> list[dict]:
+    if time.monotonic() < _vm_down_until:
+        return []
     try:
         resp = _get_client().get(
             "/api/v1/query_range",
@@ -246,6 +329,9 @@ def _range_query(promql: str, start: datetime.datetime, end: datetime.datetime, 
         )
         resp.raise_for_status()
         return resp.json().get("data", {}).get("result", [])
+    except (httpx.ConnectError, httpx.TimeoutException) as exc:
+        _trip_vm_cooldown(exc)
+        return []
     except Exception:  # noqa: BLE001
         logger.warning("vm_client: range query failed: %s", promql, exc_info=True)
         return []
@@ -264,18 +350,22 @@ def _cast_int_fields(row: dict, int_fields: set[str]) -> None:
 def latest_device_metrics(device_id: uuid.UUID) -> dict | None:
     """Most recent value of every device-level gauge + info field for one
     device, merged into a single dict keyed by field name (mirrors the old
-    DeviceMetric row's columns). Returns None if nothing has ever been
-    written for this device."""
+    DeviceMetric row's columns). Checks Redis fast-path before VictoriaMetrics."""
+    try:
+        from app.services import redis_cache
+
+        cached = redis_cache.get_cached_device_metric(device_id)
+        if cached is not None:
+            return cached
+    except Exception:  # noqa: BLE001
+        pass
+
     promql = f'last_over_time({{__name__=~"netguard_device_.*",device_id="{_label_escape(str(device_id))}"}}[{_LATEST_LOOKBACK}])'
     results = _instant_query(promql)
     if not results:
         return None
 
     row: dict = {"device_id": device_id, "polled_at": None}
-    # Per-field timestamp of whatever's currently in `row[field]`, so a
-    # later series in the response never overwrites an already-newer
-    # value for that same field -- see field_ts's docstring note below
-    # for why this matters specifically for the info fields.
     field_ts: dict[str, datetime.datetime] = {}
     latest_ts = None
     for series in results:
@@ -298,18 +388,6 @@ def latest_device_metrics(device_id: uuid.UUID) -> dict | None:
                     break
         if matched_field is None:
             continue
-        # Info fields (fan_status/power_supply_status/health_color) are
-        # written as a constant-1 sample with the *value itself* as a
-        # label (see DEVICE_INFO_FIELDS's comment) -- every time the
-        # value changes, that's a brand new, distinct Prometheus series,
-        # and the old one doesn't vanish; it keeps satisfying
-        # last_over_time() for the rest of _LATEST_LOOKBACK. Without this
-        # per-field freshness check, whichever stale series happened to
-        # land last in this (arbitrarily ordered) API response would
-        # silently win -- e.g. a device that was briefly "red" hours ago
-        # and is "green" right now could still read back as "red"
-        # depending on response ordering. Plain gauges only ever have one
-        # live series per device, so this check is a no-op for them.
         if matched_field in field_ts and field_ts[matched_field] >= ts_dt:
             continue
         field_ts[matched_field] = ts_dt
@@ -317,6 +395,12 @@ def latest_device_metrics(device_id: uuid.UUID) -> dict | None:
     row["polled_at"] = latest_ts or datetime.datetime.now(datetime.timezone.utc)
     _cast_int_fields(row, DEVICE_INT_FIELDS)
     row["id"] = uuid.uuid5(uuid.NAMESPACE_URL, f"netguard-metric:{device_id}:{int(row['polled_at'].timestamp() * 1000)}")
+    try:
+        from app.services import redis_cache
+
+        redis_cache.cache_latest_device_metric(device_id, row)
+    except Exception:  # noqa: BLE001
+        pass
     return row
 
 
@@ -426,6 +510,62 @@ def fleet_metric_history_hourly(field: str, start: datetime.datetime, end: datet
     for series in _range_query(promql, start, end, step_seconds=3600):
         for ts, value_str in series.get("values", []):
             out.append({"timestamp": _from_ms(float(ts) * 1000), "value": float(value_str)})
+    return out
+
+
+def fleet_latest_interface_metrics() -> dict[uuid.UUID, list[dict]]:
+    """Latest reading per (device_id, if_index) across the whole fleet in a
+    single PromQL query. Used by the campus choke-point monitor so evaluating
+    hundreds of switches never falls back to N per-device TSDB round-trips.
+    """
+    promql = f'last_over_time({{__name__=~"netguard_interface_.*"}}[{_LATEST_LOOKBACK}])'
+    by_device: dict[uuid.UUID, dict[str, dict]] = {}
+    field_ts: dict[tuple[uuid.UUID, str, str], datetime.datetime] = {}
+
+    for series in _instant_query(promql):
+        labels = series["metric"]
+        dev_id_str = labels.get("device_id")
+        if_index = labels.get("if_index")
+        if not dev_id_str or not if_index:
+            continue
+        try:
+            dev_id = uuid.UUID(dev_id_str)
+        except ValueError:
+            continue
+
+        dev_ifaces = by_device.setdefault(dev_id, {})
+        row = dev_ifaces.setdefault(
+            if_index,
+            {
+                "if_index": if_index,
+                "if_descr": labels.get("if_descr", f"if{if_index}"),
+                "polled_at": None,
+            },
+        )
+        name = labels.get("__name__", "")
+        ts, value_str = series["value"]
+        ts_dt = _from_ms(float(ts) * 1000)
+        if row["polled_at"] is None or ts_dt > row["polled_at"]:
+            row["polled_at"] = ts_dt
+            if labels.get("if_descr"):
+                row["if_descr"] = labels["if_descr"]
+
+        for field in INTERFACE_METRIC_FIELDS:
+            if name == _INTERFACE_METRIC_NAME(field=field):
+                key = (dev_id, if_index, field)
+                if key in field_ts and field_ts[key] >= ts_dt:
+                    break
+                field_ts[key] = ts_dt
+                row[field] = float(value_str)
+                break
+
+    out: dict[uuid.UUID, list[dict]] = {}
+    for dev_id, ifaces_map in by_device.items():
+        rows = list(ifaces_map.values())
+        for row in rows:
+            _cast_int_fields(row, INTERFACE_INT_FIELDS)
+        rows.sort(key=lambda r: r["if_descr"])
+        out[dev_id] = rows
     return out
 
 
@@ -542,10 +682,59 @@ def interface_metric_history(
     return rows
 
 
+def batch_device_sparklines(
+    device_ids: list[uuid.UUID],
+    field: str,
+    start: datetime.datetime,
+    end: datetime.datetime,
+    step_seconds: int,
+    max_points: int = 20,
+) -> dict[uuid.UUID, list[float]]:
+    """Fetch one metric sparkline across many devices in a SINGLE VictoriaMetrics
+    regex PromQL range query instead of N per-device round trips."""
+    if not device_ids or field not in DEVICE_METRIC_FIELDS:
+        return {}
+    id_regex = "|".join(_label_escape(str(d)) for d in device_ids)
+    promql = f'{_DEVICE_METRIC_NAME(field=field)}{{device_id=~"{id_regex}"}}'
+    out: dict[uuid.UUID, list[float]] = {d: [] for d in device_ids}
+    for series in _range_query(promql, start, end, step_seconds):
+        dev_str = (series.get("metric") or {}).get("device_id")
+        if not dev_str:
+            continue
+        try:
+            dev_uuid = uuid.UUID(dev_str)
+        except ValueError:
+            continue
+        vals = [float(v) for _, v in series.get("values", []) if v is not None]
+        out[dev_uuid] = vals[-max_points:]
+    return out
+
+
+def cloud_metric_history(
+    device_id: uuid.UUID, start: datetime.datetime, end: datetime.datetime, step_seconds: int
+) -> list[dict]:
+    """Time-series history of AWS / cloud metrics (traffic + tunnel counts)."""
+    rows_by_ts: dict[int, dict] = {}
+    for field in CLOUD_METRIC_FIELDS:
+        promql = f'{_CLOUD_METRIC_NAME(field=field)}{{device_id="{_label_escape(str(device_id))}"}}'
+        for series in _range_query(promql, start, end, step_seconds):
+            for ts, value_str in series.get("values", []):
+                ts_ms = int(float(ts) * 1000)
+                row = rows_by_ts.setdefault(ts_ms, {"device_id": device_id, "polled_at": _from_ms(ts_ms)})
+                row[field] = float(value_str)
+    return [rows_by_ts[ts_ms] for ts_ms in sorted(rows_by_ts)]
+
+
 def delete_device_series(device_id: uuid.UUID) -> None:
-    """Deletes every stored series for a device (device-level + interface)
+    """Deletes every stored series for a device (device-level + interface + Redis)
     -- called when a device is removed, mirroring the old
     `db.query(DeviceMetric).filter(...).delete()` cleanup."""
+    try:
+        from app.services import redis_cache
+
+        redis_cache.invalidate_device_metric(device_id)
+    except Exception:  # noqa: BLE001
+        pass
     match = f'{{device_id="{_label_escape(str(device_id))}"}}'
     try:
         resp = _get_client().post("/api/v1/admin/tsdb/delete_series", params={"match[]": match})

@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
-from app.services import audit_service, notification_service
+from app.services import audit_service, notification_service, redis_cache
 
 
 def revoke_all_sessions(
@@ -46,6 +46,8 @@ def revoke_all_sessions(
         record.revoked = True
     if count:
         db.commit()
+        for record in records:
+            redis_cache.mark_session_revoked(str(record.id))
 
     detail = f"{target_user.email}: {count} active session(s) revoked"
     if reason:

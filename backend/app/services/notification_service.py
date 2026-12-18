@@ -706,3 +706,23 @@ def notify(
 
     # Remote syslog collectors (Splunk, Graylog, rsyslog, SIEM, ...)
     _fan_out_syslog(event, message, severity)
+
+    # AWS EventBridge & SNS fan-out (best-effort, active only when configured)
+    try:
+        from app.services import aws_service
+
+        aws_service.publish_eventbridge_alert(
+            event_type,
+            {
+                "event": event,
+                "message": message,
+                "severity": severity,
+                "device_hostname": device_hostname,
+                "change_request_id": str(change_request_id) if change_request_id else None,
+                "deployment_id": str(deployment_id) if deployment_id else None,
+                "alert_id": alert_id_str,
+            },
+        )
+        aws_service.publish_sns_alert(f"[NetGuard {severity.upper()}] {event}", message)
+    except Exception:
+        logger.warning("Failed to fan out AWS EventBridge/SNS notification", exc_info=True)

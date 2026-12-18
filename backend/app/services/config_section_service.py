@@ -63,9 +63,65 @@ class ConfigSection:
         return "\n".join(self.lines)
 
 
-def _is_junos_style(config_text: str) -> bool:
+def _is_junos_set_style(config_text: str) -> bool:
     sample = config_text.splitlines()[:50]
     return any(line.strip().startswith("set ") for line in sample)
+
+
+_JUNOS_CURLY_KINDS = {
+    "interfaces": "Interface",
+    "vlans": "VLAN",
+    "firewall": "ACL",
+    "protocols": "Routing process",
+    "routing-options": "Routing process",
+    "routing-instances": "Routing process",
+    "policy-options": "Route-map",
+    "security": "Security",
+    "system": "System",
+}
+
+
+def _is_junos_curly_style(config_text: str) -> bool:
+    for line in config_text.splitlines()[:80]:
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("/*"):
+            continue
+        if s.endswith("{") and s.split()[0] in _JUNOS_CURLY_KINDS:
+            return True
+    return False
+
+
+def _parse_junos_curly_style(config_text: str) -> list[ConfigSection]:
+    lines = config_text.splitlines()
+    sections: list[ConfigSection] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped and not lines[i][0].isspace() and stripped.endswith("{"):
+            stanza = stripped.split()[0]
+            kind = _JUNOS_CURLY_KINDS.get(stanza)
+            if kind:
+                start = i
+                depth = stripped.count("{") - stripped.count("}")
+                j = i + 1
+                while j < n and depth > 0:
+                    depth += lines[j].count("{") - lines[j].count("}")
+                    j += 1
+                sections.append(
+                    ConfigSection(
+                        key=f"{kind}:{stanza}",
+                        kind=kind,
+                        name=stanza,
+                        start_line=start,
+                        end_line=j,
+                        lines=lines[start:j],
+                    )
+                )
+                i = j
+                continue
+        i += 1
+    return sections
 
 
 def _parse_ios_style(config_text: str) -> list[ConfigSection]:
@@ -150,8 +206,10 @@ def list_sections(config_text: str) -> list[ConfigSection]:
     list in the UI."""
     if not config_text:
         return []
-    if _is_junos_style(config_text):
+    if _is_junos_set_style(config_text):
         return _parse_junos_style(config_text)
+    if _is_junos_curly_style(config_text):
+        return _parse_junos_curly_style(config_text)
     return _parse_ios_style(config_text)
 
 

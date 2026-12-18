@@ -5,7 +5,21 @@ import { useAuth } from "../lib/auth";
 import { useConfirm } from "../lib/confirm";
 
 const DEVICE_ROLES = ["", "core", "distribution", "access", "edge"];
-const VENDORS = ["", "cisco", "juniper", "arista"];
+const VENDORS = [
+  "",
+  "cisco",
+  "juniper",
+  "arista",
+  "aruba",
+  "meraki",
+  "mist",
+  "fortinet",
+  "paloalto",
+  "ubiquiti",
+  "tplink",
+  "aws",
+  "linux",
+];
 
 const emptyForm = {
   name: "",

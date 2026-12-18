@@ -11,14 +11,25 @@ logic itself.
 from __future__ import annotations
 
 import logging
+import time
 
 from sqlalchemy.orm import Session
 
 from app.models.device import Device
 from app.schemas.device_job import DeviceJobRequest, DeviceJobResult, DeviceOperation
-from app.services import protocol_manager
+from app.services import protocol_manager, redis_cache
 
 logger = logging.getLogger("netguard.device_gateway.executor")
+
+
+def _acquire_device_exec_lock(lock_name: str, wait_seconds: float = 8.0) -> bool:
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        if redis_cache.acquire_inflight_lock(lock_name, ttl_seconds=120):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResult:
@@ -26,11 +37,7 @@ def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResu
 
     if job.operation == DeviceOperation.SNMP_POLL:
         # SNMP polling doesn't go through ProtocolManager (SSH/NETCONF/
-        # RESTCONF) at all -- it's app.services.metrics_service.poll_device,
-        # a separate SNMP-specific code path that returns a plain dict and
-        # writes directly to VictoriaMetrics + Device.last_snmp_poll_*,
-        # rather than a ProtocolResult. Handled here as a special case
-        # rather than forcing it through the pm.<method>() dispatch below.
+        # RESTCONF) at all -- it's app.services.metrics_service.poll_device.
         import json
 
         from app.services import credential_service, metrics_service
@@ -52,9 +59,18 @@ def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResu
                 executed_at=datetime.now(timezone.utc).isoformat(),
             )
 
-    pm = protocol_manager.ProtocolManager(db, device, operator=f"device-gateway:{job.requested_by}")
+    # Guard switch VTY lines & config-mode locks from overlapping CLI/NETCONF jobs
+    exec_lock = f"device:exec:{device.id}"
+    if not _acquire_device_exec_lock(exec_lock):
+        return DeviceJobResult(
+            job_id=job.job_id,
+            success=False,
+            error=f"Device '{device.hostname}' is busy executing another control operation; retry shortly",
+            executed_at=datetime.now(timezone.utc).isoformat(),
+        )
 
     try:
+        pm = protocol_manager.ProtocolManager(db, device, operator=f"device-gateway:{job.requested_by}")
         if job.operation == DeviceOperation.GET_RUNNING_CONFIG:
             result = pm.get_running_config()
         elif job.operation == DeviceOperation.GET_STARTUP_CONFIG:
@@ -63,15 +79,6 @@ def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResu
             config_text = job.params.get("config_text", "")
             result = pm.deploy_config(config_text) if hasattr(pm, "deploy_config") else None
         elif job.operation == DeviceOperation.ROLLBACK_CONFIG:
-            # NOTE: this used to call pm.rollback(snapshot_id), a method
-            # that doesn't exist on ProtocolManager -- ProtocolManager
-            # only has restore_config(config_text). That meant every
-            # ROLLBACK_CONFIG job silently no-opped into the "operation
-            # not available on protocol_manager in this build" branch
-            # below, regardless of what the caller sent. Callers now pass
-            # the already-resolved restore text (not a snapshot_id) --
-            # see app.services.pipeline_service's self-healing rollback
-            # call site, the only one migrated to this job so far.
             config_text = job.params.get("config_text", "")
             result = pm.restore_config(config_text) if hasattr(pm, "restore_config") else None
         elif job.operation == DeviceOperation.REBOOT:
@@ -119,3 +126,5 @@ def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResu
             error=f"execution error: {exc}",
             executed_at=datetime.now(timezone.utc).isoformat(),
         )
+    finally:
+        redis_cache.release_inflight_lock(exec_lock)

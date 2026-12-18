@@ -25,7 +25,7 @@ for history that pre-dates the check.
 """
 import sqlalchemy as sa
 
-from alembic import op
+from migration_helpers import add_column_if_missing, create_index_if_missing
 
 revision = "0120"
 down_revision = "0119"
@@ -34,11 +34,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column(
+    add_column_if_missing(
         "config_drifts",
         sa.Column("unattributed", sa.Boolean(), nullable=False, server_default=sa.false()),
     )
-    op.create_index("ix_config_drifts_unattributed", "config_drifts", ["unattributed"])
+    create_index_if_missing("ix_config_drifts_unattributed", "config_drifts", ["unattributed"])
 
 
 def downgrade() -> None:

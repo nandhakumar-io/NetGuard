@@ -1,46 +1,89 @@
+x-security-hardening: &security-hardening
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp
+
+x-backend-image: &backend-image
+  image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG:-local}
+  build:
+    context: ./backend
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+x-backend-app-env: &backend-app-env
+  DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
+  VICTORIAMETRICS_URL: http://victoriametrics:8428
+  SKIP_MIGRATIONS: "true"
+  AUTO_MIGRATE_ON_STARTUP: "false"
+
+x-worker-depends: &worker-depends
+  migrate:
+    condition: service_completed_successfully
+  pgbouncer:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  nats:
+    condition: service_healthy
+  victoriametrics:
+    condition: service_healthy
+
 services:
+  # ============================================================================
+  # Data, Pooling, Cache & Messaging Infrastructure
+  # ============================================================================
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
     ports:
-    - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-netguard}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       POSTGRES_DB: ${POSTGRES_DB:-netguard}
-      NETGUARD_APP_DB_PASSWORD: ${NETGUARD_APP_DB_PASSWORD:?NETGUARD_APP_DB_PASSWORD
-        must be set}
+      NETGUARD_APP_DB_PASSWORD: ${NETGUARD_APP_DB_PASSWORD:?NETGUARD_APP_DB_PASSWORD must be set}
     volumes:
-    - netguard_pgdata:/var/lib/postgresql/data
-    - ./docker/db-init:/docker-entrypoint-initdb.d:ro
+      - netguard_pgdata:/var/lib/postgresql/data
+      - ./docker/db-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test:
-      - CMD-SHELL
-      - pg_isready -U ${POSTGRES_USER:-netguard} -d ${POSTGRES_DB:-netguard}
+        - CMD-SHELL
+        - pg_isready -U ${POSTGRES_USER:-netguard} -d ${POSTGRES_DB:-netguard}
       interval: 5s
       timeout: 5s
       retries: 10
-    read_only: true
+    <<: *security-hardening
     tmpfs:
-    - /tmp
-    - /var/run/postgresql
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    networks:
-    - netguard-internal
+      - /tmp
+      - /var/run/postgresql
     cap_add:
-    - CHOWN
-    - FOWNER
-    - SETGID
-    - SETUID
-    - DAC_OVERRIDE
+      - CHOWN
+      - FOWNER
+      - SETGID
+      - SETUID
+      - DAC_OVERRIDE
+    networks:
+      - netguard-internal
+
   pgbouncer:
     image: edoburu/pgbouncer:v1.25.2-p0
     restart: unless-stopped
     ports:
-    - "6432:6432"
+      - "127.0.0.1:${PGBOUNCER_PORT:-6432}:6432"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -48,954 +91,632 @@ services:
       DB_PASSWORD: ${NETGUARD_APP_DB_PASSWORD}
       DB_NAME: ${POSTGRES_DB:-netguard}
       POOL_MODE: transaction
-      MAX_CLIENT_CONN: '500'
-      DEFAULT_POOL_SIZE: '25'
+      MAX_CLIENT_CONN: "1000"
+      DEFAULT_POOL_SIZE: "40"
       AUTH_TYPE: scram-sha-256
-      LISTEN_PORT: '6432'
+      LISTEN_PORT: "6432"
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6432"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     tmpfs:
-    - /tmp
-    - /var/run
+      - /tmp
+      - /var/run
     security_opt:
-    - no-new-privileges:true
+      - no-new-privileges:true
     cap_drop:
-    - ALL
-    networks:
-    - netguard-internal
+      - ALL
     cap_add:
-    - SETUID
-    - SETGID
-    - CHOWN
+      - SETUID
+      - SETGID
+      - CHOWN
+    networks:
+      - netguard-internal
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
-    - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
-      test:
-      - CMD
-      - redis-cli
-      - ping
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10
-    read_only: true
-    tmpfs:
-    - /tmp
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    networks:
-    - netguard-internal
+    <<: *security-hardening
     cap_add:
-    - SETUID
-    - SETGID
-    - CHOWN
+      - SETUID
+      - SETGID
+      - CHOWN
+    networks:
+      - netguard-internal
+
   nats:
     image: nats:2.10-alpine
     restart: unless-stopped
     ports:
-    - "4222:4222"
+      - "127.0.0.1:${NATS_PORT:-4222}:4222"
+    entrypoint: ["/bin/sh", "-c"]
     command:
-    - echo "IyBOQVRTIHNlcnZlciBjb25maWcgKFNlY3Rpb24gNSkuIFJlcGxhY2VzIHRoZSBwcmV2aW91cyB6ZXJvLWF1dGgKIyBgLWpzIC1zZCAvZGF0YSAtbSA4MjIyYCBjb21tYW5kIHdpdGg6CiMgICAtIGF1dGhlbnRpY2F0aW9uIChwZXItc2VydmljZSBhY2NvdW50cy9jcmVkZW50aWFscywgbm90IGEgc2hhcmVkIHRva2VuKQojICAgLSBzdWJqZWN0LWxldmVsIGF1dGhvcml6YXRpb24gKGVhY2ggYWNjb3VudCBjYW4gb25seSBwdWJsaXNoL3N1YnNjcmliZQojICAgICB3aGF0IHRoYXQgc2VydmljZSBhY3R1YWxseSBuZWVkcykKIyAgIC0gbW9uaXRvcmluZyByZXN0cmljdGVkIHRvIGxvb3BiYWNrICh3YXMgMC4wLjAuMDo4MjIyLCByZWFjaGFibGUgZnJvbQojICAgICB0aGUgd2hvbGUgZmxhdCBpbnRlcm5hbCBuZXR3b3JrKQojCiMgQWNjb3VudCBkZXNpZ24sIG1hdGNoaW5nIHdobyBhY3R1YWxseSBjb25uZWN0cyAoc2VlIGdyZXAgb2YKIyBgbmF0cy5jb25uZWN0KGAgYWNyb3NzIGJhY2tlbmQvIC0tIHRocmVlIGNhbGwgc2l0ZXM6IHRoZSBBUEkvd29ya2VycwojIHZpYSBkZXZpY2Vfam9iX3NlcnZpY2UucHkgKyBldmVudF9idXMucHksIGFuZCB0aGUgRGV2aWNlIEdhdGV3YXkpOgojCiMgICBBUFAgYWNjb3VudCAgIC0tIGFwaSArIGFsbCBDZWxlcnkgd29ya2VycyAoYmVhdC9wb2xsZXIvZGVwbG95ZXIvCiMgICAgICAgICAgICAgICAgICAgIGZpcm13YXJlL3dvcmtlci9ub3RpZmllci9jb2xsZWN0b3IpLiBUaGVzZSBhbGwgcnVuCiMgICAgICAgICAgICAgICAgICAgIHRoZSBzYW1lIHRydXN0ZWQgYXBwbGljYXRpb24gY29kZSBhbmQgc2hhcmUgdGhlCiMgICAgICAgICAgICAgICAgICAgIGV2ZW50X2J1cyBKZXRTdHJlYW0gc3RyZWFtLCBzbyBvbmUgYWNjb3VudCBmb3IgdGhpcwojICAgICAgICAgICAgICAgICAgICB0aWVyIGlzIGEgcmVhc29uYWJsZSBib3VuZGFyeSAtLSB0aGUgbWVhbmluZ2Z1bAojICAgICAgICAgICAgICAgICAgICB0cnVzdCBib3VuZGFyeSBpbiB0aGlzIHN5c3RlbSBpcyBhcHAtdGllciB2cy4KIyAgICAgICAgICAgICAgICAgICAgZGV2aWNlLWdhdGV3YXktdGllciwgbm90IHdvcmtlci12cy13b3JrZXIuCiMgICAgIC0gcHVibGlzaCAgam9icy5yZXF1ZXN0ICAgICAgICAgICAgICAoc3VibWl0IGEgZGV2aWNlIGpvYikKIyAgICAgLSBzdWJzY3JpYmUgam9icy5yZXN1bHQuPiAgICAgICAgICAgIChvbmx5IElUUyBPV04gam9iJ3MgcmVzdHJ1bHQ7CiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBzdWJqZWN0IGluY2x1ZGVzIGpvYl9pZCkKIyAgICAgLSBwdWJsaXNoICB0ZXJtaW5hbC5vcGVuICAgICAgICAgICAgIChvcGVuIGFuIGludGVyYWN0aXZlIHNlc3Npb24gLS0KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgc2VlIGFwcC5hcGkudGVybWluYWwgLwojICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBhcHAuc2NoZW1hcy50ZXJtaW5hbF9qb2IpCiMgICAgIC0gcHVibGlzaCAgdGVybWluYWwuc2Vzc2lvbi4qLmluICAgICAoYnJvd3NlciBrZXlzdHJva2VzIC0tIEFQSSBjYW4KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgb25seSBwdWJsaXNoIGlucHV0IGZvciBhCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNlc3Npb25faWQgaXQgaXRzZWxmIGNyZWF0ZWQsCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNpbmNlIHRoYXQgSUQgaXMgYW4KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgdW5ndWVzc2FibGUgdXVpZDQgaXQgY2hvc2UpCiMgICAgIC0gc3Vic2NyaWJlIHRlcm1pbmFsLnJlc3VsdC4+ICAgICAgICAob3duIHNlc3Npb24ncyBvcGVuIHJlc3VsdCkKIyAgICAgLSBzdWJzY3JpYmUgdGVybWluYWwuc2Vzc2lvbi4qLm91dCAgIChkZXZpY2Ugb3V0cHV0IGZvciBpdHMgb3duCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNlc3Npb25zKQojICAgICAtIHN1YnNjcmliZSB0ZXJtaW5hbC5zZXNzaW9uLiouY3RsICAgKHNlc3Npb24gbGlmZWN5Y2xlIHNpZ25hbHMpCiMgICAgIC0gcHVibGlzaC9zdWJzY3JpYmUgbmV0Z3VhcmQuPiAgICAgICAoZGFzaGJvYXJkL2FsZXJ0cy90b3BvbG9neS8KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgbm90aWZpY2F0aW9ucyBVSS1yZWZyZXNoIGV2ZW50cykKIyAgICAgLSAkSlMuQVBJLj4gICAgICAgICAgICAgICAgICAgICAgICAgIChKZXRTdHJlYW0gc3RyZWFtL2NvbnN1bWVyCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIG1hbmFnZW1lbnQgLS0gZXZlbnRfYnVzLnB5CiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIGxhemlseSBjcmVhdGVzIHRoZQojICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBORVRHVUFSRF9FVkVOVFMgc3RyZWFtKQojICAgICBEZWxpYmVyYXRlbHkgQ0FOTk9UIHB1Ymxpc2ggdGVybWluYWwuc2Vzc2lvbi4qLm91dCBvciAuY3RsLCBhbmQKIyAgICAgQ0FOTk9UIHB1Ymxpc2ggam9icy5yZXN1bHQuPiAtLSB0aG9zZSBhcmUgdGhlIEdhdGV3YXkncyBleGNsdXNpdmUKIyAgICAgb3V0cHV0czsgYSBjb21wcm9taXNlZCBBUEkgZm9yZ2luZyBhICJmYWtlIGRldmljZSBzYWlkIHRoaXMiIG91dHB1dAojICAgICBtZXNzYWdlIG9yIGEgZmFrZSBqb2Ivc2Vzc2lvbiByZXN1bHQgaXMgZXhhY3RseSB3aGF0IHN1YmplY3QtbGV2ZWwKIyAgICAgQUNMcyAobm90IGp1c3QgdGhlIEhNQUMgc2lnbmF0dXJlIG9uIHRoZSBqb2Ivc2Vzc2lvbi1vcGVuIGVudmVsb3BlKQojICAgICBleGlzdCB0byBydWxlIG91dCBhdCB0aGUgdHJhbnNwb3J0IGxheWVyLgojCiMgICBHQVRFV0FZIGFjY291bnQgLS0gZGV2aWNlLWdhdGV3YXkgb25seS4KIyAgICAgLSBzdWJzY3JpYmUgam9icy5yZXF1ZXN0CiMgICAgIC0gcHVibGlzaCAgam9icy5yZXN1bHQuPgojICAgICAtIHN1YnNjcmliZSB0ZXJtaW5hbC5vcGVuCiMgICAgIC0gc3Vic2NyaWJlIHRlcm1pbmFsLnNlc3Npb24uKi5pbiAgICAob25seSBhZnRlciB0aGUgR2F0ZXdheSBpdHNlbGYKIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgb3BlbmVkIHRoYXQgc2Vzc2lvbikKIyAgICAgLSBwdWJsaXNoICB0ZXJtaW5hbC5yZXN1bHQuPgojICAgICAtIHB1Ymxpc2ggIHRlcm1pbmFsLnNlc3Npb24uKi5vdXQKIyAgICAgLSBwdWJsaXNoICB0ZXJtaW5hbC5zZXNzaW9uLiouY3RsCiMgICAgIERlbGliZXJhdGVseSBDQU5OT1QgcHVibGlzaCBqb2JzLnJlcXVlc3QsIHRlcm1pbmFsLm9wZW4sIG9yCiMgICAgIHRlcm1pbmFsLnNlc3Npb24uKi5pbiwgYW5kIENBTk5PVCBzdWJzY3JpYmUgdG8gbmV0Z3VhcmQuPiAtLSBhCiMgICAgIGNvbXByb21pc2VkIEdhdGV3YXkgaGFzIG5vIHJlYXNvbiB0byBmb3JnZSBhIGpvYi9zZXNzaW9uIHJlcXVlc3QKIyAgICAgYmFjayB0byBpdHNlbGYsIGluamVjdCBmYWtlIGJyb3dzZXIga2V5c3Ryb2tlcywgb3IgcHVzaCBmYWtlCiMgICAgIGRhc2hib2FyZCBldmVudHMsIHNvIG5vbmUgb2YgdGhvc2UgcGVybWlzc2lvbnMgaXMgZ3JhbnRlZC4KIwojICAgQVVESVQgYWNjb3VudCAtLSByZXNlcnZlZCBmb3IgYSBmdXR1cmUgYXVkaXQtZXZlbnQgY29uc3VtZXIKIyAgICAgKFNlY3Rpb24gMTMpLiBTdWJzY3JpYmUtb25seSwgb24gYXVkaXQuKiAtLSBub3RoaW5nIHB1Ymxpc2hlcyB0aGVyZQojICAgICB5ZXQsIHNvIHRoaXMgaXMgaW5lcnQgdW50aWwgdGhhdCBjb25zdW1lciBleGlzdHMsIGJ1dCB0aGUgYWNjb3VudAojICAgICBhbmQgaXRzIHJlc3RyaWN0ZWQgcGVybWlzc2lvbiBzZXQgYXJlIGRlZmluZWQgbm93IHNvIHdpcmluZyBpdCB1cAojICAgICBsYXRlciBkb2Vzbid0IHJlcXVpcmUgYW5vdGhlciBOQVRTLWNvbmZpZyBjaGFuZ2UuCiMKIyAgIFNZUyBhY2NvdW50IC0tIHN5c3RlbSBhY2NvdW50LCB1c2VkIG9ubHkgZm9yIGBuYXRzLXNlcnZlcmAKIyAgICAgb3BlcmF0aW9uYWwgY29tbWFuZHMsIG5vdCBieSBhbnkgTmV0R3VhcmQgc2VydmljZS4KIwojIFBhc3N3b3JkcyBjb21lIGZyb20gZW52aXJvbm1lbnQgc3Vic3RpdHV0aW9uIGF0IGNvbnRhaW5lciBzdGFydCAoc2VlCiMgZG9ja2VyLWNvbXBvc2UueWFtbCdzIGBuYXRzYCBzZXJ2aWNlLCB3aGljaCB0ZW1wbGF0ZXMgdGhpcyBmaWxlIGJlZm9yZQojIGBuYXRzLXNlcnZlcmAgcmVhZHMgaXQpIC0tIG5vdGhpbmcgaGVyZSBpcyBhIGxpdGVyYWwgc2VjcmV0LgoKbGlzdGVuOiAwLjAuMC4wOjQyMjIKCmpldHN0cmVhbSB7CiAgc3RvcmVfZGlyOiAvZGF0YQp9CgojIE1vbml0b3JpbmcgZW5kcG9pbnQ6IGJpbmQgdG8gbG9jYWxob3N0IG9ubHkuIFRoZSBwcmV2aW91cyBjb25maWcKIyBleHBvc2VkIDo4MjIyIHRvIHRoZSB3aG9sZSBuZXRndWFyZC1pbnRlcm5hbCBuZXR3b3JrIHdpdGggbm8KIyByZXN0cmljdGlvbjsgbm90aGluZyBvdXRzaWRlIHRoaXMgY29udGFpbmVyIG5lZWRzIGl0LCBzbyBpdCdzIG5vCiMgbG9uZ2VyIHB1Ymxpc2hlZCBpbiBkb2NrZXItY29tcG9zZS55YW1sIGVpdGhlci4KaHR0cDogMTI3LjAuMC4xOjgyMjIKCmFjY291bnRzOiB7CiAgU1lTOiB7CiAgICB1c2VyczogWwogICAgICB7IHVzZXI6ICIkTkFUU19TWVNfVVNFUiIsIHBhc3N3b3JkOiAiJE5BVFNfU1lTX1BBU1NXT1JEIiB9CiAgICBdCiAgfQoKICBBUFA6IHsKICAgIGpldHN0cmVhbTogZW5hYmxlZAogICAgdXNlcnM6IFsKICAgICAgeyAKICAgICAgICB1c2VyOiAiJE5BVFNfQVBJX1VTRVIiCiAgICAgICAgcGFzc3dvcmQ6ICIkTkFUU19BUElfUEFTU1dPUkQiCiAgICAgICAgcGVybWlzc2lvbnM6IHsKICAgICAgICAgIHB1Ymxpc2g6IHsKICAgICAgICAgICAgYWxsb3c6IFsiam9icy5yZXF1ZXN0IiwgInRlcm1pbmFsLm9wZW4iLCAidGVybWluYWwuc2Vzc2lvbi4qLmluIiwgIm5ldGd1YXJkLj4iLCAiJEpTLkFQSS4+Il0KICAgICAgICAgIH0KICAgICAgICAgIHN1YnNjcmliZTogewogICAgICAgICAgICBhbGxvdzogWwogICAgICAgICAgICAgICJqb2JzLnJlc3VsdC4+IiwgInRlcm1pbmFsLnJlc3VsdC4+IiwgInRlcm1pbmFsLnNlc3Npb24uKi5vdXQiLCAidGVybWluYWwuc2Vzc2lvbi4qLmN0bCIsCiAgICAgICAgICAgICAgIm5ldGd1YXJkLj4iLCAiX0lOQk9YLj4iCiAgICAgICAgICAgIF0KICAgICAgICAgIH0KICAgICAgICB9CiAgICAgIH0KICAgIF0KICAgIGV4cG9ydHM6IFtdCiAgfQoKICBHQVRFV0FZOiB7CiAgICB1c2VyczogWwogICAgICB7IAogICAgICAgIHVzZXI6ICIkTkFUU19HQVRFV0FZX1VTRVIiCiAgICAgICAgcGFzc3dvcmQ6ICIkTkFUU19HQVRFV0FZX1BBU1NXT1JEIgogICAgICAgIHBlcm1pc3Npb25zOiB7CiAgICAgICAgICBwdWJsaXNoOiB7CiAgICAgICAgICAgIGFsbG93OiBbImpvYnMucmVzdWx0Lj4iLCAidGVybWluYWwucmVzdWx0Lj4iLCAidGVybWluYWwuc2Vzc2lvbi4qLm91dCIsICJ0ZXJtaW5hbC5zZXNzaW9uLiouY3RsIl0KICAgICAgICAgIH0KICAgICAgICAgIHN1YnNjcmliZTogewogICAgICAgICAgICBhbGxvdzogWyJqb2JzLnJlcXVlc3QiLCAidGVybWluYWwub3BlbiIsICJ0ZXJtaW5hbC5zZXNzaW9uLiouaW4iLCAiX0lOQk9YLj4iXQogICAgICAgICAgfQogICAgICAgIH0KICAgICAgfQogICAgXQogIH0KCiAgQVVESVQ6IHsKICAgIHVzZXJzOiBbCiAgICAgIHsgCiAgICAgICAgdXNlcjogIiROQVRTX0FVRElUX1VTRVIiCiAgICAgICAgcGFzc3dvcmQ6ICIkTkFUU19BVURJVF9QQVNTV09SRCIKICAgICAgICBwZXJtaXNzaW9uczogewogICAgICAgICAgcHVibGlzaDogewogICAgICAgICAgICBkZW55OiBbIj4iXQogICAgICAgICAgfQogICAgICAgICAgc3Vic2NyaWJlOiB7CiAgICAgICAgICAgIGFsbG93OiBbImF1ZGl0Lj4iXQogICAgICAgICAgfQogICAgICAgIH0KICAgICAgfQogICAgXQogIH0KfQoKc3lzdGVtX2FjY291bnQ6IFNZUwoKbm9fYXV0aF91c2VyOiAiIgo="
-        | base64 -d > /tmp/nats.conf && nats-server -c /tmp/nats.conf
+      - echo "IyBOQVRTIHNlcnZlciBjb25maWcgKFNlY3Rpb24gNSkuIFJlcGxhY2VzIHRoZSBwcmV2aW91cyB6ZXJvLWF1dGgKIyBgLWpzIC1zZCAvZGF0YSAtbSA4MjIyYCBjb21tYW5kIHdpdGg6CiMgICAtIGF1dGhlbnRpY2F0aW9uIChwZXItc2VydmljZSBhY2NvdW50cy9jcmVkZW50aWFscywgbm90IGEgc2hhcmVkIHRva2VuKQojICAgLSBzdWJqZWN0LWxldmVsIGF1dGhvcml6YXRpb24gKGVhY2ggYWNjb3VudCBjYW4gb25seSBwdWJsaXNoL3N1YnNjcmliZQojICAgICB3aGF0IHRoYXQgc2VydmljZSBhY3R1YWxseSBuZWVkcykKIyAgIC0gbW9uaXRvcmluZyByZXN0cmljdGVkIHRvIGxvb3BiYWNrICh3YXMgMC4wLjAuMDo4MjIyLCByZWFjaGFibGUgZnJvbQojICAgICB0aGUgd2hvbGUgZmxhdCBpbnRlcm5hbCBuZXR3b3JrKQojCiMgQWNjb3VudCBkZXNpZ24sIG1hdGNoaW5nIHdobyBhY3R1YWxseSBjb25uZWN0cyAoc2VlIGdyZXAgb2YKIyBgbmF0cy5jb25uZWN0KGAgYWNyb3NzIGJhY2tlbmQvIC0tIHRocmVlIGNhbGwgc2l0ZXM6IHRoZSBBUEkvd29ya2VycwojIHZpYSBkZXZpY2Vfam9iX3NlcnZpY2UucHkgKyBldmVudF9idXMucHksIGFuZCB0aGUgRGV2aWNlIEdhdGV3YXkpOgojCiMgICBBUFAgYWNjb3VudCAgIC0tIGFwaSArIGFsbCBDZWxlcnkgd29ya2VycyAoYmVhdC9wb2xsZXIvZGVwbG95ZXIvCiMgICAgICAgICAgICAgICAgICAgIGZpcm13YXJlL3dvcmtlci9ub3RpZmllci9jb2xsZWN0b3IpLiBUaGVzZSBhbGwgcnVuCiMgICAgICAgICAgICAgICAgICAgIHRoZSBzYW1lIHRydXN0ZWQgYXBwbGljYXRpb24gY29kZSBhbmQgc2hhcmUgdGhlCiMgICAgICAgICAgICAgICAgICAgIGV2ZW50X2J1cyBKZXRTdHJlYW0gc3RyZWFtLCBzbyBvbmUgYWNjb3VudCBmb3IgdGhpcwojICAgICAgICAgICAgICAgICAgICB0aWVyIGlzIGEgcmVhc29uYWJsZSBib3VuZGFyeSAtLSB0aGUgbWVhbmluZ2Z1bAojICAgICAgICAgICAgICAgICAgICB0cnVzdCBib3VuZGFyeSBpbiB0aGlzIHN5c3RlbSBpcyBhcHAtdGllciB2cy4KIyAgICAgICAgICAgICAgICAgICAgZGV2aWNlLWdhdGV3YXktdGllciwgbm90IHdvcmtlci12cy13b3JrZXIuCiMgICAgIC0gcHVibGlzaCAgam9icy5yZXF1ZXN0ICAgICAgICAgICAgICAoc3VibWl0IGEgZGV2aWNlIGpvYikKIyAgICAgLSBzdWJzY3JpYmUgam9icy5yZXN1bHQuPiAgICAgICAgICAgIChvbmx5IElUUyBPV04gam9iJ3MgcmVzdHJ1bHQ7CiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBzdWJqZWN0IGluY2x1ZGVzIGpvYl9pZCkKIyAgICAgLSBwdWJsaXNoICB0ZXJtaW5hbC5vcGVuICAgICAgICAgICAgIChvcGVuIGFuIGludGVyYWN0aXZlIHNlc3Npb24gLS0KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgc2VlIGFwcC5hcGkudGVybWluYWwgLwojICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBhcHAuc2NoZW1hcy50ZXJtaW5hbF9qb2IpCiMgICAgIC0gcHVibGlzaCAgdGVybWluYWwuc2Vzc2lvbi4qLmluICAgICAoYnJvd3NlciBrZXlzdHJva2VzIC0tIEFQSSBjYW4KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgb25seSBwdWJsaXNoIGlucHV0IGZvciBhCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNlc3Npb25faWQgaXQgaXRzZWxmIGNyZWF0ZWQsCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNpbmNlIHRoYXQgSUQgaXMgYW4KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgdW5ndWVzc2FibGUgdXVpZDQgaXQgY2hvc2UpCiMgICAgIC0gc3Vic2NyaWJlIHRlcm1pbmFsLnJlc3VsdC4+ICAgICAgICAob3duIHNlc3Npb24ncyBvcGVuIHJlc3VsdCkKIyAgICAgLSBzdWJzY3JpYmUgdGVybWluYWwuc2Vzc2lvbi4qLm91dCAgIChkZXZpY2Ugb3V0cHV0IGZvciBpdHMgb3duCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNlc3Npb25zKQojICAgICAtIHN1YnNjcmliZSB0ZXJtaW5hbC5zZXNzaW9uLiouY3RsICAgKHNlc3Npb24gbGlmZWN5Y2xlIHNpZ25hbHMpCiMgICAgIC0gcHVibGlzaC9zdWJzY3JpYmUgbmV0Z3VhcmQuPiAgICAgICAoZGFzaGJvYXJkL2FsZXJ0cy90b3BvbG9neS8KIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgbm90aWZpY2F0aW9ucyBVSS1yZWZyZXNoIGV2ZW50cykKIyAgICAgLSAkSlMuQVBJLj4gICAgICAgICAgICAgICAgICAgICAgICAgIChKZXRTdHJlYW0gc3RyZWFtL2NvbnN1bWVyCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIG1hbmFnZW1lbnQgLS0gZXZlbnRfYnVzLnB5CiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIGxhemlseSBjcmVhdGVzIHRoZQojICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBORVRHVUFSRF9FVkVOVFMgc3RyZWFtKQojICAgICBEZWxpYmVyYXRlbHkgQ0FOTk9UIHB1Ymxpc2ggdGVybWluYWwuc2Vzc2lvbi4qLm91dCBvciAuY3RsLCBhbmQKIyAgICAgQ0FOTk9UIHB1Ymxpc2ggam9icy5yZXN1bHQuPiAtLSB0aG9zZSBhcmUgdGhlIEdhdGV3YXkncyBleGNsdXNpdmUKIyAgICAgb3V0cHV0czsgYSBjb21wcm9taXNlZCBBUEkgZm9yZ2luZyBhICJmYWtlIGRldmljZSBzYWlkIHRoaXMiIG91dHB1dAojICAgICBtZXNzYWdlIG9yIGEgZmFrZSBqb2Ivc2Vzc2lvbiByZXN1bHQgaXMgZXhhY3RseSB3aGF0IHN1YmplY3QtbGV2ZWwKIyAgICAgQUNMcyAobm90IGp1c3QgdGhlIEhNQUMgc2lnbmF0dXJlIG9uIHRoZSBqb2Ivc2Vzc2lvbi1vcGVuIGVudmVsb3BlKQojICAgICBleGlzdCB0byBydWxlIG91dCBhdCB0aGUgdHJhbnNwb3J0IGxheWVyLgojCiMgICBHQVRFV0FZIGFjY291bnQgLS0gZGV2aWNlLWdhdGV3YXkgb25seS4KIyAgICAgLSBzdWJzY3JpYmUgam9icy5yZXF1ZXN0CiMgICAgIC0gcHVibGlzaCAgam9icy5yZXN1bHQuPgojICAgICAtIHN1YnNjcmliZSB0ZXJtaW5hbC5vcGVuCiMgICAgIC0gc3Vic2NyaWJlIHRlcm1pbmFsLnNlc3Npb24uKi5pbiAgICAob25seSBhZnRlciB0aGUgR2F0ZXdheSBpdHNlbGYKIyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgb3BlbmVkIHRoYXQgc2Vzc2lvbikKIyAgICAgLSBwdWJsaXNoICB0ZXJtaW5hbC5yZXN1bHQuPgojICAgICAtIHB1Ymxpc2ggIHRlcm1pbmFsLnNlc3Npb24uKi5vdXQKIyAgICAgLSBwdWJsaXNoICB0ZXJtaW5hbC5zZXNzaW9uLiouY3RsCiMgICAgIERlbGliZXJhdGVseSBDQU5OT1QgcHVibGlzaCBqb2JzLnJlcXVlc3QsIHRlcm1pbmFsLm9wZW4sIG9yCiMgICAgIHRlcm1pbmFsLnNlc3Npb24uKi5pbiwgYW5kIENBTk5PVCBzdWJzY3JpYmUgdG8gbmV0Z3VhcmQuPiAtLSBhCiMgICAgIGNvbXByb21pc2VkIEdhdGV3YXkgaGFzIG5vIHJlYXNvbiB0byBmb3JnZSBhIGpvYi9zZXNzaW9uIHJlcXVlc3QKIyAgICAgYmFjayB0byBpdHNlbGYsIGluamVjdCBmYWtlIGJyb3dzZXIga2V5c3Ryb2tlcywgb3IgcHVzaCBmYWtlCiMgICAgIGRhc2hib2FyZCBldmVudHMsIHNvIG5vbmUgb2YgdGhvc2UgcGVybWlzc2lvbnMgaXMgZ3JhbnRlZC4KIwojICAgQVVESVQgYWNjb3VudCAtLSByZXNlcnZlZCBmb3IgYSBmdXR1cmUgYXVkaXQtZXZlbnQgY29uc3VtZXIKIyAgICAgKFNlY3Rpb24gMTMpLiBTdWJzY3JpYmUtb25seSwgb24gYXVkaXQuKiAtLSBub3RoaW5nIHB1Ymxpc2hlcyB0aGVyZQojICAgICB5ZXQsIHNvIHRoaXMgaXMgaW5lcnQgdW50aWwgdGhhdCBjb25zdW1lciBleGlzdHMsIGJ1dCB0aGUgYWNjb3VudAojICAgICBhbmQgaXRzIHJlc3RyaWN0ZWQgcGVybWlzc2lvbiBzZXQgYXJlIGRlZmluZWQgbm93IHNvIHdpcmluZyBpdCB1cAojICAgICBsYXRlciBkb2Vzbid0IHJlcXVpcmUgYW5vdGhlciBOQVRTLWNvbmZpZyBjaGFuZ2UuCiMKIyAgIFNZUyBhY2NvdW50IC0tIHN5c3RlbSBhY2NvdW50LCB1c2VkIG9ubHkgZm9yIGBuYXRzLXNlcnZlcmAKIyAgICAgb3BlcmF0aW9uYWwgY29tbWFuZHMsIG5vdCBieSBhbnkgTmV0R3VhcmQgc2VydmljZS4KIwojIFBhc3N3b3JkcyBjb21lIGZyb20gZW52aXJvbm1lbnQgc3Vic3RpdHV0aW9uIGF0IGNvbnRhaW5lciBzdGFydCAoc2VlCiMgZG9ja2VyLWNvbXBvc2UueWFtbCdzIGBuYXRzYCBzZXJ2aWNlLCB3aGljaCB0ZW1wbGF0ZXMgdGhpcyBmaWxlIGJlZm9yZQojIGBuYXRzLXNlcnZlcmAgcmVhZHMgaXQpIC0tIG5vdGhpbmcgaGVyZSBpcyBhIGxpdGVyYWwgc2VjcmV0LgoKbGlzdGVuOiAwLjAuMC4wOjQyMjIKCmpldHN0cmVhbSB7CiAgc3RvcmVfZGlyOiAvZGF0YQp9CgojIE1vbml0b3JpbmcgZW5kcG9pbnQ6IGJpbmQgdG8gbG9jYWxob3N0IG9ubHkuIFRoZSBwcmV2aW91cyBjb25maWcKIyBleHBvc2VkIDo4MjIyIHRvIHRoZSB3aG9sZSBuZXRndWFyZC1pbnRlcm5hbCBuZXR3b3JrIHdpdGggbm8KIyByZXN0cmljdGlvbjsgbm90aGluZyBvdXRzaWRlIHRoaXMgY29udGFpbmVyIG5lZWRzIGl0LCBzbyBpdCdzIG5vCiMgbG9uZ2VyIHB1Ymxpc2hlZCBpbiBkb2NrZXItY29tcG9zZS55YW1sIGVpdGhlci4KaHR0cDogMTI3LjAuMC4xOjgyMjIKCmFjY291bnRzOiB7CiAgU1lTOiB7CiAgICB1c2VyczogWwogICAgICB7IHVzZXI6ICIkTkFUU19TWVNfVVNFUiIsIHBhc3N3b3JkOiAiJE5BVFNfU1lTX1BBU1NXT1JEIiB9CiAgICBdCiAgfQoKICBBUFA6IHsKICAgIGpldHN0cmVhbTogZW5hYmxlZAogICAgdXNlcnM6IFsKICAgICAgeyAKICAgICAgICB1c2VyOiAiJE5BVFNfQVBJX1VTRVIiCiAgICAgICAgcGFzc3dvcmQ6ICIkTkFUU19BUElfUEFTU1dPUkQiCiAgICAgICAgcGVybWlzc2lvbnM6IHsKICAgICAgICAgIHB1Ymxpc2g6IHsKICAgICAgICAgICAgYWxsb3c6IFsiam9icy5yZXF1ZXN0IiwgInRlcm1pbmFsLm9wZW4iLCAidGVybWluYWwuc2Vzc2lvbi4qLmluIiwgIm5ldGd1YXJkLj4iLCAiJEpTLkFQSS4+Il0KICAgICAgICAgIH0KICAgICAgICAgIHN1YnNjcmliZTogewogICAgICAgICAgICBhbGxvdzogWwogICAgICAgICAgICAgICJqb2JzLnJlc3VsdC4+IiwgInRlcm1pbmFsLnJlc3VsdC4+IiwgInRlcm1pbmFsLnNlc3Npb24uKi5vdXQiLCAidGVybWluYWwuc2Vzc2lvbi4qLmN0bCIsCiAgICAgICAgICAgICAgIm5ldGd1YXJkLj4iLCAiX0lOQk9YLj4iCiAgICAgICAgICAgIF0KICAgICAgICAgIH0KICAgICAgICB9CiAgICAgIH0KICAgIF0KICAgIGV4cG9ydHM6IFtdCiAgfQoKICBHQVRFV0FZOiB7CiAgICB1c2VyczogWwogICAgICB7IAogICAgICAgIHVzZXI6ICIkTkFUU19HQVRFV0FZX1VTRVIiCiAgICAgICAgcGFzc3dvcmQ6ICIkTkFUU19HQVRFV0FZX1BBU1NXT1JEIgogICAgICAgIHBlcm1pc3Npb25zOiB7CiAgICAgICAgICBwdWJsaXNoOiB7CiAgICAgICAgICAgIGFsbG93OiBbImpvYnMucmVzdWx0Lj4iLCAidGVybWluYWwucmVzdWx0Lj4iLCAidGVybWluYWwuc2Vzc2lvbi4qLm91dCIsICJ0ZXJtaW5hbC5zZXNzaW9uLiouY3RsIl0KICAgICAgICAgIH0KICAgICAgICAgIHN1YnNjcmliZTogewogICAgICAgICAgICBhbGxvdzogWyJqb2JzLnJlcXVlc3QiLCAidGVybWluYWwub3BlbiIsICJ0ZXJtaW5hbC5zZXNzaW9uLiouaW4iLCAiX0lOQk9YLj4iXQogICAgICAgICAgfQogICAgICAgIH0KICAgICAgfQogICAgXQogIH0KCiAgQVVESVQ6IHsKICAgIHVzZXJzOiBbCiAgICAgIHsgCiAgICAgICAgdXNlcjogIiROQVRTX0FVRElUX1VTRVIiCiAgICAgICAgcGFzc3dvcmQ6ICIkTkFUU19BVURJVF9QQVNTV09SRCIKICAgICAgICBwZXJtaXNzaW9uczogewogICAgICAgICAgcHVibGlzaDogewogICAgICAgICAgICBkZW55OiBbIj4iXQogICAgICAgICAgfQogICAgICAgICAgc3Vic2NyaWJlOiB7CiAgICAgICAgICAgIGFsbG93OiBbImF1ZGl0Lj4iXQogICAgICAgICAgfQogICAgICAgIH0KICAgICAgfQogICAgXQogIH0KfQoKc3lzdGVtX2FjY291bnQ6IFNZUwoKbm9fYXV0aF91c2VyOiAiIgo=" | base64 -d > /tmp/nats.raw && awk 'BEGIN{for(k in ENVIRON)if(k~/^NATS_/)v["$$"k]=ENVIRON[k]}{for(t in v){while((p=index($$0,t))>0){$$0=substr($$0,1,p-1) v[t] substr($$0,p+length(t))}}print}' /tmp/nats.raw > /tmp/nats.conf && exec nats-server -c /tmp/nats.conf
     environment:
       NATS_SYS_USER: ${NATS_SYS_USER:-sys}
       NATS_SYS_PASSWORD: ${NATS_SYS_PASSWORD:?NATS_SYS_PASSWORD must be set}
       NATS_API_USER: ${NATS_API_USER:-api}
       NATS_API_PASSWORD: ${NATS_API_PASSWORD:?NATS_API_PASSWORD must be set}
       NATS_GATEWAY_USER: ${NATS_GATEWAY_USER:-device-gateway}
-      NATS_GATEWAY_PASSWORD: ${NATS_GATEWAY_PASSWORD:?NATS_GATEWAY_PASSWORD must be
-        set}
+      NATS_GATEWAY_PASSWORD: ${NATS_GATEWAY_PASSWORD:?NATS_GATEWAY_PASSWORD must be set}
       NATS_AUDIT_USER: ${NATS_AUDIT_USER:-audit}
       NATS_AUDIT_PASSWORD: ${NATS_AUDIT_PASSWORD:?NATS_AUDIT_PASSWORD must be set}
     volumes:
-    - netguard_natsdata:/data
+      - netguard_natsdata:/data
     healthcheck:
-      test:
-      - CMD
-      - wget
-      - -qO-
-      - http://127.0.0.1:8222/healthz
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
       interval: 5s
       timeout: 5s
       retries: 10
-    read_only: true
-    tmpfs:
-    - /tmp
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    networks:
-    - netguard-internal
-    entrypoint:
-    - /bin/sh
-    - -c
+    <<: *security-hardening
     cap_add:
-    - SETUID
-    - SETGID
-    - CHOWN
+      - SETUID
+      - SETGID
+      - CHOWN
+    networks:
+      - netguard-internal
+
+  # ============================================================================
+  # Metrics & Dashboards
+  # ============================================================================
   victoriametrics:
     image: victoriametrics/victoria-metrics:v1.102.0
     restart: unless-stopped
     command:
-    - --storageDataPath=/storage
-    - --retentionPeriod=90d
-    - --httpListenAddr=:8428
+      - --storageDataPath=/storage
+      - --retentionPeriod=90d
+      - --httpListenAddr=:8428
     ports:
-    - 8428:8428
+      - "127.0.0.1:${VM_PORT:-8428}:8428"
     volumes:
-    - netguard_vmdata:/storage
+      - netguard_vmdata:/storage
     healthcheck:
-      test:
-      - CMD
-      - wget
-      - -qO-
-      - http://127.0.0.1:8428/health
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8428/health"]
       interval: 5s
       timeout: 5s
       retries: 10
-    read_only: true
-    tmpfs:
-    - /tmp
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
+    <<: *security-hardening
     networks:
-    - netguard-internal
+      - netguard-internal
+
   grafana:
     image: grafana/grafana:11.1.0
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD
-        must be set}
-      GF_SERVER_ROOT_URL: '%(protocol)s://%(domain)s:%(http_port)s/grafana'
-      GF_SERVER_SERVE_FROM_SUB_PATH: 'true'
-      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set}
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-http://localhost:3000}
+      GF_SERVER_SERVE_FROM_SUB_PATH: ${GRAFANA_SERVE_FROM_SUB_PATH:-false}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
     volumes:
-    - netguard_grafanadata:/var/lib/grafana
-    - ./grafana/provisioning:/etc/grafana/provisioning:ro
-    - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - netguard_grafanadata:/var/lib/grafana
+      - ./garafana/provisioning:/etc/grafana/provisioning:ro
+      - ./garafana/provisioning/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       victoriametrics:
         condition: service_healthy
-    networks:
-    - proxy
-    - netguard-internal
-    labels:
-    - traefik.enable=true
-    - traefik.docker.network=proxy
-    - traefik.http.routers.netguard-grafana.rule=Host(`netguard.notoriousdev.in`)
-      && PathPrefix(`/grafana`)
-    - traefik.http.routers.netguard-grafana.priority=10
-    - traefik.http.services.netguard-grafana.loadbalancer.server.port=3000
     healthcheck:
       test:
-      - CMD-SHELL
-      - wget -qO- http://localhost:3000/api/health | grep -q '"database":"ok"'
+        - CMD-SHELL
+        - wget -qO- http://localhost:3000/api/health | grep -Eq '"database":[[:space:]]*"ok"'
       interval: 10s
       timeout: 5s
       retries: 10
     security_opt:
-    - no-new-privileges:true
+      - no-new-privileges:true
     cap_drop:
-    - ALL
-  migrate:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    env_file:
-    - .env
-    - .env.device-gateway
-    environment:
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-netguard}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-netguard}
-    depends_on:
-      db:
-        condition: service_healthy
-    command:
-    - alembic
-    - upgrade
-    - head
-    restart: 'no'
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
+      - ALL
     networks:
-    - netguard-internal
-  api:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-      AUTO_MIGRATE_ON_STARTUP: 'false'
-      SNMP_INPROCESS_POLLING_ENABLED: 'false'
-      SYSLOG_LISTENER_ENABLED: 'false'
-      NETFLOW_LISTENER_ENABLED: 'false'
-      SFLOW_LISTENER_ENABLED: 'false'
-      TOPOLOGY_SNAPSHOT_ENABLED: 'false'
-      OPA_ENABLED: ${OPA_ENABLED:-true}
-      OPA_URL: http://opa:8181
-      BATFISH_ENABLED: ${BATFISH_ENABLED:-true}
-      BATFISH_HOST: batfish
-      BATFISH_PORT: '9997'
-      # Hyperledger Fabric evidence layer (opt-in; sidecar runs only with --profile fabric)
-      FABRIC_ENABLED: ${FABRIC_ENABLED:-false}
-      FABRIC_GATEWAY_URL: ${FABRIC_GATEWAY_URL:-http://fabric-gateway:9000}
-      FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
-      FABRIC_CHANNEL: ${FABRIC_CHANNEL:-netguard-audit-channel}
-      FABRIC_CHAINCODE: ${FABRIC_CHAINCODE:-netguard-evidence}
-      FABRIC_MAX_RETRIES: ${FABRIC_MAX_RETRIES:-5}
-      FABRIC_RETRY_BASE_SECONDS: ${FABRIC_RETRY_BASE_SECONDS:-2.0}
-      FABRIC_RETRY_MAX_SECONDS: ${FABRIC_RETRY_MAX_SECONDS:-300.0}
-      FABRIC_REQUIRED_FOR_CRITICAL_CHANGES: ${FABRIC_REQUIRED_FOR_CRITICAL_CHANGES:-true}
-    volumes:
-    - netguard_backups:/app/data/backups
-    - netguard_recordings:/app/data/terminal-recordings
-    - ./opa/data:/app/opa/data:ro
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-      victoriametrics:
-        condition: service_healthy
-      opa:
-        condition: service_healthy
-      batfish:
-        condition: service_healthy
-    deploy:
-      replicas: ${API_REPLICAS:-3}
-    networks:
-    - proxy
-    - netguard-internal
-    - netguard-identity
-    labels:
-    - traefik.enable=true
-    - traefik.docker.network=proxy
-    - traefik.http.routers.netguard-api.rule=Host(`netguard-api.notoriousdev.in`)
-    - traefik.http.services.netguard-api.loadbalancer.server.port=8000
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-  openbao:
-    image: openbao/openbao:2.0
-    restart: unless-stopped
-    cap_add:
-    - SETUID
-    - SETGID
-    cap_drop:
-    - ALL
-    read_only: true
-    tmpfs:
-    - /tmp
-    # Config is embedded as base64 to avoid Docker auto-creating the mount
-    # path as an empty directory (same pattern as the `nats` service above).
-    # Decode to /tmp/openbao.hcl at startup; /tmp is a tmpfs so the file
-    # is never written to the read-only root filesystem.
-    entrypoint:
-    - /bin/sh
-    - -c
-    command:
-    - echo "IyBPcGVuQmFvIHNlcnZlciBjb25maWcgKFNlY3Rpb24gMTcpLiBGaWxlIHN0b3JhZ2UgYmFja2VuZCAtLSBmaW5lIGZvciBhCiMgc2luZ2xlLW5vZGUgZGVwbG95bWVudDsgbW92ZSB0byBSYWZ0L2ludGVncmF0ZWQgc3RvcmFnZSBvciBhbiBIQQojIGJhY2tlbmQgYmVmb3JlIHJ1bm5pbmcgbW9yZSB0aGFuIG9uZSBPcGVuQmFvIHJlcGxpY2EuCiMKIyBUTFMgaXMgaW50ZW50aW9uYWxseSBsZWZ0IGRpc2FibGVkIG9uIHRoZSBsaXN0ZW5lciBoZXJlIGJlY2F1c2UgT3BlbkJhbwojIHNpdHMgZW50aXJlbHkgb24gbmV0Z3VhcmQtc2VjcmV0cy9uZXRndWFyZC1pbnRlcm5hbCwgbmV2ZXIgb24gdGhlIHByb3h5CiMgbmV0d29yaywgYW5kIHRoZSBjb21wb3NlIGZpbGUgZ2l2ZXMgaXQgbm8gcHVibGlzaGVkIHBvcnQgLS0gc2VlCiMgZG9ja2VyLWNvbXBvc2UueWFtbCdzIGNvbW1lbnQgb24gdGhlIGBvcGVuYmFvYCBzZXJ2aWNlIGZvciB0aGUgbmV0d29yawojIEFDTCByZWFzb25pbmcuIFRlcm1pbmF0ZSBUTFMgYXQgdGhlIGxpc3RlbmVyIGluc3RlYWQgaWYgT3BlbkJhbyBpcyBldmVyCiMgcmVhY2hhYmxlIGZyb20gYSBuZXR3b3JrIHlvdSBkb24ndCBmdWxseSB0cnVzdC4KCnVpID0gZmFsc2UKCmxpc3RlbmVyICJ0Y3AiIHsKICBhZGRyZXNzICAgICA9ICIwLjAuMC4wOjgyMDAiCiAgdGxzX2Rpc2FibGUgPSB0cnVlCn0KCnN0b3JhZ2UgImZpbGUiIHsKICBwYXRoID0gIi92YXVsdC9kYXRhIgp9CgphcGlfYWRkciAgICAgPSAiaHR0cDovL29wZW5iYW86ODIwMCIKY2x1c3Rlcl9hZGRyID0gImh0dHA6Ly9vcGVuYmFvOjgyMDEiCgpsb2dfbGV2ZWwgPSAiaW5mbyIK"
-        | base64 -d > /tmp/openbao.hcl && bao server -config=/tmp/openbao.hcl
-    volumes:
-    - netguard_openbaodata:/vault/data
-    healthcheck:
-      # OpenBao always starts sealed (HTTP 503) or uninitialized (HTTP 501).
-      # Adding uninitok=true&sealedok=true makes the endpoint return HTTP 200
-      # whenever the process is UP and accepting connections, giving Docker a
-      # proper liveness signal.  Vault-state checks (is it unsealed?) are the
-      # responsibility of the application layer (device-gateway), not the
-      # compose healthcheck.
-      test:
-      - CMD
-      - wget
-      - -qO-
-      - http://127.0.0.1:8200/v1/sys/health?standbyok=true&uninitcode=200&sealedcode=200
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    security_opt:
-    - no-new-privileges:true
-    networks:
-    - netguard-secrets
-  keycloak-db:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${KEYCLOAK_DB_USER:-keycloak}
-      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD must be set}
-      POSTGRES_DB: ${KEYCLOAK_DB_NAME:-keycloak}
-    volumes:
-    - netguard_keycloakdata:/var/lib/postgresql/data
-    healthcheck:
-      test:
-      - CMD-SHELL
-      - pg_isready -U ${KEYCLOAK_DB_USER:-keycloak} -d ${KEYCLOAK_DB_NAME:-keycloak}
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    networks:
-    - netguard-identity
-    cap_add:
-    - CHOWN
-    - FOWNER
-    - SETGID
-    - SETUID
-    - DAC_OVERRIDE
-    tmpfs:
-    - /var/run/postgresql
-    - /tmp
-  keycloak:
-    image: quay.io/keycloak/keycloak:26.0
-    restart: unless-stopped
-    ports:
-    - "8080:8080"
-    # Note: --optimized requires a custom image pre-built with `kc.sh build`.
-    # The stock quay.io/keycloak image must use plain `start` which builds
-    # its configuration on first launch (slower but correct).
-    command:
-    - start
-    environment:
-      KC_DB: postgres
-      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/${KEYCLOAK_DB_NAME:-keycloak}
-      KC_DB_USERNAME: ${KEYCLOAK_DB_USER:-keycloak}
-      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
-      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:?KEYCLOAK_ADMIN must be set}
-      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD
-        must be set}
-      KC_HOSTNAME: ${KEYCLOAK_HOSTNAME:-localhost}
-      KC_HOSTNAME_STRICT: 'false'
-      KC_PROXY_HEADERS: xforwarded
-      KC_HTTP_ENABLED: 'true'
-    depends_on:
-      keycloak-db:
-        condition: service_healthy
-    tmpfs:
-    - /tmp
-    - /opt/keycloak/data/tmp
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    networks:
-    - proxy
-    - netguard-identity
-    labels:
-    - traefik.enable=true
-    - traefik.docker.network=proxy
-    - traefik.http.routers.netguard-keycloak.rule=Host(`${KEYCLOAK_HOSTNAME:-netguard-auth.notoriousdev.in}`)
-    - traefik.http.services.netguard-keycloak.loadbalancer.server.port=8080
-    cap_add:
-    - SETUID
-    - SETGID
-    - CHOWN
-  device-gateway:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - python
-    - -m
-    - app.device_gateway.main
-    env_file:
-    - .env
-    - .env.device-gateway
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      NATS_URL: nats://${NATS_GATEWAY_USER:-device-gateway}:${NATS_GATEWAY_PASSWORD}@nats:4222
-      DEVICE_JOB_SIGNING_KEY: ${DEVICE_JOB_SIGNING_KEY:?DEVICE_JOB_SIGNING_KEY must
-        be set}
-      OPENBAO_ADDR: http://openbao:8200
-      OPENBAO_ROLE_ID: ${OPENBAO_ROLE_ID:-}
-      OPENBAO_SECRET_ID: ${OPENBAO_SECRET_ID:-}
-      OPENBAO_MOUNT: netguard-devices
-    depends_on:
-      pgbouncer:
-        condition: service_started
-      nats:
-        condition: service_healthy
-      openbao:
-        condition: service_healthy
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-    - netguard-execution
-    - netguard-secrets
-  collector:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-      AUTO_MIGRATE_ON_STARTUP: 'false'
-      SNMP_INPROCESS_POLLING_ENABLED: 'false'
-      SYSLOG_LISTENER_ENABLED: 'false'
-      NETFLOW_LISTENER_ENABLED: 'false'
-      SFLOW_LISTENER_ENABLED: 'false'
-      TOPOLOGY_SNAPSHOT_ENABLED: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-      victoriametrics:
-        condition: service_healthy
-    deploy:
-      replicas: 1
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-  syslog-collector:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - uvicorn
-    - app.collectors.syslog_collector:app
-    - --host
-    - 0.0.0.0
-    - --port
-    - '8000'
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-    deploy:
-      replicas: 1
-    ports:
-    - 1514:1514/udp
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-    healthcheck:
-      test:
-      - CMD
-      - python3
-      - -c
-      - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/readyz',
-        timeout=3).status == 200 else 1)
-      interval: 10s
-      timeout: 5s
-      retries: 5
-  flow-collector:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - uvicorn
-    - app.collectors.flow_collector:app
-    - --host
-    - 0.0.0.0
-    - --port
-    - '8000'
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-    deploy:
-      replicas: 1
-    ports:
-    - 2055:2055/udp
-    - 6343:6343/udp
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-    healthcheck:
-      test:
-      - CMD
-      - python3
-      - -c
-      - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/readyz',
-        timeout=3).status == 200 else 1)
-      interval: 10s
-      timeout: 5s
-      retries: 5
-  beat:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - celery
-    - -A
-    - app.celery_app.celery_app
-    - beat
-    - -S
-    - redbeat.RedBeatScheduler
-    - --loglevel=info
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-    deploy:
-      replicas: ${BEAT_REPLICAS:-2}
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-  poller:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - celery
-    - -A
-    - app.celery_app.celery_app
-    - worker
-    - -Q
-    - polling
-    - --loglevel=info
-    - --concurrency=8
-    - --hostname=poller@%h
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-      victoriametrics:
-        condition: service_healthy
-    deploy:
-      replicas: ${POLLER_REPLICAS:-1}
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-  deployer:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - celery
-    - -A
-    - app.celery_app.celery_app
-    - worker
-    - -Q
-    - deploy
-    - --loglevel=info
-    - --concurrency=4
-    - --hostname=deployer@%h
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-      victoriametrics:
-        condition: service_healthy
-    deploy:
-      replicas: ${DEPLOYER_REPLICAS:-2}
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-  firmware:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - celery
-    - -A
-    - app.celery_app.celery_app
-    - worker
-    - -Q
-    - firmware
-    - --loglevel=info
-    - --concurrency=2
-    - --hostname=firmware@%h
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-      victoriametrics:
-        condition: service_healthy
-    deploy:
-      replicas: ${FIRMWARE_REPLICAS:-1}
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-  worker:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - celery
-    - -A
-    - app.celery_app.celery_app
-    - worker
-    - -Q
-    - celery
-    - --loglevel=info
-    - --concurrency=4
-    - --hostname=worker@%h
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-      OPA_ENABLED: ${OPA_ENABLED:-true}
-      OPA_URL: http://opa:8181
-      BATFISH_ENABLED: ${BATFISH_ENABLED:-true}
-      BATFISH_HOST: batfish
-      BATFISH_PORT: '9997'
-      # Hyperledger Fabric evidence layer (same settings as api service)
-      FABRIC_ENABLED: ${FABRIC_ENABLED:-false}
-      FABRIC_GATEWAY_URL: ${FABRIC_GATEWAY_URL:-http://fabric-gateway:9000}
-      FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
-      FABRIC_CHANNEL: ${FABRIC_CHANNEL:-netguard-audit-channel}
-      FABRIC_CHAINCODE: ${FABRIC_CHAINCODE:-netguard-evidence}
-      FABRIC_MAX_RETRIES: ${FABRIC_MAX_RETRIES:-5}
-      FABRIC_RETRY_BASE_SECONDS: ${FABRIC_RETRY_BASE_SECONDS:-2.0}
-      FABRIC_RETRY_MAX_SECONDS: ${FABRIC_RETRY_MAX_SECONDS:-300.0}
-      FABRIC_REQUIRED_FOR_CRITICAL_CHANGES: ${FABRIC_REQUIRED_FOR_CRITICAL_CHANGES:-true}
-    volumes:
-    - ./opa/data:/app/opa/data:ro
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-      victoriametrics:
-        condition: service_healthy
-      opa:
-        condition: service_healthy
-      batfish:
-        condition: service_healthy
-    deploy:
-      replicas: ${WORKER_REPLICAS:-1}
-    cap_add:
-    - NET_RAW
-    - NET_ADMIN
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-  notifier:
-    image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG}
-    restart: unless-stopped
-    command:
-    - celery
-    - -A
-    - app.celery_app.celery_app
-    - worker
-    - -Q
-    - notify
-    - --loglevel=info
-    - --concurrency=16
-    - --hostname=notifier@%h
-    env_file:
-    - .env
-    environment:
-      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
-      VICTORIAMETRICS_URL: http://victoriametrics:8428
-      SKIP_MIGRATIONS: 'true'
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      pgbouncer:
-        condition: service_started
-      redis:
-        condition: service_healthy
-      nats:
-        condition: service_healthy
-      victoriametrics:
-        condition: service_healthy
-    deploy:
-      replicas: ${NOTIFIER_REPLICAS:-2}
-    read_only: true
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    tmpfs:
-    - /tmp
-    networks:
-    - netguard-internal
-  frontend:
-    image: ghcr.io/nandhakumar-io/netguard-frontend:${FRONTEND_TAG}
-    restart: unless-stopped
-    environment:
-      VITE_API_BASE_URL: https://netguard-api.notoriousdev.in/api/v1
-    depends_on:
-    - api
-    command: sh -c "cp -a /app /tmp/app_rw && rm -rf /tmp/app_rw/node_modules && mkdir /tmp/app_rw/node_modules && ln -s /app/node_modules/* /tmp/app_rw/node_modules/ && ln -s /app/node_modules/.bin /tmp/app_rw/node_modules/.bin || true && cd /tmp/app_rw && npx vite --host"
-    read_only: true
-    tmpfs:
-    - /tmp
-    - /var/cache/nginx
-    - /var/run
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
-    networks:
-    - proxy
-    labels:
-    - traefik.enable=true
-    - traefik.docker.network=proxy
-    - traefik.http.routers.netguard-frontend.rule=Host(`netguard.notoriousdev.in`)
-    - traefik.http.routers.netguard-frontend.priority=1
-    - traefik.http.services.netguard-frontend.loadbalancer.server.port=6001
-  # --- OPA: policy-as-code decision engine (opa_service.py). Internal
-  # only -- reachable from api/celery workers on netguard-internal, never
-  # exposed to the public network or bound to a host port.
+      - netguard-edge
+      - netguard-internal
+
+  # ============================================================================
+  # Policy & Secrets Infrastructure
+  # ============================================================================
   opa:
     image: openpolicyagent/opa:0.68.0
     restart: unless-stopped
     command:
-    - run
-    - --server
-    - --addr=0.0.0.0:8181
-    - --set=decision_logs.console=false
-    - /policies
-    - /data
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+      - --set=decision_logs.console=false
+      - /policies
+      - /data
     volumes:
-    - ./opa/policies:/policies:ro
-    - ./opa/data:/data/network_policies:ro
+      - ./opa/policies:/policies:ro
+      - ./opa/data:/data/network_policies:ro
     healthcheck:
-      test:
-      - CMD-SHELL
-      - "wget -qO- --tries=1 http://127.0.0.1:8181/health || exit 1"
+      test: ["CMD", "/opa", "eval", "--fail", "http.send({\"method\": \"get\", \"url\": \"http://127.0.0.1:8181/health\"}).status_code == 200"]
       interval: 10s
       timeout: 5s
       retries: 10
-    read_only: true
-    tmpfs:
-    - /tmp
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
+    <<: *security-hardening
     networks:
-    - netguard-internal
+      - netguard-internal
     deploy:
       resources:
         limits:
           cpus: "0.50"
           memory: 256M
 
-  # --- Batfish: network behavior / pre-deployment simulation engine
-  # (batfish_service.py). Internal only, same as opa above.
+  openbao:
+    image: openbao/openbao:2.0
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - echo "IyBPcGVuQmFvIHNlcnZlciBjb25maWcgKFNlY3Rpb24gMTcpLiBGaWxlIHN0b3JhZ2UgYmFja2VuZCAtLSBmaW5lIGZvciBhCiMgc2luZ2xlLW5vZGUgZGVwbG95bWVudDsgbW92ZSB0byBSYWZ0L2ludGVncmF0ZWQgc3RvcmFnZSBvciBhbiBIQQojIGJhY2tlbmQgYmVmb3JlIHJ1bm5pbmcgbW9yZSB0aGFuIG9uZSBPcGVuQmFvIHJlcGxpY2EuCiMKIyBUTFMgaXMgaW50ZW50aW9uYWxseSBsZWZ0IGRpc2FibGVkIG9uIHRoZSBsaXN0ZW5lciBoZXJlIGJlY2F1c2UgT3BlbkJhbwojIHNpdHMgZW50aXJlbHkgb24gbmV0Z3VhcmQtc2VjcmV0cy9uZXRndWFyZC1pbnRlcm5hbCwgbmV2ZXIgb24gdGhlIHByb3h5CiMgbmV0d29yaywgYW5kIHRoZSBjb21wb3NlIGZpbGUgZ2l2ZXMgaXQgbm8gcHVibGlzaGVkIHBvcnQgLS0gc2VlCiMgZG9ja2VyLWNvbXBvc2UueWFtbCdzIGNvbW1lbnQgb24gdGhlIGBvcGVuYmFvYCBzZXJ2aWNlIGZvciB0aGUgbmV0d29yawojIEFDTCByZWFzb25pbmcuIFRlcm1pbmF0ZSBUTFMgYXQgdGhlIGxpc3RlbmVyIGluc3RlYWQgaWYgT3BlbkJhbyBpcyBldmVyCiMgcmVhY2hhYmxlIGZyb20gYSBuZXR3b3JrIHlvdSBkb24ndCBmdWxseSB0cnVzdC4KCnVpID0gZmFsc2UKCmxpc3RlbmVyICJ0Y3AiIHsKICBhZGRyZXNzICAgICA9ICIwLjAuMC4wOjgyMDAiCiAgdGxzX2Rpc2FibGUgPSB0cnVlCn0KCnN0b3JhZ2UgImZpbGUiIHsKICBwYXRoID0gIi92YXVsdC9kYXRhIgp9CgphcGlfYWRkciAgICAgPSAiaHR0cDovL29wZW5iYW86ODIwMCIKY2x1c3Rlcl9hZGRyID0gImh0dHA6Ly9vcGVuYmFvOjgyMDEiCgpsb2dfbGV2ZWwgPSAiaW5mbyIK"
+        | base64 -d > /tmp/openbao.hcl && bao server -config=/tmp/openbao.hcl
+    volumes:
+      - netguard_openbaodata:/vault/data
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -qO-
+        - http://127.0.0.1:8200/v1/sys/health?standbyok=true&uninitcode=200&sealedcode=200
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    <<: *security-hardening
+    cap_add:
+      - SETUID
+      - SETGID
+    networks:
+      - netguard-secrets
+
+  # ============================================================================
+  # One-Shot Database Migration & Role Grant Sync
+  # ============================================================================
+  migrate:
+    <<: [*backend-image, *security-hardening]
+    restart: "no"
+    env_file:
+      - .env
+      - .env.device-gateway
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-netguard}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-netguard}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    networks:
+      - netguard-internal
+
+  # ============================================================================
+  # Application Tier (API, Device Gateway, Collectors, Celery Workers)
+  # ============================================================================
+  api:
+    <<: [*backend-image, *security-hardening]
+    # Direct API access on localhost when API_REPLICAS=1; frontend Nginx also proxies /api/
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+      SNMP_INPROCESS_POLLING_ENABLED: "false"
+      SYSLOG_LISTENER_ENABLED: "false"
+      NETFLOW_LISTENER_ENABLED: "false"
+      SFLOW_LISTENER_ENABLED: "false"
+      TOPOLOGY_SNAPSHOT_ENABLED: "false"
+      OPA_ENABLED: ${OPA_ENABLED:-true}
+      OPA_URL: http://opa:8181
+      BATFISH_ENABLED: ${BATFISH_ENABLED:-false}
+      BATFISH_HOST: batfish
+      BATFISH_PORT: "9997"
+      FABRIC_ENABLED: ${FABRIC_ENABLED:-false}
+      FABRIC_GATEWAY_URL: ${FABRIC_GATEWAY_URL:-http://fabric-gateway:9000}
+      FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
+      FABRIC_CHANNEL: ${FABRIC_CHANNEL:-netguard-audit-channel}
+      FABRIC_CHAINCODE: ${FABRIC_CHAINCODE:-netguard-evidence}
+      FABRIC_MAX_RETRIES: ${FABRIC_MAX_RETRIES:-5}
+      FABRIC_RETRY_BASE_SECONDS: ${FABRIC_RETRY_BASE_SECONDS:-2.0}
+      FABRIC_RETRY_MAX_SECONDS: ${FABRIC_RETRY_MAX_SECONDS:-300.0}
+      FABRIC_REQUIRED_FOR_CRITICAL_CHANGES: ${FABRIC_REQUIRED_FOR_CRITICAL_CHANGES:-true}
+    volumes:
+      - netguard_backups:/app/data/backups
+      - netguard_recordings:/app/data/terminal-recordings
+      - ./opa/data:/app/opa/data:ro
+    depends_on:
+      <<: *worker-depends
+      opa:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      replicas: ${API_REPLICAS:-1}
+    networks:
+      - netguard-edge
+      - netguard-internal
+      - netguard-identity
+
+  device-gateway:
+    <<: [*backend-image, *security-hardening]
+    command: ["python", "-m", "app.device_gateway.main"]
+    env_file:
+      - .env
+      - .env.device-gateway
+    environment:
+      DATABASE_URL: postgresql+psycopg2://netguard_app:${NETGUARD_APP_DB_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-netguard}
+      NATS_URL: nats://${NATS_GATEWAY_USER:-device-gateway}:${NATS_GATEWAY_PASSWORD}@nats:4222
+      DEVICE_JOB_SIGNING_KEY: ${DEVICE_JOB_SIGNING_KEY:?DEVICE_JOB_SIGNING_KEY must be set}
+      OPENBAO_ADDR: http://openbao:8200
+      OPENBAO_ROLE_ID: ${OPENBAO_ROLE_ID:-}
+      OPENBAO_SECRET_ID: ${OPENBAO_SECRET_ID:-}
+      OPENBAO_MOUNT: netguard-devices
+      SKIP_MIGRATIONS: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      openbao:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import os,sys; sys.exit(0 if any('app.device_gateway.main' in open(f'/proc/{p}/cmdline').read().replace('\x00',' ') for p in os.listdir('/proc') if p.isdigit()) else 1)
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      replicas: ${DEVICE_GATEWAY_REPLICAS:-1}
+    networks:
+      - netguard-internal
+      - netguard-execution
+      - netguard-secrets
+
+  syslog-collector:
+    <<: [*backend-image, *security-hardening]
+    command: ["uvicorn", "app.collectors.syslog_collector:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+      SYSLOG_LISTENER_ENABLED: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    ports:
+      - "${SYSLOG_PORT:-1514}:1514/udp"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).status == 200 else 1)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - netguard-internal
+
+  flow-collector:
+    <<: [*backend-image, *security-hardening]
+    command: ["uvicorn", "app.collectors.flow_collector:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+      NETFLOW_LISTENER_ENABLED: "true"
+      SFLOW_LISTENER_ENABLED: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    ports:
+      - "${NETFLOW_PORT:-2055}:2055/udp"
+      - "${SFLOW_PORT:-6343}:6343/udp"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).status == 200 else 1)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - netguard-internal
+
+  beat:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "beat", "-S", "redbeat.RedBeatScheduler", "--loglevel=info"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: ${BEAT_REPLICAS:-1}
+    networks:
+      - netguard-internal
+
+  poller:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "polling", "--loglevel=info", "--concurrency=16", "--hostname=poller@%h"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+    depends_on:
+      <<: *worker-depends
+    deploy:
+      replicas: ${POLLER_REPLICAS:-1}
+    networks:
+      - netguard-internal
+
+  deployer:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "deploy", "--loglevel=info", "--concurrency=8", "--hostname=deployer@%h"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+    depends_on:
+      <<: *worker-depends
+    deploy:
+      replicas: ${DEPLOYER_REPLICAS:-1}
+    networks:
+      - netguard-internal
+
+  firmware:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "firmware", "--loglevel=info", "--concurrency=2", "--hostname=firmware@%h"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+    depends_on:
+      <<: *worker-depends
+    deploy:
+      replicas: ${FIRMWARE_REPLICAS:-1}
+    networks:
+      - netguard-internal
+
+  worker:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "celery", "--loglevel=info", "--concurrency=4", "--hostname=worker@%h"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+      OPA_ENABLED: ${OPA_ENABLED:-true}
+      OPA_URL: http://opa:8181
+      BATFISH_ENABLED: ${BATFISH_ENABLED:-false}
+      BATFISH_HOST: batfish
+      BATFISH_PORT: "9997"
+      FABRIC_ENABLED: ${FABRIC_ENABLED:-false}
+      FABRIC_GATEWAY_URL: ${FABRIC_GATEWAY_URL:-http://fabric-gateway:9000}
+      FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
+      FABRIC_CHANNEL: ${FABRIC_CHANNEL:-netguard-audit-channel}
+      FABRIC_CHAINCODE: ${FABRIC_CHAINCODE:-netguard-evidence}
+      FABRIC_MAX_RETRIES: ${FABRIC_MAX_RETRIES:-5}
+      FABRIC_RETRY_BASE_SECONDS: ${FABRIC_RETRY_BASE_SECONDS:-2.0}
+      FABRIC_RETRY_MAX_SECONDS: ${FABRIC_RETRY_MAX_SECONDS:-300.0}
+      FABRIC_REQUIRED_FOR_CRITICAL_CHANGES: ${FABRIC_REQUIRED_FOR_CRITICAL_CHANGES:-true}
+    volumes:
+      - ./opa/data:/app/opa/data:ro
+    depends_on:
+      <<: *worker-depends
+      opa:
+        condition: service_healthy
+    deploy:
+      replicas: ${WORKER_REPLICAS:-1}
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    networks:
+      - netguard-internal
+
+  discovery:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "discovery", "--loglevel=info", "--concurrency=4", "--hostname=discovery@%h"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+    depends_on:
+      <<: *worker-depends
+    deploy:
+      replicas: ${DISCOVERY_REPLICAS:-1}
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    networks:
+      - netguard-internal
+
+  notifier:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "notifications,notify", "--loglevel=info", "--concurrency=16", "--hostname=notifier@%h"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+    depends_on:
+      <<: *worker-depends
+    deploy:
+      replicas: ${NOTIFIER_REPLICAS:-1}
+    networks:
+      - netguard-internal
+
+  # ============================================================================
+  # Frontend (Multi-stage React Build + Unprivileged Nginx Reverse Proxy)
+  # ============================================================================
+  frontend:
+    image: ghcr.io/nandhakumar-io/netguard-frontend:${FRONTEND_TAG:-local}
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-6001}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    <<: *security-hardening
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    networks:
+      - netguard-edge
+      - netguard-internal
+
+  # ============================================================================
+  # Optional Profiles: SSO (Keycloak), Simulation (Batfish), Audit (Fabric)
+  # ============================================================================
+  keycloak-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    profiles: ["sso", "full"]
+    environment:
+      POSTGRES_USER: ${KEYCLOAK_DB_USER:-keycloak}
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD must be set}
+      POSTGRES_DB: ${KEYCLOAK_DB_NAME:-keycloak}
+    volumes:
+      - netguard_keycloakdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U ${KEYCLOAK_DB_USER:-keycloak} -d ${KEYCLOAK_DB_NAME:-keycloak}
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    <<: *security-hardening
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - SETGID
+      - SETUID
+      - DAC_OVERRIDE
+    networks:
+      - netguard-identity
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    restart: unless-stopped
+    profiles: ["sso", "full"]
+    ports:
+      - "127.0.0.1:${KEYCLOAK_PORT:-8080}:8080"
+    command: ["start"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/${KEYCLOAK_DB_NAME:-keycloak}
+      KC_DB_USERNAME: ${KEYCLOAK_DB_USER:-keycloak}
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:?KEYCLOAK_ADMIN must be set}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD must be set}
+      KC_HOSTNAME: ${KEYCLOAK_HOSTNAME:-localhost}
+      KC_HOSTNAME_STRICT: "false"
+      KC_PROXY_HEADERS: xforwarded
+      KC_HTTP_ENABLED: "true"
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    tmpfs:
+      - /tmp
+      - /opt/keycloak/data/tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+    networks:
+      - netguard-edge
+      - netguard-identity
+
   batfish:
     image: batfish/allinone:latest
     restart: unless-stopped
+    profiles: ["simulation", "full"]
     volumes:
-    - netguard_batfishdata:/data
+      - netguard_batfishdata:/data
     healthcheck:
-      test:
-      - CMD-SHELL
-      - "wget -qO- --tries=1 http://127.0.0.1:9996/ || exit 1"
+      test: ["CMD-SHELL", "wget -qO- --tries=1 http://127.0.0.1:9996/ || exit 1"]
       interval: 15s
       timeout: 10s
       retries: 10
       start_period: 30s
     security_opt:
-    - no-new-privileges:true
+      - no-new-privileges:true
     cap_drop:
-    - ALL
+      - ALL
     cap_add:
-    - CHOWN
-    - SETUID
-    - SETGID
+      - CHOWN
+      - SETUID
+      - SETGID
     networks:
-    - netguard-internal
+      - netguard-internal
     deploy:
       resources:
         limits:
           cpus: "2.0"
           memory: 4G
 
-  # --- Hyperledger Fabric Gateway sidecar (Section 3/19/20).
-  # Wraps the Fabric SDK and exposes the evidence REST API that
-  # fabric_gateway_client.py in the backend calls.  Gated behind
-  # `profiles: [fabric]` so a plain `docker compose up` doesn't try to start
-  # a Fabric sidecar that requires TLS certs/FABRIC_GATEWAY_API_KEY to be set.
-  # Enable with:  docker compose --profile fabric up
-  # In mock mode (FABRIC_MOCK_MODE=true, the default) no real Fabric network
-  # is needed -- records live in-process and transaction IDs are synthesized,
-  # letting every evidence feature work locally without a peer/orderer stack.
   fabric-gateway:
     build:
       context: ./fabric/gateway
       dockerfile: Dockerfile
     restart: unless-stopped
-    profiles:
-    - fabric
+    profiles: ["fabric", "full"]
     environment:
-      # Required in production (FABRIC_MOCK_MODE=false): sidecar startup validation
-      # will refuse to serve if the key is absent or shorter than 32 characters.
-      # In mock mode (default) it is optional but strongly recommended.
       FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
       FABRIC_MOCK_MODE: ${FABRIC_MOCK_MODE:-true}
       FABRIC_PEER_ENDPOINT: ${FABRIC_PEER_ENDPOINT:-}
@@ -1005,26 +726,19 @@ services:
       FABRIC_TLS_CERT_PATH: ${FABRIC_TLS_CERT_PATH:-}
       FABRIC_CERT_PATH: ${FABRIC_CERT_PATH:-}
       FABRIC_KEY_PATH: ${FABRIC_KEY_PATH:-}
-      # Never set to true in production — exposes raw error details in HTTP 500s.
-      FABRIC_DEBUG_ERRORS: 'false'
+      FABRIC_DEBUG_ERRORS: "false"
     healthcheck:
       test:
-      - CMD
-      - python3
-      - -c
-      - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9000/healthz',timeout=3).status==200 else 1)"
+        - CMD
+        - python3
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9000/healthz',timeout=3).status==200 else 1)
       interval: 10s
       timeout: 5s
       retries: 5
-    read_only: true
-    tmpfs:
-    - /tmp
-    security_opt:
-    - no-new-privileges:true
-    cap_drop:
-    - ALL
+    <<: *security-hardening
     networks:
-    - netguard-internal
+      - netguard-internal
     deploy:
       resources:
         limits:
@@ -1032,22 +746,25 @@ services:
           memory: 128M
 
 volumes:
-  netguard_batfishdata: null
-  netguard_pgdata: null
-  netguard_natsdata: null
-  netguard_vmdata: null
-  netguard_grafanadata: null
-  netguard_backups: null
-  netguard_recordings: null
-  netguard_openbaodata: null
-  netguard_keycloakdata: null
+  netguard_batfishdata:
+  netguard_pgdata:
+  netguard_natsdata:
+  netguard_vmdata:
+  netguard_grafanadata:
+  netguard_backups:
+  netguard_recordings:
+  netguard_openbaodata:
+  netguard_keycloakdata:
+
 networks:
-  proxy:
-    external: true
-  netguard-internal: null
+  netguard-edge:
+    driver: bridge
+  netguard-internal:
+    driver: bridge
   netguard-execution:
     internal: true
   netguard-secrets:
     internal: true
     driver: bridge
-  netguard-identity: null
+  netguard-identity:
+    driver: bridge

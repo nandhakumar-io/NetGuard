@@ -39,6 +39,7 @@ a bypass:
 import sqlalchemy as sa
 
 from alembic import op
+from migration_helpers import add_column_if_missing, create_unique_constraint_if_missing
 
 revision = "0119"
 down_revision = "0118"
@@ -47,9 +48,9 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("audit_logs", sa.Column("seq", sa.BigInteger(), nullable=True))
-    op.add_column("audit_logs", sa.Column("prev_hash", sa.String(length=64), nullable=True))
-    op.add_column("audit_logs", sa.Column("record_hash", sa.String(length=64), nullable=True))
+    add_column_if_missing("audit_logs", sa.Column("seq", sa.BigInteger(), nullable=True))
+    add_column_if_missing("audit_logs", sa.Column("prev_hash", sa.String(length=64), nullable=True))
+    add_column_if_missing("audit_logs", sa.Column("record_hash", sa.String(length=64), nullable=True))
 
     op.execute("CREATE SEQUENCE IF NOT EXISTS audit_logs_seq_seq")
     op.execute(
@@ -74,7 +75,7 @@ def upgrade() -> None:
         "SELECT setval('audit_logs_seq_seq', COALESCE((SELECT MAX(seq) FROM audit_logs), 0) + 1, false)"
     )
     op.alter_column("audit_logs", "seq", nullable=False)
-    op.create_unique_constraint("uq_audit_logs_seq", "audit_logs", ["seq"])
+    create_unique_constraint_if_missing("uq_audit_logs_seq", "audit_logs", ["seq"])
 
     # --- Hash-chaining trigger (fires on INSERT only; UPDATE is blocked
     # separately below before it could ever touch a hash column anyway) ---

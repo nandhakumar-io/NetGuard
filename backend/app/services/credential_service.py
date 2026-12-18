@@ -136,14 +136,33 @@ def _try_openbao(credential_ref: str | None) -> str | None:
     return secret.get("password") or secret.get("value")
 
 
+def _try_aws_secrets_manager(credential_ref: str | None, field_names: tuple[str, ...] = ("password", "value", "api_token")) -> str | None:
+    """Resolve `credential_ref` from AWS Secrets Manager when enabled."""
+    if not credential_ref or not getattr(settings, "AWS_SECRETS_MANAGER_ENABLED", False):
+        return None
+    from app.services import aws_service
+
+    prefix = (getattr(settings, "AWS_SECRETS_MANAGER_PREFIX", "netguard/devices/") or "").rstrip("/")
+    secret_id = f"{prefix}/{credential_ref}" if prefix and not credential_ref.startswith(prefix) else credential_ref
+    secret = aws_service.get_secret_value(secret_id)
+    if isinstance(secret, str):
+        return secret
+    if isinstance(secret, dict):
+        for key in field_names:
+            val = secret.get(key)
+            if val:
+                return str(val)
+    return None
+
+
 def get_ssh_password(device: Device) -> str:
     """Resolve the SSH password for a device.
 
     Priority: OpenBao (if this process is configured for it -- see
-    _try_openbao), then the DB-encrypted password set via POST
-    /devices/{id}/ssh-credentials, then the legacy ssh_credential_ref ->
-    NETGUARD_CRED_<REF> env var, then (development only)
-    NETGUARD_CRED_DEFAULT.
+    _try_openbao), AWS Secrets Manager (if enabled), then the DB-encrypted
+    password set via POST /devices/{id}/ssh-credentials, then the legacy
+    ssh_credential_ref -> NETGUARD_CRED_<REF> env var, then (development
+    only) NETGUARD_CRED_DEFAULT.
 
     Raises CredentialNotFoundError (rather than silently deploying with an
     empty/wrong password) if none of those resolve to anything -- a missing
@@ -153,6 +172,10 @@ def get_ssh_password(device: Device) -> str:
     openbao_password = _try_openbao(device.ssh_credential_ref)
     if openbao_password:
         return openbao_password
+
+    aws_password = _try_aws_secrets_manager(device.ssh_credential_ref, ("password", "value"))
+    if aws_password:
+        return aws_password
 
     if device.ssh_password_encrypted:
         password = crypto.decrypt_device_credential(device.ssh_password_encrypted)
@@ -246,6 +269,40 @@ def set_gnmi_password(device: Device, password: str) -> None:
     Pass "" to explicitly clear it. Caller is responsible for db.commit()."""
     device.gnmi_password_encrypted = crypto.encrypt_device_credential(password) if password else None
     if password:
+        device.credentials_rotated_at = datetime.now(timezone.utc)
+
+
+def get_api_token(device: Device) -> str | None:
+    """Resolve the cloud/controller API token for a device (Meraki, Mist, UniFi, etc.).
+
+    Checks OpenBao -> AWS Secrets Manager -> Device.api_token_encrypted ->
+    NETGUARD_CRED_<REF> env var. Returns None rather than raising so AWS IAM-role
+    devices (which need no token) degrade cleanly.
+    """
+    ref = getattr(device, "ssh_credential_ref", None)
+    if ref:
+        ob = _try_openbao(ref)
+        if ob:
+            return ob
+        aws_tok = _try_aws_secrets_manager(ref, ("api_token", "token", "value", "password"))
+        if aws_tok:
+            return aws_tok
+    enc = getattr(device, "api_token_encrypted", None)
+    if enc:
+        tok = crypto.decrypt_device_credential(enc)
+        if tok:
+            return tok
+    if ref:
+        env_tok = _fetch_from_env(ref)
+        if env_tok:
+            return env_tok
+    return None
+
+
+def set_api_token(device: Device, api_token: str) -> None:
+    """Encrypt and store a cloud/controller API token on the Device row."""
+    device.api_token_encrypted = crypto.encrypt_device_credential(api_token) if api_token else None
+    if api_token:
         device.credentials_rotated_at = datetime.now(timezone.utc)
 
 

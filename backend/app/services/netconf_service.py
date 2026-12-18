@@ -22,6 +22,7 @@ from app.services.config_format_service import (
     strip_junos_readonly_attrs,
     strip_rpc_envelope,
 )
+from app.services.platform_drivers import resolve_platform_profile
 
 logger = logging.getLogger("netguard.netconf")
 
@@ -76,6 +77,7 @@ class NetconfResult:
 # way); Arista EOS's NETCONF support is close enough to the plain IETF
 # model that ncclient has no dedicated handler for it, so it stays on
 # "default" -- same as Linux, which isn't a NETCONF target at all.
+
 _VENDOR_DEVICE_PARAMS = {
     "cisco": "iosxe",
     "juniper": "junos",
@@ -84,7 +86,9 @@ _VENDOR_DEVICE_PARAMS = {
 }
 
 
-def _device_params_for_vendor(vendor: str | None) -> dict:
+def _device_params_for_vendor(vendor: str | None, platform: str | None = None) -> dict:
+    if platform:
+        return {"name": resolve_platform_profile(vendor, platform).netconf_device_params}
     name = _VENDOR_DEVICE_PARAMS.get((vendor or "").lower(), "default")
     return {"name": name}
 
@@ -96,13 +100,14 @@ def _connect(
     password: str,
     device_params: dict | None = None,
     vendor: str | None = None,
+    platform: str | None = None,
 ):
     from ncclient import manager
     from ncclient.transport.errors import SSHError
 
     from app.core.config import settings
 
-    resolved_device_params = device_params or _device_params_for_vendor(vendor)
+    resolved_device_params = device_params or _device_params_for_vendor(vendor, platform)
     attempts = max(1, settings.NETCONF_CONNECT_RETRIES + 1)
     last_exc: Exception | None = None
     for attempt in range(attempts):
@@ -306,6 +311,7 @@ def get_config(
     password: str,
     source: str = "running",
     vendor: str | None = None,
+    platform: str | None = None,
 ) -> NetconfResult:
     """<get-config> for a datastore (running/candidate/startup). Used to
     pull the current config before a Digital Twin simulation or drift
@@ -314,7 +320,7 @@ def get_config(
     start = time.perf_counter()
     request_xml = f'<get-config><source><{source}/></source></get-config>'
     try:
-        with _connect(ip_address, port, username, password, vendor=vendor) as conn:
+        with _connect(ip_address, port, username, password, vendor=vendor, platform=platform) as conn:
             reply = conn.get_config(source=source)
             elapsed = (time.perf_counter() - start) * 1000
             content = strip_rpc_envelope(str(reply)) or str(reply)
@@ -333,6 +339,7 @@ def push_config(
     target: str = "candidate",
     vendor: str | None = None,
     use_lock: bool = True,
+    platform: str | None = None,
 ) -> NetconfResult:
     """Lock -> edit-config -> validate -> commit -> unlock, in order.
 
@@ -592,7 +599,7 @@ def push_config(
     else:
         request_xml = f'<edit-config><target><{target}/></target>{config_xml}</edit-config>'
     try:
-        with _connect(ip_address, port, username, password, vendor=vendor) as conn:
+        with _connect(ip_address, port, username, password, vendor=vendor, platform=platform) as conn:
             caps = list(conn.server_capabilities or [])
 
             if used_cli_config_data and not any("cisco-ia" in c.lower() for c in caps):
@@ -653,14 +660,14 @@ def push_config(
 
 
 def discover_capabilities(
-    ip_address: str, port: int, username: str, password: str, vendor: str | None = None
+    ip_address: str, port: int, username: str, password: str, vendor: str | None = None, platform: str | None = None
 ) -> list[str] | None:
     """Returns the server's advertised NETCONF <hello> capabilities, or
     None if the device couldn't be reached over NETCONF at all -- used to
     populate Device.capabilities and confirm supports_netconf.
     """
     try:
-        with _connect(ip_address, port, username, password, vendor=vendor) as conn:
+        with _connect(ip_address, port, username, password, vendor=vendor, platform=platform) as conn:
             return list(conn.server_capabilities)
     except Exception:  # noqa: BLE001
         return None

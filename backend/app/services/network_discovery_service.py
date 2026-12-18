@@ -250,16 +250,27 @@ def _snmp_identify(ip_address: str, community: str | None) -> tuple[str | None, 
 # specific free-text guess available, narrowed to NetGuard's actual enum
 # only at import time.
 _SYSDESCR_VENDOR_KEYWORDS: list[tuple[str, str]] = [
+    ("meraki", "meraki"),
+    ("juniper mist", "mist"),
+    ("mist systems", "mist"),
     ("cisco", "cisco"),
     ("ios-xe", "cisco"),
+    ("ios xr", "cisco"),
+    ("ios-xr", "cisco"),
+    ("c9800", "cisco"),
     ("nx-os", "cisco"),
     ("juniper", "juniper"),
     ("junos", "juniper"),
+    ("junos evo", "juniper"),
     ("arista", "arista"),
     ("eos version", "arista"),
     ("fortinet", "fortinet"),
     ("fortigate", "fortinet"),
+    ("palo alto", "paloalto"),
+    ("pan-os", "paloalto"),
     ("aruba", "aruba"),
+    ("ubiquiti", "ubiquiti"),
+    ("unifi", "ubiquiti"),
     ("mikrotik", "mikrotik"),
     ("routeros", "mikrotik"),
     ("hp procurve", "hp"),
@@ -269,6 +280,7 @@ _SYSDESCR_VENDOR_KEYWORDS: list[tuple[str, str]] = [
     ("tl-sg", "tplink"),   # TP-Link's own SG-series switch model prefix (e.g. TL-SG3428)
     ("t1600g", "tplink"),  # TP-Link T1600G/T2600G JetStream managed switch families
     ("t2600g", "tplink"),
+    ("amazon", "aws"),
     ("linux", "linux"),
     ("ubuntu", "linux"),
 ]

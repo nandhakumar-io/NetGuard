@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import nats
@@ -23,7 +24,7 @@ import nats
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.device_gateway import executor, terminal_executor, validator
-from app.schemas.device_job import DeviceJobRequest, DeviceJobResult
+from app.schemas.device_job import DeviceJobRequest, DeviceJobResult, DeviceOperation
 from app.schemas.terminal_job import (
     TERMINAL_OPEN_SUBJECT,
     TERMINAL_RESULT_SUBJECT_PREFIX,
@@ -39,109 +40,148 @@ JOBS_RESULT_SUBJECT_PREFIX = "jobs.result"
 
 # Terminal sessions run for a long time (up to terminal_executor's own
 # idle timeout) and are user-interactive, so they are NOT put through the
-# same MAX_CONCURRENT_JOBS semaphore as one-shot config jobs -- one slow
-# operator typing in a shell must never block config-deploy jobs from
-# being picked up. Bounded separately instead.
+# job semaphores.
 MAX_CONCURRENT_TERMINALS = 20
 
-# Bounded so a burst of jobs can't exhaust the Gateway's own resources —
-# this process talks directly to devices, so it deliberately does not
-# try to be a high-throughput queue consumer.
-MAX_CONCURRENT_JOBS = 8
+# Backward-compatible module constants derived from settings defaults;
+# polls and config/deploy executions get separate semaphores so a 300-switch
+# SNMP sweep never stalls urgent deploys/rollbacks (and vice versa).
+MAX_CONCURRENT_POLL_JOBS = max(1, int(getattr(settings, "DEVICE_GATEWAY_MAX_CONCURRENT_POLLS", 32)))
+MAX_CONCURRENT_JOBS = max(1, int(getattr(settings, "DEVICE_GATEWAY_MAX_CONCURRENT_EXEC_JOBS", 16)))
 
 
-async def _handle_message(msg, semaphore: asyncio.Semaphore, nc) -> None:
-    async with semaphore:
+async def _handle_message(
+    msg,
+    poll_semaphore: asyncio.Semaphore,
+    exec_semaphore: asyncio.Semaphore,
+    job_pool: ThreadPoolExecutor,
+    nc,
+) -> None:
+    try:
+        job = DeviceJobRequest.model_validate_json(msg.data)
+    except Exception as exc:  # noqa: BLE001 - malformed input, never crash the loop
+        logger.warning("device_gateway: dropped unparseable job message: %s", exc)
+        return
+
+    sem = poll_semaphore if job.operation == DeviceOperation.SNMP_POLL else exec_semaphore
+    async with sem:
         db = SessionLocal()
-        job: DeviceJobRequest | None = None
         try:
-            job = DeviceJobRequest.model_validate_json(msg.data)
-        except Exception as exc:  # noqa: BLE001 - malformed input, never crash the loop
-            logger.warning("device_gateway: dropped unparseable job message: %s", exc)
-            db.close()
-            return
+            try:
+                device = validator.validate(job, db, settings.DEVICE_JOB_SIGNING_KEY)
+            except validator.JobRejected as exc:
+                logger.warning("device_gateway: rejected job %s: %s", job.job_id, exc)
+                try:
+                    audit_service.record_event(
+                        db,
+                        actor=f"user:{job.requested_by}",
+                        action=f"device_job.{job.operation.value}",
+                        result="rejected",
+                        device_hostname=job.device_id,
+                        change_request_id=job.change_request_id,
+                        detail=str(exc),
+                        tenant_id=job.tenant_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("device_gateway: audit log failed on rejection for %s", job.job_id)
+                result = DeviceJobResult(
+                    job_id=job.job_id,
+                    success=False,
+                    error=f"rejected: {exc}",
+                    executed_at=datetime.now(timezone.utc).isoformat(),
+                )
+                await nc.publish(
+                    f"{JOBS_RESULT_SUBJECT_PREFIX}.{job.job_id}",
+                    result.model_dump_json().encode("utf-8"),
+                )
+                return
 
-        try:
-            device = validator.validate(job, db, settings.DEVICE_JOB_SIGNING_KEY)
-        except validator.JobRejected as exc:
-            logger.warning("device_gateway: rejected job %s: %s", job.job_id, exc)
-            audit_service.record_event(
-                db,
-                actor=f"user:{job.requested_by}",
-                action=f"device_job.{job.operation.value}",
-                result="rejected",
-                device_hostname=job.device_id,
-                change_request_id=job.change_request_id,
-                detail=str(exc),
-                tenant_id=job.tenant_id,
-            )
-            result = DeviceJobResult(
-                job_id=job.job_id,
-                success=False,
-                error=f"rejected: {exc}",
-                executed_at=datetime.now(timezone.utc).isoformat(),
-            )
+            job_timeout = max(5.0, float(getattr(settings, "DEVICE_GATEWAY_JOB_TIMEOUT_SECONDS", 110.0)))
+            loop = asyncio.get_running_loop()
+            try:
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(job_pool, executor.execute, job, device, db),
+                    timeout=job_timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "device_gateway: job %s (%s on %s) exceeded %.1fs timeout",
+                    job.job_id, job.operation.value, device.hostname, job_timeout,
+                )
+                result = DeviceJobResult(
+                    job_id=job.job_id,
+                    success=False,
+                    error=f"execution timed out after {job_timeout:.0f}s",
+                    executed_at=datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("device_gateway: unexpected error executing job %s", job.job_id)
+                result = DeviceJobResult(
+                    job_id=job.job_id,
+                    success=False,
+                    error=f"execution error: {exc}",
+                    executed_at=datetime.now(timezone.utc).isoformat(),
+                )
+
+            try:
+                audit_service.record_event(
+                    db,
+                    actor=f"user:{job.requested_by}",
+                    action=f"device_job.{job.operation.value}",
+                    result="success" if result.success else "failure",
+                    device_hostname=device.hostname,
+                    change_request_id=job.change_request_id,
+                    detail=result.error or "",
+                    tenant_id=job.tenant_id,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("device_gateway: audit log failed for job %s", job.job_id)
+
             await nc.publish(
-                f"{JOBS_RESULT_SUBJECT_PREFIX}.{job.job_id}", result.model_dump_json().encode("utf-8")
+                f"{JOBS_RESULT_SUBJECT_PREFIX}.{job.job_id}",
+                result.model_dump_json().encode("utf-8"),
             )
-            db.close()
-            return
-
-        try:
-            result = executor.execute(job, device, db)
         finally:
-            audit_service.record_event(
-                db,
-                actor=f"user:{job.requested_by}",
-                action=f"device_job.{job.operation.value}",
-                result="success" if result.success else "failure",
-                device_hostname=device.hostname,
-                change_request_id=job.change_request_id,
-                detail=result.error or "",
-                tenant_id=job.tenant_id,
-            )
-
-        await nc.publish(
-            f"{JOBS_RESULT_SUBJECT_PREFIX}.{job.job_id}", result.model_dump_json().encode("utf-8")
-        )
-        db.close()
+            db.close()
 
 
 async def _handle_terminal_open(msg, terminal_semaphore: asyncio.Semaphore, nc) -> None:
-    db = SessionLocal()
-    req: TerminalOpenRequest | None = None
     try:
         req = TerminalOpenRequest.model_validate_json(msg.data)
     except Exception as exc:  # noqa: BLE001 - malformed input, never crash the loop
         logger.warning("device_gateway: dropped unparseable terminal-open message: %s", exc)
-        db.close()
         return
 
+    db = SessionLocal()
     try:
-        device, user = validator.validate_terminal_open(req, db, settings.DEVICE_JOB_SIGNING_KEY)
-    except validator.JobRejected as exc:
-        logger.warning("device_gateway: rejected terminal open %s: %s", req.session_id, exc)
+        try:
+            device, user = validator.validate_terminal_open(req, db, settings.DEVICE_JOB_SIGNING_KEY)
+        except validator.JobRejected as exc:
+            logger.warning("device_gateway: rejected terminal open %s: %s", req.session_id, exc)
+            audit_service.record_event(
+                db, actor=f"user:{req.requested_by}", action="terminal.open", result="rejected",
+                device_hostname=req.device_id, detail=str(exc), tenant_id=req.tenant_id,
+            )
+            result = TerminalOpenResult(session_id=req.session_id, accepted=False, error=f"rejected: {exc}")
+            await nc.publish(
+                f"{TERMINAL_RESULT_SUBJECT_PREFIX}.{req.session_id}", result.model_dump_json().encode("utf-8")
+            )
+            return
+
         audit_service.record_event(
-            db, actor=f"user:{req.requested_by}", action="terminal.open", result="rejected",
-            device_hostname=req.device_id, detail=str(exc), tenant_id=req.tenant_id,
+            db, actor=user.email, action="terminal.open", result="accepted",
+            device_hostname=device.hostname, tenant_id=req.tenant_id,
         )
-        result = TerminalOpenResult(session_id=req.session_id, accepted=False, error=f"rejected: {exc}")
+        result = TerminalOpenResult(session_id=req.session_id, accepted=True)
         await nc.publish(
-            f"{TERMINAL_RESULT_SUBJECT_PREFIX}.{req.session_id}", result.model_dump_json().encode("utf-8")
+            f"{TERMINAL_RESULT_SUBJECT_PREFIX}.{req.session_id}",
+            result.model_dump_json().encode("utf-8"),
         )
-        db.close()
-        return
-
-    audit_service.record_event(
-        db, actor=user.email, action="terminal.open", result="accepted",
-        device_hostname=device.hostname, tenant_id=req.tenant_id,
-    )
-    result = TerminalOpenResult(session_id=req.session_id, accepted=True)
-    await nc.publish(f"{TERMINAL_RESULT_SUBJECT_PREFIX}.{req.session_id}", result.model_dump_json().encode("utf-8"))
-
-    username = device.ssh_username or "admin"
-    hostname, requested_by = device.hostname, req.requested_by
-    db.close()  # run_session opens its own DB session internally (long-lived)
+        username = device.ssh_username or "admin"
+        hostname, requested_by = device.hostname, req.requested_by
+        user_email = user.email
+    finally:
+        db.close()  # run_session opens its own DB session internally (long-lived)
 
     async with terminal_semaphore:
         try:
@@ -150,7 +190,7 @@ async def _handle_terminal_open(msg, terminal_semaphore: asyncio.Semaphore, nc) 
             audit_db = SessionLocal()
             try:
                 audit_service.record_event(
-                    audit_db, actor=user.email, action="terminal.closed", result="success",
+                    audit_db, actor=user_email, action="terminal.closed", result="success",
                     device_hostname=hostname, tenant_id=req.tenant_id,
                 )
             finally:
@@ -161,35 +201,45 @@ async def run() -> None:
     settings.validate_production_secrets() if hasattr(settings, "validate_production_secrets") else None
 
     nc = await nats.connect(servers=[settings.NATS_URL], name="netguard-device-gateway")
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+    poll_semaphore = asyncio.Semaphore(MAX_CONCURRENT_POLL_JOBS)
+    exec_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
     terminal_semaphore = asyncio.Semaphore(MAX_CONCURRENT_TERMINALS)
+    job_pool = ThreadPoolExecutor(
+        max_workers=MAX_CONCURRENT_POLL_JOBS + MAX_CONCURRENT_JOBS,
+        thread_name_prefix="gw-exec",
+    )
 
     async def _cb(msg):
-        # Fire-and-forget per message so one slow device call doesn't
-        # block the subscription's delivery of the next job; concurrency
-        # is bounded by the semaphore, not by NATS delivery.
-        asyncio.create_task(_handle_message(msg, semaphore, nc))
+        # Fire-and-forget per message onto the bounded worker thread pool so
+        # one slow device call never blocks the NATS event loop, terminal
+        # WebSockets, or concurrent jobs across other devices.
+        asyncio.create_task(_handle_message(msg, poll_semaphore, exec_semaphore, job_pool, nc))
 
     async def _terminal_cb(msg):
         asyncio.create_task(_handle_terminal_open(msg, terminal_semaphore, nc))
 
-    sub = await nc.subscribe(JOBS_REQUEST_SUBJECT, cb=_cb)
-    terminal_sub = await nc.subscribe(TERMINAL_OPEN_SUBJECT, cb=_terminal_cb)
+    sub = await nc.subscribe(JOBS_REQUEST_SUBJECT, queue="netguard-device-gateway", cb=_cb)
+    terminal_sub = await nc.subscribe(
+        TERMINAL_OPEN_SUBJECT, queue="netguard-device-gateway-terminal", cb=_terminal_cb
+    )
     logger.info(
-        "device_gateway: subscribed to %s and %s, awaiting jobs",
-        JOBS_REQUEST_SUBJECT, TERMINAL_OPEN_SUBJECT,
+        "device_gateway: subscribed to %s and %s (polls=%d, exec=%d), awaiting jobs",
+        JOBS_REQUEST_SUBJECT, TERMINAL_OPEN_SUBJECT, MAX_CONCURRENT_POLL_JOBS, MAX_CONCURRENT_JOBS,
     )
 
     stop = asyncio.Event()
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
 
-    await stop.wait()
-    logger.info("device_gateway: shutting down")
-    await sub.unsubscribe()
-    await terminal_sub.unsubscribe()
-    await nc.drain()
+    try:
+        await stop.wait()
+    finally:
+        logger.info("device_gateway: shutting down")
+        await sub.unsubscribe()
+        await terminal_sub.unsubscribe()
+        await nc.drain()
+        job_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def main() -> None:

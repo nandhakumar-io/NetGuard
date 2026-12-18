@@ -23,7 +23,7 @@ not-subscribed rather than trusting a possibly-ancient active flag.
 """
 import sqlalchemy as sa
 
-from alembic import op
+from migration_helpers import add_column_if_missing
 
 revision = "0122"
 down_revision = "0121"
@@ -32,11 +32,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column(
+    add_column_if_missing(
         "devices",
         sa.Column("gnmi_subscription_active", sa.Boolean(), nullable=False, server_default=sa.false()),
     )
-    op.add_column(
+    add_column_if_missing(
         "devices",
         sa.Column("gnmi_subscription_heartbeat_at", sa.DateTime(timezone=True), nullable=True),
     )

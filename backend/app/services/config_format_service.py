@@ -535,21 +535,51 @@ def _parse_interfaces_junos_opstate_xml(raw: str) -> list[InterfaceStatus]:
 
 def _parse_interfaces_json(raw: str) -> list[InterfaceStatus]:
     data = json.loads(raw)
-    container = data.get("ietf-interfaces:interfaces") or data.get("interfaces") or data
+    container = (
+        data.get("ietf-interfaces:interfaces")
+        or data.get("openconfig-interfaces:interfaces")
+        or data.get("interfaces")
+        or data
+    )
     entries = container.get("interface", []) if isinstance(container, dict) else []
     results = []
     for iface in entries:
+        state = iface.get("state") if isinstance(iface.get("state"), dict) else {}
+        cfg = iface.get("config") if isinstance(iface.get("config"), dict) else {}
+        enabled = state.get("enabled", cfg.get("enabled", iface.get("enabled", True)))
+        oper = state.get("oper-status") or iface.get("oper-status")
+        admin = state.get("admin-status") or iface.get("admin-status") or ("up" if enabled else "down")
+        mtu = state.get("mtu") or cfg.get("mtu") or iface.get("mtu")
+
         status = InterfaceStatus(
-            name=iface.get("name", "?"),
-            description=iface.get("description"),
-            admin_status="up" if iface.get("enabled", True) else "down",
-            oper_status=iface.get("oper-status") or iface.get("admin-status"),
+            name=iface.get("name") or state.get("name") or "?",
+            description=state.get("description") or cfg.get("description") or iface.get("description"),
+            admin_status=str(admin).lower() if admin else None,
+            oper_status=str(oper).lower() if oper else None,
+            mtu=_safe_int(str(mtu)) if mtu is not None else None,
         )
+        # IETF ipv4/ipv6 addresses
         for addr in (iface.get("ietf-ip:ipv4", {}) or {}).get("address", []):
             ip = addr.get("ip")
             prefix = addr.get("prefix-length")
             if ip:
                 status.ip_addresses.append(f"{ip}/{prefix}" if prefix else ip)
+        # OpenConfig subinterfaces -> ipv4/ipv6 addresses
+        subifs = ((iface.get("subinterfaces") or {}).get("subinterface")) or []
+        for sub in subifs:
+            for proto_key in ("openconfig-if-ip:ipv4", "ipv4", "openconfig-if-ip:ipv6", "ipv6"):
+                addrs = ((sub.get(proto_key) or {}).get("addresses") or {}).get("address") or []
+                for addr in addrs:
+                    state_a = addr.get("state") or {}
+                    cfg_a = addr.get("config") or {}
+                    ip = state_a.get("ip") or cfg_a.get("ip") or addr.get("ip")
+                    prefix = (
+                        state_a.get("prefix-length")
+                        or cfg_a.get("prefix-length")
+                        or addr.get("prefix-length")
+                    )
+                    if ip:
+                        status.ip_addresses.append(f"{ip}/{prefix}" if prefix is not None else ip)
         results.append(status)
     return results
 

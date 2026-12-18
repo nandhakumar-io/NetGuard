@@ -1,4 +1,16 @@
-export type DeviceVendor = "cisco" | "juniper" | "arista" | "linux";
+export type DeviceVendor =
+  | "cisco"
+  | "juniper"
+  | "arista"
+  | "linux"
+  | "tplink"
+  | "meraki"
+  | "mist"
+  | "aws"
+  | "aruba"
+  | "ubiquiti"
+  | "fortinet"
+  | "paloalto";
 export type DeviceStatus = "online" | "offline" | "degraded" | "unknown";
 
 export type DeviceLifecycleState = "staging" | "production" | "decommissioned";
@@ -32,6 +44,13 @@ export interface Device {
   netconf_port?: number | null;
   supports_restconf?: boolean;
   restconf_url?: string | null;
+  supports_cloud_api?: boolean;
+  supports_ssm?: boolean;
+  cloud_provider?: string | null;
+  cloud_region?: string | null;
+  cloud_account_id?: string | null;
+  cloud_resource_id?: string | null;
+  api_endpoint?: string | null;
   platform?: string | null;
   model?: string | null;
   serial_number?: string | null;

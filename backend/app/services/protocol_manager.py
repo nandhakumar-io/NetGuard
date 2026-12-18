@@ -23,6 +23,7 @@ Extending Device with protocol-specific credential refs is a schema change
 outside this integration's scope (Device is one of the "already
 implemented, do not regenerate" models).
 """
+import json
 import logging
 import time
 import uuid
@@ -36,13 +37,17 @@ from app.models.protocol_operation import ProtocolName, ProtocolOperation
 from app.services import (
     alert_service,
     audit_service,
+    aws_service,
+    cloud_network_service,
     credential_service,
     deployment_engine,
     netconf_service,
     restconf_service,
+    snmp_service,
 )
 from app.services.config_format_service import looks_like_json, looks_like_xml
 from app.services.credential_service import CredentialNotFoundError
+from app.services.platform_drivers import resolve_platform_profile
 
 logger = logging.getLogger("netguard.protocol_manager")
 
@@ -70,22 +75,24 @@ class ProtocolResult:
     startup_config: str | None = None
 
 
-def select_protocol(device: Device) -> str:
-    """NETCONF first, then RESTCONF, then plain SSH -- SSH is the
-    universal fallback since deployment_engine/Netmiko only needs
-    ssh_username + a credential ref, which every device already has.
+_CLOUD_NATIVE_VENDORS = {"meraki", "mist", "aws"}
 
-    Returns a plain string ("netconf" / "restconf" / "ssh"), deliberately
-    kept separate from ProtocolOperation's ProtocolName enum (which only
-    has NETCONF/RESTCONF/SNMP -- no SSH member; see the note in _record()
-    on why we don't widen that enum). Using strings here means the
-    `if protocol == "netconf"` dispatch in every method below can't
-    accidentally alias "no NETCONF support" onto ProtocolName.NETCONF.
+
+def select_protocol(device: Device) -> str:
+    """Select the best management transport for a device:
+    cloud_api > netconf > restconf > ssm > ssh.
     """
+    vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor or "")
+    if getattr(device, "supports_cloud_api", False):
+        return "cloud_api"
     if device.supports_netconf and device.netconf_port:
         return "netconf"
     if device.supports_restconf and device.restconf_url:
         return "restconf"
+    if getattr(device, "supports_ssm", False) and getattr(device, "cloud_resource_id", None):
+        return "ssm"
+    if vendor.lower() in _CLOUD_NATIVE_VENDORS and not device.ssh_username:
+        return "cloud_api"
     return "ssh"
 
 
@@ -214,27 +221,58 @@ class ProtocolManager:
             error=error, execution_time_ms=elapsed,
         )
 
+    def _record_cloud_result(self, operation: str, res: cloud_network_service.CloudResult) -> ProtocolResult:
+        return self._record(
+            protocol="restconf",
+            operation=f"cloud_api:{operation}",
+            success=res.success,
+            request=res.request_payload,
+            response=res.response_payload,
+            http_status=res.http_status,
+            error=res.error,
+            execution_time_ms=res.execution_time_ms,
+        )
+
+    def _run_ssm_command(self, operation: str, commands: list[str], request_text: str | None = None) -> ProtocolResult:
+        start = time.perf_counter()
+        ok, stdout, err = aws_service.ssm_run_command(
+            getattr(self.device, "cloud_resource_id", None) or "",
+            commands,
+            region=getattr(self.device, "cloud_region", None),
+        )
+        elapsed = (time.perf_counter() - start) * 1000
+        return self._record(
+            protocol="ssm",
+            operation=operation,
+            success=ok,
+            request=request_text,
+            response=stdout,
+            http_status=None,
+            error=err,
+            execution_time_ms=elapsed,
+        )
+
     def get_running_config(self) -> ProtocolResult:
         protocol = select_protocol(self.device)
+        if protocol == "cloud_api":
+            token = credential_service.get_api_token(self.device)
+            return self._record_cloud_result("get_running_config", cloud_network_service.get_running_config(self.device, token))
+        if protocol == "ssm":
+            return self._run_ssm_command("get_running_config", ["show running-config || ip addr && ip route"])
+
         creds = self._safe_credentials(protocol=protocol, operation="get_running_config")
         if isinstance(creds, ProtocolResult):
             return creds
         username, password = creds
+        vendor = self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
+        platform = getattr(self.device, "platform", None)
 
         if protocol == "netconf":
             result = netconf_service.get_config(
-                self.device.ip_address, self.device.netconf_port, username, password, source="running"
+                self.device.ip_address, self.device.netconf_port, username, password,
+                source="running", vendor=vendor, platform=platform,
             )
             if not result.success and self.device.ssh_username:
-                # NETCONF is marked supported on the device record but the
-                # live session failed (wrong port, feature not actually
-                # enabled, auth rejected over NETCONF specifically, etc.).
-                # Previously this was a hard failure -- "Backup" would
-                # error out even though the same device is perfectly
-                # reachable over SSH. Fall back to SSH/NAPALM instead of
-                # giving up, same tolerant "best available protocol"
-                # philosophy this class already uses for startup-config
-                # and everywhere else in the app.
                 logger.debug(
                     "NETCONF get_running_config failed for %s (%s); falling back to SSH",
                     self.device.hostname, result.error,
@@ -268,28 +306,42 @@ class ProtocolManager:
 
     def deploy_config(self, config_text: str) -> ProtocolResult:
         protocol = select_protocol(self.device)
+        if protocol == "cloud_api":
+            token = credential_service.get_api_token(self.device)
+            return self._record_cloud_result("deploy_config", cloud_network_service.deploy_config(self.device, token, config_text))
+        if protocol == "ssm":
+            commands = [line for line in config_text.splitlines() if line.strip()]
+            return self._run_ssm_command("deploy_config", commands, request_text="\n".join(commands))
+
         creds = self._safe_credentials(protocol=protocol, operation="deploy_config")
         if isinstance(creds, ProtocolResult):
             return creds
         username, password = creds
+        vendor = self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
+        platform = getattr(self.device, "platform", None)
 
         if protocol == "netconf":
-            if looks_like_xml(config_text):
-                vendor = self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
+            if looks_like_xml(config_text) or vendor.lower() in ("cisco", "juniper"):
                 result = netconf_service.push_config(
-                    self.device.ip_address, self.device.netconf_port, username, password, config_text, vendor=vendor,
+                    self.device.ip_address, self.device.netconf_port, username, password,
+                    config_text, vendor=vendor, use_lock=getattr(self.device, "netconf_use_lock", True),
+                    platform=platform,
                 )
-                return self._record(
-                    protocol="netconf", operation="deploy_config", success=result.success,
-                    request=result.request_xml, response=result.response_xml, http_status=None,
-                    error=result.error, execution_time_ms=result.execution_time_ms,
-                )
+                if result.success or not self.device.ssh_username or looks_like_xml(config_text):
+                    return self._record(
+                        protocol="netconf", operation="deploy_config", success=result.success,
+                        request=result.request_xml, response=result.response_xml, http_status=None,
+                        error=result.error, execution_time_ms=result.execution_time_ms,
+                    )
+                logger.debug("NETCONF CLI push failed for %s (%s); falling back to SSH", self.device.hostname, result.error)
             else:
                 logger.debug("Config specifies NETCONF, but the payload is raw CLI (not XML). Falling back to SSH.")
 
         elif protocol == "restconf":
             if looks_like_json(config_text):
-                result = restconf_service.patch(self.device.restconf_url, "data", username, password, {"raw": config_text})
+                parsed = json.loads(config_text)
+                payload = parsed if isinstance(parsed, dict) else {"data": parsed}
+                result = restconf_service.patch(self.device.restconf_url, "data", username, password, payload)
                 return self._record(
                     protocol="restconf", operation="deploy_config", success=result.success,
                     request=result.request_body, response=result.response_body, http_status=result.http_status,
@@ -310,41 +362,6 @@ class ProtocolManager:
         )
 
     def backup_config(self) -> ProtocolResult:
-        """Reads the running config (via get_running_config) and returns it
-        as a ProtocolResult; the caller (config management API) is
-        responsible for turning that into a ConfigSnapshot via
-        snapshot_service, same as the deployment pipeline already does --
-        ProtocolManager doesn't duplicate that persistence logic.
-
-        Also attempts a genuine startup-config read and attaches it as
-        `result.startup_config`, so backups actually capture both
-        datastores instead of running-config only:
-          - NETCONF-capable devices: <get-config><source><startup/>.
-          - SSH-managed devices: NAPALM's get_config()["startup"] (the
-            same call get_running_config's SSH path already makes for
-            "running", just reading the other key).
-        RESTCONF has no equivalent standardized "read startup config"
-        primitive, so it stays running-config only. Either read failing
-        (unsupported platform, device rejects it, no startup datastore)
-        is swallowed here -- it's a best-effort addition to the backup,
-        never a reason to fail the backup itself.
-
-        Juniper/Junos is a special case, not just "another vendor that
-        might fail": Junos has no separate startup datastore reachable
-        over NETCONF at all -- <get-config><source><startup/></source>
-        is only valid for `running`/`candidate` on Junos, so this call
-        unconditionally came back as an rpc-error ("startup" isn't a
-        recognized <source> child) on every single Juniper device, every
-        single backup, and the Configuration tab's "Startup Config"
-        panel showed "unavailable" forever, not just on a bad poll. This
-        isn't actually a gap, though: Junos commits apply straight to
-        the active configuration and *are* what the box boots from next
-        (there's no separate "write mem" step the way IOS has one), so
-        the running/committed config already fetched above -- widely
-        documented as Junos's own answer to "what's my startup config"
-        -- is used as the startup-config equivalent for Juniper instead
-        of attempting the unsupported NETCONF call.
-        """
         result = self.get_running_config()
         result.operation = "backup_config"
 
@@ -352,13 +369,15 @@ class ProtocolManager:
             return result
 
         protocol = select_protocol(self.device)
+        if protocol in ("cloud_api", "ssm"):
+            result.startup_config = result.output
+            return result
+
         vendor = self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
+        platform = getattr(self.device, "platform", None)
         is_juniper = (vendor or "").lower() == "juniper"
 
         if is_juniper:
-            # No credential/network round trip needed -- see docstring:
-            # Junos's committed config (already in `result.output`) *is*
-            # its startup config, there's no separate datastore to read.
             result.startup_config = result.output
             return result
 
@@ -370,7 +389,7 @@ class ProtocolManager:
         if protocol == "netconf":
             startup_result = netconf_service.get_config(
                 self.device.ip_address, self.device.netconf_port, username, password,
-                source="startup", vendor=vendor,
+                source="startup", vendor=vendor, platform=platform,
             )
             if startup_result.success and startup_result.response_xml:
                 result.startup_config = startup_result.response_xml
@@ -425,24 +444,30 @@ class ProtocolManager:
 
     def get_interfaces(self) -> ProtocolResult:
         protocol = select_protocol(self.device)
+        if protocol == "cloud_api":
+            token = credential_service.get_api_token(self.device)
+            return self._record_cloud_result("get_interfaces", cloud_network_service.get_interfaces(self.device, token))
+        if protocol == "ssm":
+            return self._run_ssm_command("get_interfaces", ["ip -j link show || ifconfig -a"])
+
         creds = self._safe_credentials(protocol=protocol, operation="get_interfaces")
         if isinstance(creds, ProtocolResult):
             return creds
         username, password = creds
+        vendor = self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
+        platform = getattr(self.device, "platform", None)
 
         if protocol == "netconf":
-            is_juniper = (
-                self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
-            ).lower() == "juniper"
+            is_juniper = (vendor or "").lower() == "juniper"
             if is_juniper:
-                # <get-config> never carries operational (up/down) state on
-                # Junos -- see netconf_service.get_junos_interface_information
-                # for the full story. Use the real operational RPC instead.
                 result = netconf_service.get_junos_interface_information(
                     self.device.ip_address, self.device.netconf_port, username, password
                 )
             else:
-                result = netconf_service.get_config(self.device.ip_address, self.device.netconf_port, username, password, source="running")
+                result = netconf_service.get_config(
+                    self.device.ip_address, self.device.netconf_port, username, password,
+                    source="running", vendor=vendor, platform=platform,
+                )
             return self._record(
                 protocol="netconf", operation="get_interfaces", success=result.success,
                 request=result.request_xml, response=result.response_xml, http_status=None,
@@ -450,7 +475,18 @@ class ProtocolManager:
             )
 
         if protocol == "restconf":
-            result = restconf_service.get(self.device.restconf_url, "data/ietf-interfaces:interfaces", username, password)
+            profile = resolve_platform_profile(vendor, platform, getattr(self.device, "model", None))
+            primary_path = (
+                "data/openconfig-interfaces:interfaces"
+                if profile.restconf_dialect == "openconfig"
+                else "data/ietf-interfaces:interfaces"
+            )
+            result = restconf_service.get(self.device.restconf_url, primary_path, username, password)
+            if not result.success:
+                alt_path = "data/ietf-interfaces:interfaces" if "openconfig" in primary_path else "data/openconfig-interfaces:interfaces"
+                alt_result = restconf_service.get(self.device.restconf_url, alt_path, username, password)
+                if alt_result.success:
+                    result = alt_result
             return self._record(
                 protocol="restconf", operation="get_interfaces", success=result.success,
                 request=None, response=result.response_body, http_status=result.http_status,
@@ -469,13 +505,26 @@ class ProtocolManager:
 
     def get_facts(self) -> ProtocolResult:
         protocol = select_protocol(self.device)
+        if protocol == "cloud_api":
+            token = credential_service.get_api_token(self.device)
+            res = cloud_network_service.get_running_config(self.device, token)
+            res.operation = "get_facts"
+            return self._record_cloud_result("get_facts", res)
+        if protocol == "ssm":
+            return self._run_ssm_command("get_facts", ["uname -a && hostname"])
+
         creds = self._safe_credentials(protocol=protocol, operation="get_facts")
         if isinstance(creds, ProtocolResult):
             return creds
         username, password = creds
+        vendor = self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
+        platform = getattr(self.device, "platform", None)
 
         if protocol == "netconf":
-            caps = netconf_service.discover_capabilities(self.device.ip_address, self.device.netconf_port, username, password)
+            caps = netconf_service.discover_capabilities(
+                self.device.ip_address, self.device.netconf_port, username, password,
+                vendor=vendor, platform=platform,
+            )
             return self._record(
                 protocol="netconf", operation="get_facts", success=caps is not None,
                 request="<hello/>", response=str(caps) if caps else None, http_status=None,
@@ -502,15 +551,51 @@ class ProtocolManager:
         )
 
     def get_bgp_neighbors(self) -> ProtocolResult:
-        """NAPALM-only (routing-state getters have no NETCONF/RESTCONF
-        equivalent wired up here yet) -- returns raw get_bgp_neighbors()
-        output as a JSON string in `output` so a caller (the Device
-        Gateway executor, or health_monitor's *_from_raw interpreters)
-        can parse it, rather than a human-readable str(dict)."""
-        return self._napalm_json_getter("get_bgp_neighbors", "get_bgp_neighbors")
+        res = self._napalm_json_getter("get_bgp_neighbors", "get_bgp_neighbors")
+        if not res.output and self.device.supports_snmp:
+            try:
+                from app.services import metrics_service
+
+                auth = metrics_service.build_snmp_auth(self.device)
+                peers = snmp_service.walk_bgp_peers(self.device.ip_address, auth)
+                if peers:
+                    formatted = {
+                        "global": {
+                            "peers": {
+                                p.get("peer_ip", f"peer-{idx}"): {
+                                    "is_up": (p.get("state") or "").lower() == "established",
+                                    "remote_as": p.get("remote_as"),
+                                }
+                                for idx, p in enumerate(peers)
+                            }
+                        }
+                    }
+                    return self._record(
+                        protocol="snmp", operation="get_bgp_neighbors", success=True,
+                        request=None, response=json.dumps(formatted), http_status=None,
+                        error=None, execution_time_ms=res.execution_time_ms,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        return res
 
     def get_ospf_neighbors(self) -> ProtocolResult:
-        return self._napalm_json_getter("get_ospf_neighbors", "get_ospf_neighbors")
+        res = self._napalm_json_getter("get_ospf_neighbors", "get_ospf_neighbors")
+        if not res.output and self.device.supports_snmp:
+            try:
+                from app.services import metrics_service
+
+                auth = metrics_service.build_snmp_auth(self.device)
+                nbrs = snmp_service.walk_ospf_neighbors(self.device.ip_address, auth)
+                if nbrs:
+                    return self._record(
+                        protocol="snmp", operation="get_ospf_neighbors", success=True,
+                        request=None, response=json.dumps({"snmp_neighbors": nbrs}), http_status=None,
+                        error=None, execution_time_ms=res.execution_time_ms,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        return res
 
     def get_vpn_status(self) -> ProtocolResult:
         return self._napalm_json_getter("get_ipsec_ike_sas", "get_vpn_status")
@@ -530,12 +615,6 @@ class ProtocolManager:
             data = None
         elapsed = (time.perf_counter() - start) * 1000
 
-        # A getter genuinely not supported on this platform (AttributeError
-        # inside _napalm_getter, swallowed there) and "platform has no
-        # NAPALM driver at all" both surface as data is None -- callers
-        # (health_monitor's *_from_raw interpreters) already treat a raw
-        # value of None as "not applicable for this platform", matching
-        # the legacy in-process check_* functions' behavior.
         return self._record(
             protocol="ssh", operation=operation_name, success=True,
             request=None, response=_json.dumps(data) if data is not None else None, http_status=None,
@@ -545,17 +624,28 @@ class ProtocolManager:
     def health_check(self) -> ProtocolResult:
         """Cheap reachability probe used before deployment/drift runs and
         by GET /devices/{id}/health. Tries the selected protocol's
-        lightest-weight read; falls through the same NETCONF > RESTCONF >
-        SSH priority as everything else.
+        lightest-weight read; falls through cloud_api > NETCONF > RESTCONF >
+        SSM > SSH priority.
         """
         protocol = select_protocol(self.device)
+        if protocol == "cloud_api":
+            token = credential_service.get_api_token(self.device)
+            return self._record_cloud_result("health_check", cloud_network_service.health_check(self.device, token))
+        if protocol == "ssm":
+            return self._run_ssm_command("health_check", ["echo netguard-ok"])
+
         creds = self._safe_credentials(protocol=protocol, operation="health_check")
         if isinstance(creds, ProtocolResult):
             return creds
         username, password = creds
+        vendor = self.device.vendor.value if hasattr(self.device.vendor, "value") else str(self.device.vendor)
+        platform = getattr(self.device, "platform", None)
 
         if protocol == "netconf":
-            caps = netconf_service.discover_capabilities(self.device.ip_address, self.device.netconf_port, username, password)
+            caps = netconf_service.discover_capabilities(
+                self.device.ip_address, self.device.netconf_port, username, password,
+                vendor=vendor, platform=platform,
+            )
             return self._record(
                 protocol="netconf", operation="health_check", success=caps is not None,
                 request=None, response=None, http_status=None,
@@ -582,17 +672,11 @@ class ProtocolManager:
         )
 
 
-_DEVICE_TYPE_MAP = {
-    "cisco": "cisco_ios",
-    "juniper": "juniper_junos",
-    "arista": "arista_eos",
-    "linux": "linux",
-}
-
-
 def _netmiko_device_type(device: Device) -> str:
     vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor)
-    return _DEVICE_TYPE_MAP.get(vendor, "cisco_ios")
+    platform = getattr(device, "platform", None)
+    model = getattr(device, "model", None)
+    return resolve_platform_profile(vendor, platform, model).netmiko_device_type
 
 
 def _napalm_getter(device: Device, username: str, password: str, getter_name: str) -> dict | None:

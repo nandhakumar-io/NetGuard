@@ -1,27 +1,22 @@
 #!/usr/bin/env bash
-# Generates real values for every secret placeholder in .env.example /
-# .env.device-gateway.example -- run this instead of hand-editing in
-# "change-me" text, which is exactly the mistake this script exists to
-# prevent (see the checked-in root .env this repo shipped with before:
-# SECRET_ENCRYPTION_KEY=change-me-fernet-key-base64 is not valid base64
-# and breaks anything that touches encryption the moment it's used).
+# Generates real values for every secret placeholder in .env.example and
+# .env.device-gateway.example.
 #
 # Usage:
 #   ./scripts/generate_secrets.sh            # prints values to stdout
 #   ./scripts/generate_secrets.sh --write    # writes .env + .env.device-gateway
-#
-# Either way, NEVER commit the filled-in .env / .env.device-gateway
-# files (Section 19) -- both are already gitignored; this script only
-# ever writes to those two paths, never to the tracked .example files.
 
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
 fernet_key() {
-  python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+  python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
 }
 
 urlsafe_secret() {
-  python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+  python3 -c "import secrets; print(secrets.token_urlsafe(36))"
 }
 
 SECRET_KEY="$(urlsafe_secret)"
@@ -30,12 +25,14 @@ DEVICE_CREDENTIAL_ENCRYPTION_KEY="$(fernet_key)"
 DEVICE_JOB_SIGNING_KEY="$(urlsafe_secret)"
 POSTGRES_PASSWORD="$(urlsafe_secret)"
 NETGUARD_APP_DB_PASSWORD="$(urlsafe_secret)"
+NATS_SYS_PASSWORD="$(urlsafe_secret)"
+NATS_API_PASSWORD="$(urlsafe_secret)"
 NATS_GATEWAY_PASSWORD="$(urlsafe_secret)"
-
-# SECRET_ENCRYPTION_KEY and DEVICE_CREDENTIAL_ENCRYPTION_KEY must be two
-# DIFFERENT keys -- that split is the whole point of Section 4's
-# device-credential key isolation (see app/core/crypto.py). This script
-# always calls fernet_key() twice, independently, so they never collide.
+NATS_AUDIT_PASSWORD="$(urlsafe_secret)"
+GRAFANA_ADMIN_PASSWORD="$(urlsafe_secret)"
+KEYCLOAK_DB_PASSWORD="$(urlsafe_secret)"
+KEYCLOAK_ADMIN_PASSWORD="$(urlsafe_secret)"
+FABRIC_GATEWAY_API_KEY="$(urlsafe_secret)"
 
 if [ "${1:-}" = "--write" ]; then
   if [ -f .env ] || [ -f .env.device-gateway ]; then
@@ -50,17 +47,22 @@ if [ "${1:-}" = "--write" ]; then
     -e "s#^DEVICE_JOB_SIGNING_KEY=.*#DEVICE_JOB_SIGNING_KEY=${DEVICE_JOB_SIGNING_KEY}#" \
     -e "s#^POSTGRES_PASSWORD=.*#POSTGRES_PASSWORD=${POSTGRES_PASSWORD}#" \
     -e "s#^NETGUARD_APP_DB_PASSWORD=.*#NETGUARD_APP_DB_PASSWORD=${NETGUARD_APP_DB_PASSWORD}#" \
+    -e "s#^NATS_SYS_PASSWORD=.*#NATS_SYS_PASSWORD=${NATS_SYS_PASSWORD}#" \
+    -e "s#^NATS_API_PASSWORD=.*#NATS_API_PASSWORD=${NATS_API_PASSWORD}#" \
     -e "s#^NATS_GATEWAY_PASSWORD=.*#NATS_GATEWAY_PASSWORD=${NATS_GATEWAY_PASSWORD}#" \
+    -e "s#^NATS_AUDIT_PASSWORD=.*#NATS_AUDIT_PASSWORD=${NATS_AUDIT_PASSWORD}#" \
+    -e "s#^GRAFANA_ADMIN_PASSWORD=.*#GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}#" \
+    -e "s#^KEYCLOAK_DB_PASSWORD=.*#KEYCLOAK_DB_PASSWORD=${KEYCLOAK_DB_PASSWORD}#" \
+    -e "s#^KEYCLOAK_ADMIN_PASSWORD=.*#KEYCLOAK_ADMIN_PASSWORD=${KEYCLOAK_ADMIN_PASSWORD}#" \
+    -e "s#^FABRIC_GATEWAY_API_KEY=.*#FABRIC_GATEWAY_API_KEY=${FABRIC_GATEWAY_API_KEY}#" \
     .env.example > .env
 
   sed \
     -e "s#^DEVICE_CREDENTIAL_ENCRYPTION_KEY=.*#DEVICE_CREDENTIAL_ENCRYPTION_KEY=${DEVICE_CREDENTIAL_ENCRYPTION_KEY}#" \
     .env.device-gateway.example > .env.device-gateway
 
-  echo "Wrote .env and .env.device-gateway with real generated secrets."
-  echo "Still needed by hand: OIDC_*, OPENBAO_ROLE_ID/SECRET_ID (from"
-  echo "openbao/bootstrap/bootstrap.sh), and NATS_GATEWAY_USER if you"
-  echo "changed it from the nats-server.conf default."
+  chmod 600 .env .env.device-gateway
+  echo "Wrote .env and .env.device-gateway with real generated secrets (mode 600)."
 else
   cat <<EOF
 SECRET_KEY=${SECRET_KEY}
@@ -69,9 +71,13 @@ DEVICE_CREDENTIAL_ENCRYPTION_KEY=${DEVICE_CREDENTIAL_ENCRYPTION_KEY}
 DEVICE_JOB_SIGNING_KEY=${DEVICE_JOB_SIGNING_KEY}
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 NETGUARD_APP_DB_PASSWORD=${NETGUARD_APP_DB_PASSWORD}
+NATS_SYS_PASSWORD=${NATS_SYS_PASSWORD}
+NATS_API_PASSWORD=${NATS_API_PASSWORD}
 NATS_GATEWAY_PASSWORD=${NATS_GATEWAY_PASSWORD}
-
-# Paste these over the matching "change-me..." placeholders in .env /
-# .env.device-gateway, or re-run with --write to do it automatically.
+NATS_AUDIT_PASSWORD=${NATS_AUDIT_PASSWORD}
+GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+KEYCLOAK_DB_PASSWORD=${KEYCLOAK_DB_PASSWORD}
+KEYCLOAK_ADMIN_PASSWORD=${KEYCLOAK_ADMIN_PASSWORD}
+FABRIC_GATEWAY_API_KEY=${FABRIC_GATEWAY_API_KEY}
 EOF
 fi

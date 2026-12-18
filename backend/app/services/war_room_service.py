@@ -175,7 +175,15 @@ def assemble_war_room(
         "anchor": anchor,
         "alert_group": [_serialize_alert(a) for a in alerts],
         "affected_devices": [
-            {"id": str(d.id), "hostname": d.hostname, "site": d.site, "vendor": getattr(d, "vendor", None)}
+            {
+                "id": str(d.id),
+                "hostname": d.hostname,
+                "ip_address": d.ip_address,
+                "status": d.status.value if hasattr(d.status, "value") else d.status,
+                "device_role": d.device_role,
+                "site": d.site,
+                "vendor": d.vendor.value if hasattr(d.vendor, "value") else getattr(d, "vendor", None),
+            }
             for d in devices
         ],
         "active_change_requests": [_serialize_cr(cr) for cr in active_crs],

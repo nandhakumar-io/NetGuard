@@ -62,6 +62,57 @@ class DeviceJobFailedError(Exception):
         super().__init__(error or "device job failed")
 
 
+_REAL_NATS_CONNECT = nats.connect
+_LOOP_CLIENTS: dict[int, tuple[object, asyncio.Lock]] = {}
+
+
+async def _acquire_nats_client(timeout_seconds: float, *, allow_pool: bool):
+    """Return `(nc, should_close)` reusing a persistent connection per active
+    event loop when possible, while preserving isolated connections for sync
+    `asyncio.run()` bridges and mocked test environments.
+    """
+    if allow_pool and nats.connect is _REAL_NATS_CONNECT:
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        entry = _LOOP_CLIENTS.get(loop_id)
+        if entry is None:
+            entry = (None, asyncio.Lock())
+            _LOOP_CLIENTS[loop_id] = entry
+        nc, lock = entry
+        if nc is not None and getattr(nc, "is_connected", False):
+            return nc, False
+        async with lock:
+            nc, _ = _LOOP_CLIENTS.get(loop_id, (None, lock))
+            if nc is not None and getattr(nc, "is_connected", False):
+                return nc, False
+            nc = await asyncio.wait_for(
+                nats.connect(
+                    servers=[settings.NATS_URL],
+                    name="netguard-api-job-publisher",
+                    user=settings.NATS_API_USER,
+                    password=settings.NATS_API_PASSWORD,
+                    connect_timeout=min(float(timeout_seconds), 3.0),
+                    allow_reconnect=True,
+                ),
+                timeout=min(float(timeout_seconds), 4.0),
+            )
+            _LOOP_CLIENTS[loop_id] = (nc, lock)
+            return nc, False
+
+    nc = await asyncio.wait_for(
+        nats.connect(
+            servers=[settings.NATS_URL],
+            name="netguard-api-job-publisher",
+            user=settings.NATS_API_USER,
+            password=settings.NATS_API_PASSWORD,
+            connect_timeout=min(float(timeout_seconds), 3.0),
+            allow_reconnect=False,
+        ),
+        timeout=min(float(timeout_seconds), 4.0),
+    )
+    return nc, True
+
+
 async def submit_job(
     *,
     tenant_id: str,
@@ -74,6 +125,7 @@ async def submit_job(
     jit_elevation_id: str | None = None,
     ttl_seconds: int = DEFAULT_JOB_TTL_SECONDS,
     timeout_seconds: float = 30.0,
+    _use_pool: bool = True,
 ) -> DeviceJobResult:
     """Builds, signs, and publishes a job; waits for the matching result
     on jobs.result.<job_id>. Raises DeviceJobTimeoutError if the Gateway
@@ -98,12 +150,12 @@ async def submit_job(
     )
     job = sign(job, settings.DEVICE_JOB_SIGNING_KEY)
 
-    nc = await nats.connect(
-        servers=[settings.NATS_URL],
-        name="netguard-api-job-publisher",
-        user=settings.NATS_API_USER,
-        password=settings.NATS_API_PASSWORD,
-    )
+    try:
+        nc, should_close = await _acquire_nats_client(timeout_seconds, allow_pool=_use_pool)
+    except Exception as exc:
+        raise DeviceJobTimeoutError(
+            f"Unable to connect to NATS broker for job {job_id} ({exc})"
+        ) from exc
     try:
         result_subject = f"{JOBS_RESULT_SUBJECT_PREFIX}.{job_id}"
         sub = await nc.subscribe(result_subject)
@@ -122,7 +174,9 @@ async def submit_job(
             with __import__("contextlib").suppress(Exception):
                 await sub.unsubscribe()
     finally:
-        await nc.close()
+        if should_close:
+            with __import__("contextlib").suppress(Exception):
+                await nc.close()
 
     if not result.success:
         raise DeviceJobFailedError(result.error)
@@ -130,21 +184,7 @@ async def submit_job(
 
 
 def submit_job_sync(**kwargs) -> DeviceJobResult:
-    """Sync-context bridge to submit_job() for callers that are plain
-    `def` functions rather than `async def` -- e.g. pipeline_service's
-    Celery-task-driven deployment/rollback/monitoring code, which was
-    already calling this function under this exact name before it
-    existed here. (Every DEVICE_GATEWAY_ENABLED call site that went
-    through pipeline_service was raising AttributeError at the point of
-    call until this was added -- there was no working sync-context path
-    from the Gateway migration to any Celery-task caller.)
-
-    Not usable from inside a running event loop (e.g. an async FastAPI
-    request handler) -- asyncio.run() cannot nest. Those callers should
-    `await submit_job(...)` directly; this raises RuntimeError rather
-    than silently deadlocking or corrupting an unrelated loop if
-    misused from such a context.
-    """
+    """Sync-context bridge to submit_job() for plain synchronous Celery tasks."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -154,4 +194,9 @@ def submit_job_sync(**kwargs) -> DeviceJobResult:
             "submit_job_sync() was called from inside a running event loop; "
             "await submit_job() directly instead of using the sync wrapper"
         )
+    if submit_job is _REAL_SUBMIT_JOB:
+        kwargs = {**kwargs, "_use_pool": False}
     return asyncio.run(submit_job(**kwargs))
+
+
+_REAL_SUBMIT_JOB = submit_job

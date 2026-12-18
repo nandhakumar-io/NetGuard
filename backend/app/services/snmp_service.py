@@ -104,7 +104,7 @@ IFTABLE_OIDS = {
     "ifHCOutOctets": "1.3.6.1.2.1.31.1.1.1.10",
     "ifHighSpeed": "1.3.6.1.2.1.31.1.1.1.15",  # Mbps
 }
-MAX_INTERFACES_WALKED = 64  # guard against a runaway walk on a chassis with hundreds of interfaces
+MAX_INTERFACES_WALKED = 256  # guard against a runaway walk on a chassis with hundreds of interfaces
 
 # Retries for every GET/GETNEXT (was 1). Standard LLDP-MIB walks
 # (1.0.8802...) are comparatively rarely-polled OIDs on most platforms --
@@ -454,14 +454,102 @@ def _get_via_pysnmp(ip_address: str, auth: "SnmpAuthConfig", oid: str, timeout: 
         return None
 
 
-def _walk_via_pysnmp(ip_address: str, community: str, base_oid: str, version: str, timeout: float, port: int = 161) -> dict[str, str]:
+def _walk_deadline(timeout: float) -> float:
+    from app.core.config import settings
+
+    configured = float(getattr(settings, "SNMP_WALK_DEADLINE_SECONDS", 20.0))
+    return max(configured, float(timeout) * 4.0)
+
+
+def _resolve_walk_limit(max_rows: int | None) -> int:
+    if max_rows is not None and max_rows > 0:
+        return int(max_rows)
+    from app.core.config import settings
+
+    return max(MAX_INTERFACES_WALKED, int(getattr(settings, "SNMP_MAX_INTERFACES_WALKED", MAX_INTERFACES_WALKED)))
+
+
+async def _run_v3arch_walk(
+    m,
+    engine,
+    auth_data,
+    transport,
+    base_oid: str,
+    row_limit: int,
+    use_bulk: bool,
+    results: dict[str, str],
+) -> None:
+    """Walk an SNMP table using GETBULK (bulkCmd) when supported, with
+    transparent single-step GETNEXT (nextCmd) fallback for SNMPv1, mocked test
+    modules, or legacy agents that reject GETBULK.
+    """
+    from app.core.config import settings
+
+    max_rep = max(1, min(50, int(getattr(settings, "SNMP_BULK_MAX_REPETITIONS", 25))))
+    var_bind = m.ObjectType(m.ObjectIdentity(base_oid))
+    bulk_allowed = bool(use_bulk and hasattr(m, "bulkCmd"))
+
+    while len(results) < row_limit:
+        if bulk_allowed:
+            batch = max(1, min(max_rep, row_limit - len(results)))
+            error_indication, error_status, _, var_binds = await m.bulkCmd(
+                engine, auth_data, transport, m.ContextData(), 0, batch, var_bind,
+            )
+            if (error_indication or error_status or not var_binds) and not results:
+                # Some legacy agents reject GETBULK on specific MIB subtrees -- retry with nextCmd
+                bulk_allowed = False
+                continue
+        else:
+            error_indication, error_status, _, var_binds = await m.nextCmd(
+                engine, auth_data, transport, m.ContextData(), var_bind, lexicographicMode=False,
+            )
+
+        if error_indication or error_status or not var_binds:
+            break
+
+        last_oid = None
+        progressed = False
+        for row in var_binds:
+            # bulkCmd yields rows of [ObjectType(...)] (or flat tuples in mocks); nextCmd yields a single row
+            obj = row[0] if isinstance(row, list) else (
+                row[0] if isinstance(row, tuple) and len(row) == 1 and isinstance(row[0], (list, tuple)) else row
+            )
+            oid, value = obj[0], obj[1]
+            oid_str = str(oid)
+            if not oid_str.startswith(base_oid + "."):
+                return
+            index = oid_str[len(base_oid) + 1:]
+            if index in results:
+                return  # guard against broken SNMP agents looping OIDs
+            results[index] = _format_snmp_value(value)
+            last_oid = oid
+            progressed = True
+            if len(results) >= row_limit:
+                return
+
+        if not progressed or last_oid is None:
+            break
+        var_bind = m.ObjectType(m.ObjectIdentity(last_oid))
+
+
+def _walk_via_pysnmp(
+    ip_address: str,
+    community: str,
+    base_oid: str,
+    version: str,
+    timeout: float,
+    port: int = 161,
+    max_rows: int | None = None,
+) -> dict[str, str]:
     """Walks a single ifTable column across all interface indexes (v1/v2c
     only -- see _walk_via_pysnmp_v3 for SNMPv3). Returns {index: value}.
-    Same tolerant pattern as _get_via_pysnmp -- any failure (unsupported
-    OID, timeout, device with no interfaces) returns an empty dict rather
-    than raising, so a missing column doesn't fail the poll.
+    Uses GETBULK on v2c for high-speed switch/WLC polling with automatic
+    GETNEXT fallback for v1 and constrained agents.
     """
     results: dict[str, str] = {}
+    deadline = _walk_deadline(timeout)
+    row_limit = _resolve_walk_limit(max_rows)
+    use_bulk = version != "v1"
     try:
         from pysnmp.hlapi.v1arch.asyncio import (
             CommunityData,
@@ -480,7 +568,7 @@ def _walk_via_pysnmp(ip_address: str, community: str, base_oid: str, version: st
                 )
                 auth = CommunityData(community, mpModel=mp_model)
                 var_bind = ObjectType(ObjectIdentity(base_oid))
-                while True:
+                while len(results) < row_limit:
                     error_indication, error_status, _, var_binds = await next_cmd(
                         dispatcher, auth, transport, var_bind,
                     )
@@ -489,55 +577,15 @@ def _walk_via_pysnmp(ip_address: str, community: str, base_oid: str, version: st
                     oid, value = var_binds[0]
                     oid_str = str(oid)
                     if not oid_str.startswith(base_oid + "."):
-                        break  # walked past the end of this column
-                    # Full index suffix (everything after "base_oid."), NOT
-                    # just the last OID component. This used to be
-                    # `oid_str.rsplit(".", 1)[-1]`, which is correct only
-                    # for single-component indices (ifTable's plain
-                    # ifIndex) -- every *composite*-index table (ARP's
-                    # ifIndex.a.b.c.d, routes' dest.mask.tos.nexthop,
-                    # LLDP/CDP's multi-part indices) got silently
-                    # truncated down to just its last octet. That's
-                    # confirmed against a real device: ARP and routing
-                    # discovery came back completely empty (their callers
-                    # require >=5 / >=13 index components, so a 1-component
-                    # truncated index always got filtered out), while CDP
-                    # (2-component) still showed rows but with the wrong
-                    # local interface index -- exactly the "CDP half-works,
-                    # ARP/routes are empty" symptom this fixes.
-                    index = oid_str[len(base_oid) + 1:]
-                    results[index] = _format_snmp_value(value)
-                    if len(results) >= MAX_INTERFACES_WALKED:
                         break
+                    index = oid_str[len(base_oid) + 1:]
+                    if index in results:
+                        break
+                    results[index] = _format_snmp_value(value)
                     var_bind = ObjectType(ObjectIdentity(oid))
 
-        asyncio.run(_run())
+        asyncio.run(asyncio.wait_for(_run(), timeout=deadline))
     except ImportError:
-        # pysnmp.hlapi.v1arch.asyncio doesn't exist at all in the pinned
-        # build (pysnmp==6.2.5 has no `v1arch` submodule -- confirmed via
-        # `python3 -c "import pysnmp.hlapi.v1arch.asyncio"` ->
-        # ModuleNotFoundError), so this ImportError branch is taken on
-        # EVERY call, for every device -- it isn't a rare fallback, it's
-        # the only path that ever actually runs.
-        #
-        # And the fallback itself was silently broken: it did
-        # `async for ... in m.nextCmd(...)`, but in this build `nextCmd`
-        # is a plain coroutine that returns ONE (errorIndication,
-        # errorStatus, errorIndex, varBinds) tuple per call -- the same
-        # shape as `getCmd`, which _get_via_pysnmp already awaits
-        # directly -- not an async generator. Confirmed directly:
-        # `async for x in m.nextCmd(...)` raises `TypeError: 'async for'
-        # requires an object with __aiter__ method, got coroutine` before
-        # a single SNMP packet is even sent. That TypeError was swallowed
-        # by the bare `except Exception` below, so _walk() always
-        # returned {} -- which is why CPU/mem/temp/fan/interface stats
-        # AND ARP/routing/LLDP/CDP/inventory discovery (everything in
-        # this file that walks a table instead of GETting a scalar) came
-        # back empty even though the same OIDs read fine with
-        # `snmpwalk` directly against the device. Fixed by awaiting
-        # nextCmd in a loop, one GETNEXT per iteration, feeding the
-        # returned oid back in as the next request's var_bind -- same
-        # pattern the v1arch branch above already uses correctly.
         logger.debug("v1arch walk module not available, falling back to v3arch for walk")
         try:
             import pysnmp.hlapi.asyncio as m
@@ -547,57 +595,35 @@ def _walk_via_pysnmp(ip_address: str, community: str, base_oid: str, version: st
                 engine = m.SnmpEngine()
                 auth_data = m.CommunityData(community, mpModel=mp_model)
                 transport = m.UdpTransportTarget((ip_address, port), timeout=timeout, retries=2)
-                var_bind = m.ObjectType(m.ObjectIdentity(base_oid))
-                while True:
-                    error_indication, error_status, _, var_binds = await m.nextCmd(
-                        engine, auth_data, transport, m.ContextData(), var_bind, lexicographicMode=False,
-                    )
-                    if error_indication or error_status or not var_binds:
-                        break
-                    obj = var_binds[0][0] if isinstance(var_binds[0], list) else var_binds[0]
-                    oid, value = obj[0], obj[1]
-                    oid_str = str(oid)
-                    if not oid_str.startswith(base_oid + "."):
-                        break
-                    index = oid_str[len(base_oid) + 1:]
-                    results[index] = _format_snmp_value(value)
-                    if len(results) >= MAX_INTERFACES_WALKED:
-                        break
-                    var_bind = m.ObjectType(m.ObjectIdentity(oid))
+                await _run_v3arch_walk(m, engine, auth_data, transport, base_oid, row_limit, use_bulk, results)
 
-            asyncio.run(_run_v3arch())
+            asyncio.run(asyncio.wait_for(_run_v3arch(), timeout=deadline))
+        except asyncio.TimeoutError:
+            logger.debug("v3arch walk timed out after %.1fs for %s OID %s (kept %d rows)", deadline, ip_address, base_oid, len(results))
+            return results
         except Exception:
             logger.debug("v3arch walk also failed for %s OID %s", ip_address, base_oid, exc_info=True)
             return results
+    except asyncio.TimeoutError:
+        logger.debug("walk timed out after %.1fs for %s OID %s (kept %d rows)", deadline, ip_address, base_oid, len(results))
+        return results
     except Exception:
         logger.debug("walk failed for %s OID %s", ip_address, base_oid, exc_info=True)
         return results
     return results
 
 
-def _walk_via_pysnmp_v3(ip_address: str, auth: "SnmpAuthConfig", base_oid: str, timeout: float) -> dict[str, str]:
-    """SNMPv3 equivalent of _walk_via_pysnmp. Kept as a separate function
-    (rather than branching inside _walk_via_pysnmp) so the proven v1/v2c
-    walk path above is untouched -- zero regression risk for the common
-    case while v3 gets its own, clearly-labeled best-effort path.
-
-    Uses the same flat `pysnmp.hlapi.asyncio` module as _get_via_pysnmp
-    (which already supports UsmUserData for GET) rather than
-    `pysnmp.hlapi.v1arch.asyncio` (community-only by design -- "v1arch"
-    has no USM support at all, and doesn't exist in this pysnmp build to
-    begin with).
-
-    In this build, `nextCmd` is a plain coroutine that returns ONE
-    (errorIndication, errorStatus, errorIndex, varBinds) tuple per call --
-    the same shape as `getCmd` -- NOT an async generator, despite older
-    pysnmp.hlapi docs describing it that way. Confirmed directly:
-    `async for x in m.nextCmd(...)` raises `TypeError: 'async for'
-    requires an object with __aiter__ method, got coroutine`. This walks
-    it correctly instead: one GETNEXT per loop iteration, awaited
-    directly, feeding the returned oid back in as the next request's
-    var_bind (same pattern as the v1/v2c walk path in _walk_via_pysnmp).
-    """
+def _walk_via_pysnmp_v3(
+    ip_address: str,
+    auth: "SnmpAuthConfig",
+    base_oid: str,
+    timeout: float,
+    max_rows: int | None = None,
+) -> dict[str, str]:
+    """SNMPv3 GETBULK walk through USM with automatic GETNEXT fallback."""
     results: dict[str, str] = {}
+    deadline = _walk_deadline(timeout)
+    row_limit = _resolve_walk_limit(max_rows)
     try:
         import pysnmp.hlapi.asyncio as m
 
@@ -605,36 +631,31 @@ def _walk_via_pysnmp_v3(ip_address: str, auth: "SnmpAuthConfig", base_oid: str, 
             engine = m.SnmpEngine()
             auth_data = _build_usm_user_data(auth, m)
             transport = m.UdpTransportTarget((ip_address, auth.port or 161), timeout=timeout, retries=2)
-            var_bind = m.ObjectType(m.ObjectIdentity(base_oid))
-            while True:
-                error_indication, error_status, _, var_binds = await m.nextCmd(
-                    engine, auth_data, transport, m.ContextData(), var_bind, lexicographicMode=False,
-                )
-                if error_indication or error_status or not var_binds:
-                    break
-                obj = var_binds[0][0] if isinstance(var_binds[0], list) else var_binds[0]
-                oid, value = obj[0], obj[1]
-                oid_str = str(oid)
-                if not oid_str.startswith(base_oid + "."):
-                    break
-                index = oid_str[len(base_oid) + 1:]
-                results[index] = _format_snmp_value(value)
-                if len(results) >= MAX_INTERFACES_WALKED:
-                    break
-                var_bind = m.ObjectType(m.ObjectIdentity(oid))
+            await _run_v3arch_walk(m, engine, auth_data, transport, base_oid, row_limit, True, results)
 
-        asyncio.run(_run())
+        asyncio.run(asyncio.wait_for(_run(), timeout=deadline))
+    except asyncio.TimeoutError:
+        logger.debug("v3 walk timed out after %.1fs for %s OID %s (kept %d rows)", deadline, ip_address, base_oid, len(results))
+        return results
     except Exception:  # noqa: BLE001
         return results
     return results
 
 
-def _walk(ip_address: str, auth: "SnmpAuthConfig", base_oid: str, timeout: float) -> dict[str, str]:
+def _walk(
+    ip_address: str,
+    auth: "SnmpAuthConfig",
+    base_oid: str,
+    timeout: float,
+    max_rows: int | None = None,
+) -> dict[str, str]:
     """Version-dispatching walk: v3 goes through USM, v1/v2c through the
     proven community-based path."""
     if auth.version == "v3":
-        return _walk_via_pysnmp_v3(ip_address, auth, base_oid, timeout)
-    return _walk_via_pysnmp(ip_address, auth.community, base_oid, auth.version, timeout, port=auth.port or 161)
+        return _walk_via_pysnmp_v3(ip_address, auth, base_oid, timeout, max_rows=max_rows)
+    return _walk_via_pysnmp(
+        ip_address, auth.community, base_oid, auth.version, timeout, port=auth.port or 161, max_rows=max_rows
+    )
 
 
 def _get_first_table_value(ip_address: str, auth: "SnmpAuthConfig", base_oid: str, timeout: float) -> str | None:
@@ -742,13 +763,24 @@ def walk_interface_stats(ip_address: str, auth: "SnmpAuthConfig", timeout: float
     if not oper_status:
         return {"errors": None, "octets_total": None, "speed_bps": None, "interface_count": None, "per_interface": []}
 
-    descr = _walk(ip_address, auth, IFTABLE_OIDS["ifDescr"], timeout)
-    in_errors = _walk(ip_address, auth, IFTABLE_OIDS["ifInErrors"], timeout)
-    out_errors = _walk(ip_address, auth, IFTABLE_OIDS["ifOutErrors"], timeout)
-    in_octets = _walk(ip_address, auth, IFTABLE_OIDS["ifHCInOctets"], timeout)
-    out_octets = _walk(ip_address, auth, IFTABLE_OIDS["ifHCOutOctets"], timeout)
-    speed = _walk(ip_address, auth, IFTABLE_OIDS["ifHighSpeed"], timeout)
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="snmp-if") as pool:
+        f_descr = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifDescr"], timeout)
+        f_in_err = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifInErrors"], timeout)
+        f_out_err = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifOutErrors"], timeout)
+        f_in_oct = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifHCInOctets"], timeout)
+        f_out_oct = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifHCOutOctets"], timeout)
+        f_speed = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifHighSpeed"], timeout)
 
+        descr = f_descr.result()
+        in_errors = f_in_err.result()
+        out_errors = f_out_err.result()
+        in_octets = f_in_oct.result()
+        out_octets = f_out_oct.result()
+        speed = f_speed.result()
+
+    from app.core.config import settings
+
+    max_ifaces = getattr(settings, "SNMP_MAX_INTERFACES_WALKED", MAX_INTERFACES_WALKED)
     total_errors = 0
     total_octets = 0
     total_speed_bps = 0
@@ -760,17 +792,7 @@ def walk_interface_stats(ip_address: str, auth: "SnmpAuthConfig", timeout: float
         if_descr = (descr.get(index) or f"if{index}").strip()
 
         if not is_up:
-            # Down interfaces still get a per_interface entry (so
-            # metrics_service can detect the down transition and raise an
-            # alert / write interface_statuses history), just excluded
-            # from the fleet utilization/error rollups below -- a down
-            # port has no meaningful "current" traffic rate. speed_bps is
-            # still recorded even though it's down: ifHighSpeed reports
-            # the port's configured/negotiated speed regardless of oper
-            # status, and metrics_service's SFP-port heuristic (a down
-            # port whose speed indicates an optic-capable interface) needs
-            # exactly this value on down ports, not just up ones.
-            if len(per_interface) < MAX_INTERFACES_WALKED:
+            if len(per_interface) < max_ifaces:
                 if_speed_bps = int(float(speed.get(index, 0) or 0) * 1_000_000)
                 per_interface.append(
                     {
@@ -793,7 +815,7 @@ def walk_interface_stats(ip_address: str, auth: "SnmpAuthConfig", timeout: float
         total_octets += if_octets
         total_speed_bps += if_speed_bps
 
-        if len(per_interface) < MAX_INTERFACES_WALKED:
+        if len(per_interface) < max_ifaces:
             per_interface.append(
                 {
                     "if_index": index,
@@ -1545,11 +1567,19 @@ def _detect_chassis_summary(inventory: list[dict]) -> tuple[str | None, str | No
 # substring in some banner formats, so the more specific patterns run
 # first.
 _PLATFORM_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"IOS-XR|IOS XR", re.IGNORECASE), "IOS-XR"),
+    (re.compile(r"C9800|Catalyst 9800", re.IGNORECASE), "C9800"),
     (re.compile(r"IOS-XE", re.IGNORECASE), "IOS-XE"),
     (re.compile(r"NX-OS", re.IGNORECASE), "NX-OS"),
     (re.compile(r"\bIOS\b", re.IGNORECASE), "IOS"),
+    (re.compile(r"JUNOS.*EVO|Junos OS Evolved", re.IGNORECASE), "Junos EVO"),
     (re.compile(r"JUNOS", re.IGNORECASE), "Junos"),
     (re.compile(r"\bEOS\b", re.IGNORECASE), "EOS"),
+    (re.compile(r"ArubaOS-CX|AOS-CX", re.IGNORECASE), "AOS-CX"),
+    (re.compile(r"ArubaOS", re.IGNORECASE), "ArubaOS"),
+    (re.compile(r"UniFi|UBNT", re.IGNORECASE), "UniFi"),
+    (re.compile(r"FortiGate|FortiOS", re.IGNORECASE), "FortiOS"),
+    (re.compile(r"Palo Alto|PAN-OS", re.IGNORECASE), "PAN-OS"),
 ]
 
 
@@ -1766,6 +1796,27 @@ JUNIPER_OIDS = {
 }
 
 
+def _pick_first_row_value(row: dict[str, str]) -> str | None:
+    if not row:
+        return None
+    try:
+        first_index = min(row.keys(), key=lambda idx: int(idx))
+    except ValueError:
+        first_index = next(iter(row))
+    return row[first_index]
+
+
+def _match_row_value(descr_rows: dict[str, str], value_rows: dict[str, str], keywords: list[str]) -> str | None:
+    if not descr_rows or not value_rows:
+        return None
+    for keyword in keywords:
+        kl = keyword.lower()
+        match_index = next((idx for idx, descr in descr_rows.items() if kl in (descr or "").lower()), None)
+        if match_index is not None:
+            return value_rows.get(match_index)
+    return None
+
+
 def poll_health(
     ip_address: str, auth: "SnmpAuthConfig", timeout: float = 3.0, vendor: str | None = None,
     stack_aware: bool = False,
@@ -1787,127 +1838,114 @@ def poll_health(
     if uptime_raw is None:
         return SnmpMetrics(reachable=False, error="Device did not respond to SNMP GET (sysUpTime)")
 
-    # cpu_5min/mem_used/mem_free/temperature/fan_state/power_supply_state
-    # are all table columns, not scalars -- resolved via
-    # _get_first_table_value (walk + take whichever row index the agent
-    # actually has), not a hardcoded ".1" GET. See OIDS dict comment.
     is_juniper = (vendor or "").lower() == "juniper"
     is_tplink = (vendor or "").lower() in ("tplink", "tp-link")
+    if_timeout = max(timeout, 5.0)
 
     if is_juniper:
-        # jnxOperatingTable (JUNIPER-MIB) holds ONE ROW PER HARDWARE
-        # COMPONENT -- chassis, power supplies, fan trays, FPCs/PICs, AND
-        # the Routing Engine all share this single table, distinguished
-        # only by jnxOperatingDescr. fan_state/power_state below always
-        # matched the right row by description text ("Fan" / "Power
-        # Supply") -- but cpu/mem/temp used to call
-        # _get_first_table_value(), which just walks the column and
-        # takes whichever row has the LOWEST numeric index, with no
-        # regard for which component that row actually is. On real
-        # Juniper hardware (EX3300/EX3400 included) that lowest-indexed
-        # row is virtually never the Routing Engine -- it's typically
-        # the chassis/backplane or a PSU/fan-tray row, which correctly
-        # report 0 for CPU%/buffer%/temperature because those readings
-        # don't apply to that component. That's why CPU, memory, and
-        # temperature all read 0% together: all three were silently
-        # reading the same wrong, non-RE row every poll. Matched by
-        # description now, same pattern as fan/power, with a fallback to
-        # the old lowest-index behavior only if no row's description
-        # actually contains "Routing Engine" (covers oddly-labeled or
-        # single-RE-without-that-exact-string platforms rather than
-        # coming back with nothing).
-        cpu_raw = _get_first_table_value_matching(
-            ip_address, auth, JUNIPER_OIDS["descr"], JUNIPER_OIDS["cpu"], "Routing Engine", timeout
-        )
+        # Walk all 5 jnxOperatingTable columns once in parallel alongside interface stats
+        # instead of 6+ sequential re-walks of the description/state columns.
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="snmp-jnx") as pool:
+            f_descr = pool.submit(_walk, ip_address, auth, JUNIPER_OIDS["descr"], timeout)
+            f_cpu = pool.submit(_walk, ip_address, auth, JUNIPER_OIDS["cpu"], timeout)
+            f_buf = pool.submit(_walk, ip_address, auth, JUNIPER_OIDS["buffer"], timeout)
+            f_temp = pool.submit(_walk, ip_address, auth, JUNIPER_OIDS["temperature"], timeout)
+            f_state = pool.submit(_walk, ip_address, auth, JUNIPER_OIDS["state"], timeout)
+            f_if = pool.submit(walk_interface_stats, ip_address, auth, if_timeout)
+
+            descr_rows = f_descr.result()
+            cpu_rows = f_cpu.result()
+            buf_rows = f_buf.result()
+            temp_rows = f_temp.result()
+            state_rows = f_state.result()
+            interface_stats = f_if.result()
+
+        re_keywords = ["Routing Engine", "RE0", "RE1"]
+        cpu_raw = _match_row_value(descr_rows, cpu_rows, re_keywords)
         if cpu_raw is None:
-            cpu_raw = _get_first_table_value(ip_address, auth, JUNIPER_OIDS["cpu"], timeout)
-        # jnxOperatingBuffer is a direct percentage already (unlike Cisco's
-        # used/free pool pair) -- no used/free math needed for Juniper.
-        mem_used_raw = _get_first_table_value_matching(
-            ip_address, auth, JUNIPER_OIDS["descr"], JUNIPER_OIDS["buffer"], "Routing Engine", timeout
-        )
+            cpu_raw = _pick_first_row_value(cpu_rows)
+        if cpu_raw is None:
+            # SRX SPU CPU or Junos OS Evolved HOST-RESOURCES fallback
+            cpu_raw = _get_first_table_value(ip_address, auth, "1.3.6.1.4.1.2636.3.39.1.12.1.1.1.4", timeout)
+        if cpu_raw is None:
+            cpu_raw = _get_first_table_value(ip_address, auth, "1.3.6.1.2.1.25.3.3.1.2", timeout)
+
+        mem_used_raw = _match_row_value(descr_rows, buf_rows, re_keywords)
         if mem_used_raw is None:
-            mem_used_raw = _get_first_table_value(ip_address, auth, JUNIPER_OIDS["buffer"], timeout)
+            mem_used_raw = _pick_first_row_value(buf_rows)
         mem_free_raw = None
-        temp_raw = _get_first_table_value_matching(
-            ip_address, auth, JUNIPER_OIDS["descr"], JUNIPER_OIDS["temperature"], "Routing Engine", timeout
-        )
+
+        temp_raw = _match_row_value(descr_rows, temp_rows, re_keywords)
         if temp_raw is None:
-            temp_raw = _get_first_table_value(ip_address, auth, JUNIPER_OIDS["temperature"], timeout)
-        fan_state_raw = _get_first_table_value_matching(
-            ip_address, auth, JUNIPER_OIDS["descr"], JUNIPER_OIDS["state"], "Fan", timeout
-        )
-        power_state_raw = _get_first_table_value_matching_any(
-            ip_address, auth, JUNIPER_OIDS["descr"], JUNIPER_OIDS["state"],
-            ["Power Supply", "PEM", "PSU"], timeout,
-        )
+            temp_raw = _pick_first_row_value(temp_rows)
+
+        fan_state_raw = _match_row_value(descr_rows, state_rows, ["Fan"])
+        power_state_raw = _match_row_value(descr_rows, state_rows, ["Power Supply", "PEM", "PSU"])
     elif is_tplink:
-        # TP-Link TL-SG/TL-SL switches expose CPU and memory as direct
-        # percentage scalars (not tables) via TPLINK-SWITCH-MIB.
-        # No fan/temperature/power-supply OIDs in this MIB -- those fields
-        # stay as the snmp_service defaults ("unknown" / None) rather than
-        # being fabricated. If TP-Link publishes envmon OIDs for a future
-        # model they can be added here the same way the cisco/juniper ones
-        # were, without touching the rest of the poll path.
-        cpu_raw = _get_via_pysnmp(ip_address, auth, TPLINK_OIDS["cpu"], timeout)
-        mem_used_raw = _get_via_pysnmp(ip_address, auth, TPLINK_OIDS["mem"], timeout)
-        mem_free_raw = None  # tpSysMemUsage is already a % -- computed as mem_pct below
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="snmp-tp") as pool:
+            f_cpu = pool.submit(_get_via_pysnmp, ip_address, auth, TPLINK_OIDS["cpu"], timeout)
+            f_mem = pool.submit(_get_via_pysnmp, ip_address, auth, TPLINK_OIDS["mem"], timeout)
+            f_if = pool.submit(walk_interface_stats, ip_address, auth, if_timeout)
+            cpu_raw = f_cpu.result()
+            mem_used_raw = f_mem.result()
+            interface_stats = f_if.result()
+        mem_free_raw = None
         temp_raw = None
         fan_state_raw = None
         power_state_raw = None
     else:
-        # cpu_5min/mem_used/mem_free/temperature/fan_state/power_supply_state
-        # are all table columns, not scalars -- resolved via
-        # _get_first_table_value (walk + take whichever row index the agent
-        # actually has), not a hardcoded ".1" GET. See OIDS dict comment.
-        # CPU/memory specifically use _get_worst_table_value/_get_worst_mem_pct
-        # instead when stack_aware=True (Device.snmp_stack_aware) -- see
-        # poll_health's docstring. temperature/fan/power stay lowest-index
-        # either way: those are chassis-level environmentals, not
-        # per-stack-member, so "worst across rows" has no clearer meaning
-        # there than "first row" does.
         cpu_table_getter = _get_worst_table_value if stack_aware else _get_first_table_value
-        cpu_raw = cpu_table_getter(ip_address, auth, OIDS["cpu_5min"], timeout)
-        # Fallback: try older/vendor-neutral CPU OIDs if the primary one
-        # (CISCO-PROCESS-MIB cpmCPUTotal5minRev) wasn't implemented. These
-        # fallbacks are true scalars (OLD-CISCO-CPU-MIB avgBusy5) or already
-        # walked with the same row-agnostic helper (legacy cpmCPUTotal5min /
-        # HOST-RESOURCES-MIB hrProcessorLoad), so a plain GET is only correct
-        # for the genuine scalar; use the table helper for the two row-indexed
-        # ones instead of re-adding a hardcoded ".1".
-        if cpu_raw is None:
+
+        def _fetch_cpu() -> str | None:
+            val = cpu_table_getter(ip_address, auth, OIDS["cpu_5min"], timeout)
+            if val is not None:
+                return val
             for fallback_oid in CPU_FALLBACK_OIDS:
-                if fallback_oid.endswith(".0"):  # genuine scalar (OLD-CISCO-CPU-MIB avgBusy5)
-                    cpu_raw = _get_via_pysnmp(ip_address, auth, fallback_oid, timeout)
-                else:  # row-indexed table column -- strip the ".1" and walk instead of assuming index 1
+                if fallback_oid.endswith(".0"):
+                    val = _get_via_pysnmp(ip_address, auth, fallback_oid, timeout)
+                else:
                     base = fallback_oid.rsplit(".", 1)[0] if fallback_oid.endswith(".1") else fallback_oid
-                    cpu_raw = cpu_table_getter(ip_address, auth, base, timeout)
-                if cpu_raw is not None:
-                    logger.debug("CPU fallback OID %s returned %s for %s", fallback_oid, cpu_raw, ip_address)
-                    break
-        if stack_aware:
-            mem_pct_stack_aware = _get_worst_mem_pct(ip_address, auth, OIDS["mem_used"], OIDS["mem_free"], timeout)
-            mem_used_raw = None  # not used below when mem_pct_stack_aware is set
-            mem_free_raw = None
-        else:
-            mem_pct_stack_aware = None
-            mem_used_raw = _get_first_table_value(ip_address, auth, OIDS["mem_used"], timeout)
-            mem_free_raw = _get_first_table_value(ip_address, auth, OIDS["mem_free"], timeout)
-        temp_raw = _get_first_table_value(ip_address, auth, OIDS["temperature"], timeout)
-        fan_state_raw = _get_first_table_value(ip_address, auth, OIDS["fan_state"], timeout)
-        power_state_raw = _get_first_table_value(ip_address, auth, OIDS["power_supply_state"], timeout)
-    # The Juniper path above runs 6+ sequential _get_first_table_value_matching
-    # calls (cpu, buffer, temp, fan, PSU descriptions) before we get here. On a
-    # loaded EX3400 with many interfaces, each of those calls can consume a big
-    # slice of the shared `timeout` budget, leaving too little for the
-    # walk_interface_stats call below -- which needs MORE OIDs (7 columns across
-    # every interface), not fewer. A 3.0 s `timeout` that's already been
-    # partially spent by the Juniper scalar phase comes out the other side as
-    # effectively 0-1 s for the interface walk, which silently returns {} (same
-    # as "device unreachable") instead of raising. Floor it at 5.0 s so the
-    # interface walk always gets at least 5 s regardless of how long the scalar
-    # phase took. Callers that already pass ≥ 5 s are unaffected.
-    interface_stats = walk_interface_stats(ip_address, auth, timeout=max(timeout, 5.0))
+                    val = cpu_table_getter(ip_address, auth, base, timeout)
+                if val is not None:
+                    logger.debug("CPU fallback OID %s returned %s for %s", fallback_oid, val, ip_address)
+                    return val
+            return None
+
+        def _fetch_temp() -> str | None:
+            val = _get_first_table_value(ip_address, auth, OIDS["temperature"], timeout)
+            if val is not None:
+                return val
+            # Modern Cisco NX-OS / Catalyst 9k / IOS-XR expose Celsius sensors via
+            # CISCO-ENTITY-SENSOR-MIB (entSensorType=8 celsius -> entSensorValue).
+            return _get_first_table_value_matching(
+                ip_address, auth,
+                "1.3.6.1.4.1.9.9.91.1.1.1.1.1",
+                "1.3.6.1.4.1.9.9.91.1.1.1.1.4",
+                "8", timeout,
+            )
+
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="snmp-gen") as pool:
+            f_cpu = pool.submit(_fetch_cpu)
+            f_temp = pool.submit(_fetch_temp)
+            f_fan = pool.submit(_get_first_table_value, ip_address, auth, OIDS["fan_state"], timeout)
+            f_psu = pool.submit(_get_first_table_value, ip_address, auth, OIDS["power_supply_state"], timeout)
+            f_if = pool.submit(walk_interface_stats, ip_address, auth, if_timeout)
+            if stack_aware:
+                f_mem_pct = pool.submit(_get_worst_mem_pct, ip_address, auth, OIDS["mem_used"], OIDS["mem_free"], timeout)
+                f_mem_used = f_mem_free = None
+            else:
+                f_mem_pct = None
+                f_mem_used = pool.submit(_get_first_table_value, ip_address, auth, OIDS["mem_used"], timeout)
+                f_mem_free = pool.submit(_get_first_table_value, ip_address, auth, OIDS["mem_free"], timeout)
+
+            cpu_raw = f_cpu.result()
+            temp_raw = f_temp.result()
+            fan_state_raw = f_fan.result()
+            power_state_raw = f_psu.result()
+            interface_stats = f_if.result()
+            mem_pct_stack_aware = f_mem_pct.result() if f_mem_pct is not None else None
+            mem_used_raw = f_mem_used.result() if f_mem_used is not None else None
+            mem_free_raw = f_mem_free.result() if f_mem_free is not None else None
 
     mem_pct = None
     if is_juniper or is_tplink:

@@ -99,6 +99,15 @@ class DeviceBase(BaseModel):
     console_type: str | None = None
     bootstrapped: bool = False
 
+    # --- Cloud-managed / AWS network device settings ---
+    supports_cloud_api: bool = False
+    supports_ssm: bool = False
+    cloud_provider: str | None = None
+    cloud_region: str | None = None
+    cloud_account_id: str | None = None
+    cloud_resource_id: str | None = None
+    api_endpoint: str | None = None
+
     # Which post-deployment health checks (health_monitor.ALL_CHECKS keys)
     # to actually run for this device. None/omitted means "run everything".
     enabled_health_checks: list[str] | None = None
@@ -142,6 +151,13 @@ class DeviceUpdate(BaseModel):
     netconf_use_lock: bool | None = None
     supports_restconf: bool | None = None
     restconf_url: str | None = None
+    supports_cloud_api: bool | None = None
+    supports_ssm: bool | None = None
+    cloud_provider: str | None = None
+    cloud_region: str | None = None
+    cloud_account_id: str | None = None
+    cloud_resource_id: str | None = None
+    api_endpoint: str | None = None
     platform: str | None = None
     model: str | None = None
     serial_number: str | None = None
@@ -186,6 +202,7 @@ class DeviceRead(DeviceBase):
     # Whether an SSH private key is on file (POST /devices/{id}/ssh-credentials
     # private_key field), independent of ssh_credentials_configured (password).
     ssh_key_configured: bool = False
+    api_token_configured: bool = False
     # "password" (default) or "key" -- which credential the terminal
     # currently presents for this device. Plain field (not derived), safe
     # to expose since it's not a secret.
@@ -290,7 +307,8 @@ class DeviceRead(DeviceBase):
             device.snmp_community_encrypted or device.snmp_auth_key_encrypted or device.snmp_priv_key_encrypted
         )
         obj.ssh_credentials_configured = bool(device.ssh_password_encrypted)
-        obj.ssh_key_configured = bool(device.ssh_private_key_encrypted)
+        obj.ssh_key_configured = bool(getattr(device, "ssh_private_key_encrypted", None))
+        obj.api_token_configured = bool(getattr(device, "api_token_encrypted", None))
         obj.ssh_auth_method = getattr(device, "ssh_auth_method", None) or "password"
 
         from app.services import eol_service
@@ -385,6 +403,20 @@ class SshTestResult(BaseModel):
     success: bool
     message: str
     protocol: str | None = None  # which transport actually answered: netconf / restconf / ssh / telnet
+
+
+class CloudCredentialsUpdate(BaseModel):
+    """Body for POST /devices/{id}/cloud-credentials -- stores encrypted API
+    token/key for cloud-managed devices (Meraki, Mist, UniFi, Aruba Central)
+    or AWS role/endpoint overrides without ever exposing secrets on read.
+    """
+
+    api_token: str | None = None
+    api_endpoint: str | None = None
+    cloud_provider: str | None = None
+    cloud_region: str | None = None
+    cloud_account_id: str | None = None
+    cloud_resource_id: str | None = None
 
 
 class ArpEntry(BaseModel):

@@ -18,6 +18,11 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 from alembic import op
+from migration_helpers import (
+    create_index_if_missing,
+    create_table_if_missing,
+    create_unique_constraint_if_missing,
+)
 
 revision = "0124"
 down_revision = "0123"
@@ -59,7 +64,7 @@ def upgrade() -> None:
         END$$;
     """))
 
-    op.create_table(
+    create_table_if_missing(
         "blockchain_evidence",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
         sa.Column("evidence_id", sa.String(length=64), nullable=False),
@@ -92,14 +97,14 @@ def upgrade() -> None:
         sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("tenant_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("tenants.id"), nullable=True),
     )
-    op.create_unique_constraint("uq_blockchain_evidence_evidence_id", "blockchain_evidence", ["evidence_id"])
-    op.create_index("ix_blockchain_evidence_evidence_id", "blockchain_evidence", ["evidence_id"])
-    op.create_index("ix_blockchain_evidence_evidence_type", "blockchain_evidence", ["evidence_type"])
-    op.create_index("ix_blockchain_evidence_change_request_id", "blockchain_evidence", ["change_request_id"])
-    op.create_index("ix_blockchain_evidence_device_id", "blockchain_evidence", ["device_id"])
-    op.create_index("ix_blockchain_evidence_fabric_transaction_id", "blockchain_evidence", ["fabric_transaction_id"])
-    op.create_index("ix_blockchain_evidence_previous_evidence_id", "blockchain_evidence", ["previous_evidence_id"])
-    op.create_index("ix_blockchain_evidence_tenant_id", "blockchain_evidence", ["tenant_id"])
+    create_unique_constraint_if_missing("uq_blockchain_evidence_evidence_id", "blockchain_evidence", ["evidence_id"])
+    create_index_if_missing("ix_blockchain_evidence_evidence_id", "blockchain_evidence", ["evidence_id"])
+    create_index_if_missing("ix_blockchain_evidence_evidence_type", "blockchain_evidence", ["evidence_type"])
+    create_index_if_missing("ix_blockchain_evidence_change_request_id", "blockchain_evidence", ["change_request_id"])
+    create_index_if_missing("ix_blockchain_evidence_device_id", "blockchain_evidence", ["device_id"])
+    create_index_if_missing("ix_blockchain_evidence_fabric_transaction_id", "blockchain_evidence", ["fabric_transaction_id"])
+    create_index_if_missing("ix_blockchain_evidence_previous_evidence_id", "blockchain_evidence", ["previous_evidence_id"])
+    create_index_if_missing("ix_blockchain_evidence_tenant_id", "blockchain_evidence", ["tenant_id"])
 
 
 def downgrade() -> None:

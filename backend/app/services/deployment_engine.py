@@ -6,6 +6,13 @@ small, stable interface. Swap out `_connect` internals per-vendor as needed.
 import time
 from dataclasses import dataclass, field
 
+from app.services.platform_drivers import (
+    NAPALM_DRIVER_BY_NETMIKO_TYPE as NAPALM_DRIVER_MAP,
+)
+from app.services.platform_drivers import (
+    TELNET_DEVICE_TYPE_BY_NETMIKO as _TELNET_DEVICE_TYPE_MAP,
+)
+
 
 @dataclass
 class DeployResult:
@@ -53,10 +60,30 @@ def _attempt(
             "host": ip_address,
             "username": username,
             "password": password,
+            "conn_timeout": 10,
+            "auth_timeout": 10,
+            "banner_timeout": 15,
+            "read_timeout_override": 30,
         }
         with ConnectHandler(**device) as conn:
-            output = conn.send_config_set(commands)
-            conn.save_config()
+            output = conn.send_config_set(commands) or ""
+            if device_type == "juniper_junos":
+                commit_out = conn.commit(and_quit=True) or ""
+                if commit_out:
+                    output = f"{output}\n{commit_out}".strip()
+            elif device_type == "cisco_xr":
+                commit_out = conn.commit() or ""
+                if commit_out:
+                    output = f"{output}\n{commit_out}".strip()
+                conn.exit_config_mode()
+            else:
+                try:
+                    conn.save_config()
+                except NotImplementedError:
+                    if hasattr(conn, "commit"):
+                        commit_out = conn.commit() or ""
+                        if commit_out:
+                            output = f"{output}\n{commit_out}".strip()
         return DeployResult(success=True, output=output)
     except Exception as exc:  # noqa: BLE001 - surface all failures to the caller/rollback engine
         return DeployResult(success=False, output="", error=str(exc))
@@ -124,21 +151,6 @@ def deploy_config(
     return _deploy_with_retry(hostname, ip_address, device_type, username, password, config_commands, max_attempts)
 
 
-NAPALM_DRIVER_MAP = {
-    "cisco_ios": "ios",
-    "juniper_junos": "junos",
-    "arista_eos": "eos",
-}
-
-
-_TELNET_DEVICE_TYPE_MAP = {
-    "cisco_ios": "cisco_ios_telnet",
-    "arista_eos": "arista_eos_telnet",
-    # juniper_junos / linux have no Netmiko telnet variant -- callers get
-    # None back for those exactly as if telnet weren't attempted at all.
-}
-
-
 def read_running_config(
     device_type: str,
     ip_address: str,
@@ -187,9 +199,17 @@ def read_running_config(
         from netmiko import ConnectHandler
 
         with ConnectHandler(
-            device_type=telnet_device_type, host=ip_address, username=username, password=password, timeout=10,
+            device_type=telnet_device_type,
+            host=ip_address,
+            username=username,
+            password=password,
+            timeout=10,
+            conn_timeout=10,
+            auth_timeout=10,
+            banner_timeout=15,
         ) as conn:
-            output = conn.send_command("show running-config")
+            read_cmd = "show configuration" if "juniper" in device_type else "show running-config"
+            output = conn.send_command(read_cmd)
         return (output or None), "telnet"
     except Exception:  # noqa: BLE001 - best-effort; caller treats None as unreachable
         return None, "none"

@@ -69,6 +69,8 @@ _SUBSCRIBE_PATHS: list[str] = [
     "/interfaces/interface/state/counters/out-errors",
     "/interfaces/interface/state/admin-status",
     "/interfaces/interface/state/oper-status",
+    "/system/cpus/cpu/state/total/avg",
+    "/components/component/state/temperature/instant",
 ]
 
 
@@ -84,6 +86,8 @@ class _IfaceAccumulator:
     out_octets: int | None = None
     errors: int | None = None
     speed_bps: int | None = None
+    admin_status: str | None = None
+    oper_status: str | None = None
 
 
 def _extract_interface_name(gnmi_path) -> str | None:
@@ -157,13 +161,17 @@ class _DeviceSubscription:
         # ever reaches this import.
         from pygnmi.client import gNMIclient
 
+        from app.services.platform_drivers import resolve_platform_profile
+
         db = SessionLocal()
         try:
             device = db.query(Device).filter(Device.id == self.device_id).first()
             if not device or not device.supports_gnmi:
                 self._stop.set()
                 return
-            target = (device.ip_address, device.gnmi_port or 9339)
+            vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor)
+            default_port = resolve_platform_profile(vendor, getattr(device, "platform", None)).default_gnmi_port
+            target = (device.ip_address, device.gnmi_port or default_port)
             username = device.gnmi_username
             password = credential_service.get_gnmi_password(device) if username else None
             sample_interval_ns = (device.gnmi_sample_interval_ms or settings.GNMI_DEFAULT_SAMPLE_INTERVAL_MS) * 1_000_000
@@ -195,6 +203,7 @@ class _DeviceSubscription:
         notification = getattr(update, "update", None) or update.get("update") if isinstance(update, dict) else None
         if not notification:
             return
+        down_transitions: list[str] = []
         for u in getattr(notification, "update", []) or notification.get("update", []):
             path = u.path if hasattr(u, "path") else u.get("path")
             value = u.val if hasattr(u, "val") else u.get("val")
@@ -211,12 +220,32 @@ class _DeviceSubscription:
                     acc.out_octets = int(value)
                 elif leaf in ("in-errors", "out-errors"):
                     acc.errors = (acc.errors or 0) + int(value)
+                elif leaf == "admin-status":
+                    acc.admin_status = str(value).lower()
+                elif leaf == "oper-status":
+                    new_status = str(value).lower()
+                    if acc.oper_status and acc.oper_status != new_status and "down" in new_status:
+                        down_transitions.append(iface)
+                    acc.oper_status = new_status
 
         db = SessionLocal()
         try:
             device = db.query(Device).filter(Device.id == self.device_id).first()
             if device:
                 device.last_gnmi_update_at = datetime.datetime.now(datetime.timezone.utc)
+                if down_transitions:
+                    from app.models.alert import AlertSeverity, AlertSource
+                    from app.services import alert_service
+
+                    for if_name in down_transitions:
+                        alert_service.raise_alert(
+                            db,
+                            device_id=device.id,
+                            severity=AlertSeverity.WARNING,
+                            source=AlertSource.HEALTH_POLL,
+                            category="Interface Down (gNMI)",
+                            message=f"gNMI telemetry reported interface {if_name} down on {device.hostname}",
+                        )
                 db.commit()
         finally:
             db.close()

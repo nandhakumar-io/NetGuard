@@ -47,17 +47,24 @@ def _ap_to_read(ap, correlation: dict | None = None, device_match: dict | None =
         client_count=ap.client_count,
         band_2g_clients=ap.band_2g_clients,
         band_5g_clients=ap.band_5g_clients,
+        band_6g_clients=getattr(ap, "band_6g_clients", None),
         ap_up_time=ap.ap_up_time,
         ap_software_version=ap.ap_software_version,
         ap_serial_number=ap.ap_serial_number,
         channel_2g=ap.channel_2g,
         channel_5g=ap.channel_5g,
+        channel_6g=getattr(ap, "channel_6g", None),
         tx_power_2g=ap.tx_power_2g,
         tx_power_5g=ap.tx_power_5g,
+        tx_power_6g=getattr(ap, "tx_power_6g", None),
         noise_2g=ap.noise_2g,
         noise_5g=ap.noise_5g,
+        noise_6g=getattr(ap, "noise_6g", None),
         channel_util_2g=ap.channel_util_2g,
         channel_util_5g=ap.channel_util_5g,
+        channel_util_6g=getattr(ap, "channel_util_6g", None),
+        rf_profile=getattr(ap, "rf_profile", None),
+        external_id=getattr(ap, "external_id", None),
         created_at=ap.created_at,
         polled_at=ap.polled_at,
         snmp_configured=bool(
@@ -574,9 +581,32 @@ def _do_poll(controller_id: str) -> None:
 
 @router.post("/poll/{controller_id}", summary="Trigger on-demand wireless poll")
 def trigger_poll(controller_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """Kicks off an immediate SNMP poll for the given controller in a
+    """Kicks off an immediate poll for the given controller in a
     background task.  Returns immediately; the client should re-fetch
     /wireless/aps and /wireless/ssids a few seconds later."""
     device = _resolve_controller(db, controller_id)
     background_tasks.add_task(_do_poll, str(device.id))
     return {"status": "polling", "controller_id": str(device.id), "hostname": device.hostname}
+
+
+def _do_poll_fleet(controller_ids: list[str]) -> None:
+    from app.services.wireless_service import poll_controllers_concurrently
+
+    poll_controllers_concurrently(controller_ids, max_workers=4)
+
+
+@router.post("/poll-fleet", summary="Trigger concurrent wireless poll across all eligible controllers")
+def trigger_fleet_poll(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """Schedule a bounded concurrent poll across all SNMP/RESTCONF/cloud wireless controllers."""
+    from app.models.device import Device
+
+    controllers = db.query(Device.id).filter(
+        (Device.supports_snmp.is_(True))
+        | (Device.supports_restconf.is_(True))
+        | (Device.supports_cloud_api.is_(True))
+    ).all()
+    ids = [str(row[0]) for row in controllers]
+    if ids:
+        background_tasks.add_task(_do_poll_fleet, ids)
+    return {"status": "polling", "controller_count": len(ids)}
+

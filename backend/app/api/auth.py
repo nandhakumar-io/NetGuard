@@ -46,6 +46,7 @@ from app.services import (
     audit_service,
     mfa_service,
     rate_limiter,
+    redis_cache,
     session_device,
     session_revocation_service,
 )
@@ -134,6 +135,7 @@ def _issue_token_pair(
     user.last_login_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(session_record)
+    redis_cache.mark_session_active(str(session_record.id), str(user.id))
 
     access_token = create_access_token(subject=user.email, role=user.role.value, session_id=str(session_record.id))
 
@@ -540,6 +542,7 @@ def logout(
         if record:
             record.revoked = True
             db.commit()
+            redis_cache.mark_session_revoked(str(record.id))
     _clear_refresh_cookie(response)
 
 
@@ -638,6 +641,7 @@ def revoke_session(
 
     record.revoked = True
     db.commit()
+    redis_cache.mark_session_revoked(str(record.id))
 
 
 @router.get("/sessions/all", response_model=list[SessionRead])
@@ -706,6 +710,7 @@ def revoke_any_session(
 
     record.revoked = True
     db.commit()
+    redis_cache.mark_session_revoked(str(record.id))
 
 
 @router.get("/me")

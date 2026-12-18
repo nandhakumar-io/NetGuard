@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, getAccessToken } from "../lib/api";
+import { api, getAccessToken, getWebSocketUrl } from "../lib/api";
 import { AppNotification, NotificationSummary } from "../lib/types";
 
 const SEVERITY_DOT: Record<string, string> = {
@@ -87,8 +87,7 @@ export default function NotificationBell() {
   // Realtime via WebSocket, falling back to polling if the socket can't connect.
   useEffect(() => {
     let mounted = true;
-    const base = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
-    const wsUrl = base.replace(/^http/, "ws") + "/notifications/ws?token=" + encodeURIComponent(getAccessToken() || "");
+    const wsUrl = getWebSocketUrl(`/notifications/ws?token=${encodeURIComponent(getAccessToken() || "")}`);
     let ws: WebSocket | null = null;
     let pollInterval: ReturnType<typeof setInterval> | null = null;
 

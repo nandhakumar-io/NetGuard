@@ -75,7 +75,10 @@ _RULES: list[tuple[str, re.Pattern, int]] = [
         # marker at all (defaults to plaintext). Types 5/8/9 are
         # irreversible hashes and are NOT flagged; Type 7 is handled by
         # its own rule above.
-        re.compile(r"(?i)\b(?:username\s+\S+\s+password|enable\s+password|password|secret)\s+(?:0\s+)?(?!5\s|7\s|8\s|9\s)(\S{3,})\s*$"),
+        re.compile(
+            r"(?i)(?<!-)\b(?:username\s+\S+\s+password|enable\s+password|password|secret)\s+"
+            r"(?:0\s+)?(?!5\s|7\s|8\s|9\s|\"?\$[15689]\$)(\S{3,})\s*$"
+        ),
         1,
     ),
     (

@@ -434,9 +434,9 @@ def run_nightly_drift_sweep_task() -> int:
 @celery_app.task(
     name="app.tasks.snmp_poll_task",
     bind=True,
-    # Infra retries only. snmp_service.poll_health already treats an
-    # unreachable device as a normal (reachable=False) result rather than
-    # raising, so a retry here only covers things like a DB hiccup --
+    soft_time_limit=90,
+    time_limit=120,
+    # Retry on unexpected infra errors only (DB hiccup, transient broker drop),
     # not "the device didn't answer", which is expected fleet noise.
     autoretry_for=(Exception,),
     retry_backoff=True,
@@ -444,13 +444,14 @@ def run_nightly_drift_sweep_task() -> int:
 )
 def snmp_poll_task(self, device_id: str) -> str:
     from app.core.config import settings
-    from app.services import device_job_service, metrics_service
+    from app.services import device_job_service, metrics_service, redis_cache
     from app.services.device_job_service import (
         DeviceJobFailedError,
         DeviceJobTimeoutError,
         DeviceOperation,
     )
 
+    lock_key = f"poll:snmp:{device_id}"
     db = SessionLocal()
     try:
         device = db.get(Device, uuid.UUID(device_id))
@@ -474,11 +475,6 @@ def snmp_poll_task(self, device_id: str) -> str:
                 metric = json.loads(job_result.output) if job_result.output else {}
             else:
                 metric = metrics_service.poll_device(db, device)
-            # poll_device returns a dict (mirrors the old DeviceMetric row's
-            # columns, see its docstring) since the VictoriaMetrics cutover --
-            # not an ORM row, so this must be a key lookup, not attribute
-            # access. health_color is already a plain string ("green" /
-            # "yellow" / "red" / "unknown"), not an enum, so no `.value`.
             return metric.get("health_color") or "unknown"
         except metrics_service.SnmpNotConfiguredError:
             return "snmp_not_configured"
@@ -497,12 +493,15 @@ def snmp_poll_task(self, device_id: str) -> str:
             db.commit()
             return "gateway_job_failed"
     finally:
+        redis_cache.release_inflight_lock(lock_key)
         db.close()
 
 
 @celery_app.task(
     name="app.tasks.reachability_task",
     bind=True,
+    soft_time_limit=30,
+    time_limit=45,
     # Infra retries only -- reachability_service.ping_host already treats
     # an unreachable device as a normal (False) result, not an exception.
     autoretry_for=(Exception,),
@@ -510,8 +509,9 @@ def snmp_poll_task(self, device_id: str) -> str:
     retry_kwargs={"max_retries": 1},
 )
 def reachability_task(self, device_id: str) -> str:
-    from app.services import reachability_service
+    from app.services import reachability_service, redis_cache
 
+    lock_key = f"poll:reach:{device_id}"
     db = SessionLocal()
     try:
         device = db.get(Device, uuid.UUID(device_id))
@@ -521,13 +521,6 @@ def reachability_task(self, device_id: str) -> str:
         device.last_reachability_poll_at = datetime.now(timezone.utc)
         db.commit()
 
-        # Custom alert rules keyed on ping_packet_loss_pct live on the
-        # SNMP-poll-driven evaluator (alert_rule_engine), but packet loss
-        # is inherently a ping-path measurement, not something the SNMP
-        # poll has any way to compute -- so this sweep is the one that
-        # feeds it. Only bothers with the extra 5-probe burst when a rule
-        # actually asks for this metric (checked once, cheaply) --
-        # fleets that don't use it pay zero extra ping traffic.
         from app.models.alert_rule import AlertRule, AlertRuleMetric
 
         wants_loss_metric = (
@@ -548,53 +541,49 @@ def reachability_task(self, device_id: str) -> str:
 
         return status.value
     finally:
+        redis_cache.release_inflight_lock(lock_key)
         db.close()
 
 
 @celery_app.task(name="app.tasks.run_reachability_sweep_task")
 def run_reachability_sweep_task() -> int:
-    """Celery beat entry point: pings every device that's actually due
-    (SNMP-enabled or not -- unlike the SNMP poll sweep, reachability isn't
-    conditional on SNMP being configured). Two things keep this sane past
-    a handful of devices:
-
-      - Per-device cadence: a device only gets enqueued once its own
-        `reachability_poll_interval_seconds` override (or the fleet-wide
-        REACHABILITY_POLL_INTERVAL_SECONDS default when unset) has
-        actually elapsed since `last_reachability_poll_at`. Beat still
-        ticks this sweep on its own fixed schedule, but a device with a
-        looser override just gets skipped on the ticks it isn't due yet
-        -- it doesn't get polled every tick regardless.
-      - Jitter: due devices aren't all enqueued at once. Each gets a
-        random `countdown` up to settings.REACHABILITY_POLL_JITTER_SECONDS
-        so a fleet of hundreds doesn't fire hundreds of simultaneous ICMP
-        probes in the same instant every sweep.
-
-    Returns the number of devices actually enqueued (not the fleet size).
+    """Celery beat entry point: pings every active device that's actually due,
+    skipping decommissioned devices and any device already awaiting an
+    in-flight reachability check so slow/offline fleets never pile up duplicate
+    tasks in Redis.
     """
     import random
 
     from app.core.config import settings
+    from app.models.device import DeviceLifecycleState
+    from app.services import redis_cache
 
     db = SessionLocal()
     try:
         now = datetime.now(timezone.utc)
-        due_ids: list[str] = []
-        for device_id, interval_override, last_poll_at in db.query(
-            Device.id, Device.reachability_poll_interval_seconds, Device.last_reachability_poll_at
-        ).all():
+        due_devices: list[tuple[str, int]] = []
+        for device_id, interval_override, last_poll_at in (
+            db.query(Device.id, Device.reachability_poll_interval_seconds, Device.last_reachability_poll_at)
+            .filter(Device.lifecycle_state != DeviceLifecycleState.DECOMMISSIONED)
+            .all()
+        ):
             interval = interval_override or settings.REACHABILITY_POLL_INTERVAL_SECONDS
             elapsed = _seconds_since(last_poll_at, now)
             if elapsed is None or elapsed >= interval:
-                due_ids.append(str(device_id))
+                due_devices.append((str(device_id), int(interval)))
     finally:
         db.close()
 
     jitter_max = max(0, settings.REACHABILITY_POLL_JITTER_SECONDS)
-    for device_id in due_ids:
+    enqueued = 0
+    for device_id, interval in due_devices:
+        lock_ttl = max(30, min(interval, 120) + jitter_max)
+        if not redis_cache.acquire_inflight_lock(f"poll:reach:{device_id}", ttl_seconds=lock_ttl):
+            continue
         countdown = random.uniform(0, jitter_max) if jitter_max else 0
         reachability_task.apply_async(args=[device_id], countdown=countdown)
-    return len(due_ids)
+        enqueued += 1
+    return enqueued
 
 
 @celery_app.task(name="app.tasks.standalone_ap_poll_task")
@@ -621,20 +610,6 @@ def standalone_ap_poll_task(ap_id: str) -> dict:
 def run_standalone_ap_poll_sweep_task() -> int:
     """Celery beat entry point: keeps manually-added (source="manual")
     wireless APs' client_count/SSID data current on their own cadence.
-
-    Before this task existed, standalone APs (Ruckus/TP-Link/MikroTik
-    added by hand -- see WirelessAP.source docstring) only ever got
-    re-polled when someone hit POST /aps/{id}/check from the UI, so
-    client_count sat frozen (often at 0, whatever was typed in at
-    creation) for anyone who didn't know to click that. Controller-
-    managed APs never had this problem because poll_wireless_controller
-    already runs on the snmp-poll-sweep beat entry -- this is the same
-    treatment for the APs that sweep doesn't cover.
-
-    Same due/jitter shape as run_reachability_sweep_task: only APs whose
-    STANDALONE_AP_POLL_INTERVAL_SECONDS has actually elapsed since
-    polled_at get enqueued, staggered with jitter so a large fleet of
-    manual APs doesn't fire simultaneous SNMP GETs every tick.
     """
     import random
 
@@ -663,38 +638,50 @@ def run_standalone_ap_poll_sweep_task() -> int:
 
 @celery_app.task(name="app.tasks.run_snmp_poll_sweep_task")
 def run_snmp_poll_sweep_task() -> int:
-    """Celery beat entry point: fans out one snmp_poll_task per
-    SNMP-enabled device that's actually due -- same per-device-cadence +
-    jitter treatment as run_reachability_sweep_task above, using
-    `snmp_poll_interval_seconds` / `last_snmp_poll_at` and
-    settings.SNMP_POLL_JITTER_SECONDS instead. Returns the number of
-    devices actually enqueued (not the fleet size).
+    """Celery beat entry point: fans out one snmp_poll_task per active
+    SNMP-enabled/AWS device that's due, excluding decommissioned devices and
+    deduplicating devices that already have a queued or in-flight poll.
     """
     import random
 
+    from sqlalchemy import and_, or_
+
     from app.core.config import settings
+    from app.models.device import DeviceLifecycleState
+    from app.services import redis_cache
 
     db = SessionLocal()
     try:
         now = datetime.now(timezone.utc)
-        due_ids: list[str] = []
+        due_devices: list[tuple[str, int]] = []
         for device_id, interval_override, last_poll_at in (
             db.query(Device.id, Device.snmp_poll_interval_seconds, Device.last_snmp_poll_at)
-            .filter(Device.supports_snmp.is_(True))
+            .filter(
+                Device.lifecycle_state != DeviceLifecycleState.DECOMMISSIONED,
+                or_(
+                    Device.supports_snmp.is_(True),
+                    and_(Device.supports_cloud_api.is_(True), Device.cloud_provider == "aws"),
+                ),
+            )
             .all()
         ):
             interval = interval_override or settings.SNMP_POLL_INTERVAL_SECONDS
             elapsed = _seconds_since(last_poll_at, now)
             if elapsed is None or elapsed >= interval:
-                due_ids.append(str(device_id))
+                due_devices.append((str(device_id), int(interval)))
     finally:
         db.close()
 
     jitter_max = max(0, settings.SNMP_POLL_JITTER_SECONDS)
-    for device_id in due_ids:
+    enqueued = 0
+    for device_id, interval in due_devices:
+        lock_ttl = max(60, min(interval, 180) + jitter_max)
+        if not redis_cache.acquire_inflight_lock(f"poll:snmp:{device_id}", ttl_seconds=lock_ttl):
+            continue
         countdown = random.uniform(0, jitter_max) if jitter_max else 0
         snmp_poll_task.apply_async(args=[device_id], countdown=countdown)
-    return len(due_ids)
+        enqueued += 1
+    return enqueued
 
 
 # --- Compliance report scheduling (weekly / monthly email delivery) ---
@@ -1471,3 +1458,85 @@ def run_monthly_uptime_report_task(self) -> int:
         return len(tenants)
     finally:
         db.close()
+
+
+@celery_app.task(
+    name="app.tasks.run_choke_point_monitor_task",
+    bind=True,
+    soft_time_limit=45,
+    time_limit=60,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 1},
+)
+def run_choke_point_monitor_task(self) -> dict[str, int | float]:
+    """Celery beat entry point: evaluates the campus switch fabric for
+    bottlenecks, updates alert state for high/critical choke points, and
+    auto-resolves cleared bottleneck alerts. Uses a distributed in-flight
+    lock so overlapping beat ticks never stack concurrent campus sweeps.
+    """
+    from app.services import choke_point_service, redis_cache
+
+    lock_key = "chokepoint:sweep"
+    if not redis_cache.acquire_inflight_lock(lock_key, ttl_seconds=55):
+        return {"skipped_overlap": 1}
+    db = SessionLocal()
+    try:
+        return choke_point_service.sync_choke_point_alerts(db)
+    finally:
+        redis_cache.release_inflight_lock(lock_key)
+        db.close()
+
+
+@celery_app.task(
+    name="app.tasks.run_telemetry_retention_cleanup_task",
+    bind=True,
+    soft_time_limit=120,
+    time_limit=180,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 1},
+)
+def run_telemetry_retention_cleanup_task(self) -> dict[str, int]:
+    """Nightly PostgreSQL housekeeping: prunes InterfaceStatus,
+    DeviceStatusHistory, and SyslogMessage rows older than
+    settings.TELEMETRY_RETENTION_DAYS so high-churn 150+ switch event logs
+    never bloat Postgres tables or slow down choke-point flap queries.
+    """
+    from datetime import timedelta
+
+    from app.core.config import settings
+    from app.models.device_status_history import DeviceStatusHistory
+    from app.models.interface_status import InterfaceStatus
+    from app.models.syslog_message import SyslogMessage
+
+    days = max(1, int(getattr(settings, "TELEMETRY_RETENTION_DAYS", 30)))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    db = SessionLocal()
+    try:
+        deleted_if = (
+            db.query(InterfaceStatus)
+            .filter(InterfaceStatus.changed_at < cutoff)
+            .delete(synchronize_session=False)
+        )
+        deleted_dev = (
+            db.query(DeviceStatusHistory)
+            .filter(DeviceStatusHistory.changed_at < cutoff)
+            .delete(synchronize_session=False)
+        )
+        deleted_syslog = (
+            db.query(SyslogMessage)
+            .filter(SyslogMessage.received_at < cutoff)
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return {
+            "interface_status_deleted": int(deleted_if or 0),
+            "device_status_deleted": int(deleted_dev or 0),
+            "syslog_deleted": int(deleted_syslog or 0),
+        }
+    finally:
+        db.close()
+
+

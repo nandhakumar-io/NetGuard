@@ -57,6 +57,7 @@ _ENCRYPTED_COLUMNS: list[tuple[type, str]] = [
     (Device, "snmp_community_encrypted"),
     (Device, "snmp_auth_key_encrypted"),
     (Device, "snmp_priv_key_encrypted"),
+    (Device, "api_token_encrypted"),
     (ConfigSnapshot, "running_config_encrypted"),
     (ConfigSnapshot, "startup_config_encrypted"),
     (GoldenConfig, "config_encrypted"),

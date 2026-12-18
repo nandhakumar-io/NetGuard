@@ -19,7 +19,19 @@ interface WirelessController {
   ip_address: string | null;
 }
 
-type ApVendor = "cisco" | "aruba" | "ruckus" | "tplink" | "ubiquiti" | "mikrotik" | "other";
+type ApVendor =
+  | "cisco"
+  | "aruba"
+  | "ruckus"
+  | "tplink"
+  | "ubiquiti"
+  | "mikrotik"
+  | "meraki"
+  | "mist"
+  | "unifi"
+  | "cambium"
+  | "fortinet"
+  | "other";
 
 interface WirelessAP {
   id: string;
@@ -39,17 +51,24 @@ interface WirelessAP {
   client_count: number | null;
   band_2g_clients: number | null;
   band_5g_clients: number | null;
+  band_6g_clients?: number | null;
   ap_up_time: string | null;
   ap_software_version: string | null;
   ap_serial_number: string | null;
   channel_2g: number | null;
   channel_5g: number | null;
+  channel_6g?: number | null;
   tx_power_2g: number | null;
   tx_power_5g: number | null;
+  tx_power_6g?: number | null;
   noise_2g: number | null;
   noise_5g: number | null;
+  noise_6g?: number | null;
   channel_util_2g: number | null;
   channel_util_5g: number | null;
+  channel_util_6g?: number | null;
+  rf_profile?: string | null;
+  external_id?: string | null;
   created_at: string;
   polled_at: string;
   switch_device_id: string | null;
@@ -90,6 +109,7 @@ interface WirelessSummary {
   total_clients: number;
   band_2g_clients: number;
   band_5g_clients: number;
+  band_6g_clients?: number;
   ssid_count: number;
   polled_at: string | null;
 }
@@ -122,6 +142,11 @@ const VENDOR_LABELS: Record<ApVendor, string> = {
   tplink: "TP-Link",
   ubiquiti: "Ubiquiti",
   mikrotik: "MikroTik",
+  meraki: "Meraki",
+  mist: "Mist",
+  unifi: "UniFi",
+  cambium: "Cambium",
+  fortinet: "Fortinet",
   other: "Other",
 };
 
@@ -164,7 +189,20 @@ const SEVERITY_COLOR: Record<string, string> = {
   crit: "text-riskcrit",
 };
 
-const VENDOR_ORDER: ApVendor[] = ["cisco", "aruba", "ruckus", "tplink", "ubiquiti", "mikrotik", "other"];
+const VENDOR_ORDER: ApVendor[] = [
+  "cisco",
+  "aruba",
+  "meraki",
+  "mist",
+  "ruckus",
+  "tplink",
+  "ubiquiti",
+  "unifi",
+  "fortinet",
+  "cambium",
+  "mikrotik",
+  "other",
+];
 
 const emptyApForm = {
   ap_name: "",
@@ -655,12 +693,13 @@ export default function WirelessPage({ initialShowForm = false }: { initialShowF
 
       {/* Summary bar (polled controller only) */}
       {summary && (
-        <div className="mt-6 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+        <div className="mt-6 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
           {[
             { label: "WLC APs",      value: summary.total_aps,    color: "text-navy dark:text-white" },
             { label: "APs Up",       value: summary.aps_up,       color: "text-risklow" },
             { label: "APs Down",     value: summary.aps_down,     color: summary.aps_down > 0 ? "text-riskcrit" : "text-slate-400" },
             { label: "Total Clients",value: summary.total_clients, color: "text-brandblue" },
+            { label: "6 GHz Clients",value: summary.band_6g_clients ?? 0, color: "text-violet-600 dark:text-violet-400" },
             { label: "SSIDs",        value: summary.ssid_count,   color: "text-navy dark:text-white" },
             { label: "Last Poll",    value: summary.polled_at ? timeAgo(summary.polled_at) : "—", color: "text-slate-500 dark:text-slate-400" },
           ].map((s) => (
@@ -734,6 +773,11 @@ export default function WirelessPage({ initialShowForm = false }: { initialShowF
                                 Manual
                               </span>
                             )}
+                            {ap.rf_profile && (
+                              <span className="text-[9px] font-semibold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-900/30 px-1.5 py-0.5 rounded-full">
+                                RF: {ap.rf_profile}
+                              </span>
+                            )}
                           </div>
                           {ap.ap_model && (
                             <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">{ap.ap_model}</p>
@@ -764,23 +808,26 @@ export default function WirelessPage({ initialShowForm = false }: { initialShowF
                           )}
                         </div>
                       </div>
-                      {(ap.band_2g_clients != null || ap.band_5g_clients != null) && (
+                      {(ap.band_2g_clients != null || ap.band_5g_clients != null || ap.band_6g_clients != null) && (
                         <div className="flex gap-3 mt-2 pt-2 border-t border-black/5 dark:border-white/5 text-[10px] text-slate-500 dark:text-slate-400">
                           {ap.band_2g_clients != null && <span>2.4 GHz: <b className="text-slate-600 dark:text-slate-300">{ap.band_2g_clients}</b></span>}
                           {ap.band_5g_clients != null && <span>5 GHz: <b className="text-slate-600 dark:text-slate-300">{ap.band_5g_clients}</b></span>}
+                          {ap.band_6g_clients != null && <span>6 GHz: <b className="text-violet-600 dark:text-violet-300">{ap.band_6g_clients}</b></span>}
                         </div>
                       )}
-                      {(ap.channel_2g != null || ap.channel_5g != null || ap.noise_2g != null || ap.noise_5g != null || ap.channel_util_2g != null || ap.channel_util_5g != null) && (
+                      {(ap.channel_2g != null || ap.channel_5g != null || ap.channel_6g != null || ap.noise_2g != null || ap.noise_5g != null || ap.noise_6g != null || ap.channel_util_2g != null || ap.channel_util_5g != null || ap.channel_util_6g != null) && (
                         <div className="grid grid-cols-2 gap-x-3 gap-y-1 mt-2 pt-2 border-t border-black/5 dark:border-white/5 text-[10px] text-slate-500 dark:text-slate-400">
-                          {(["2g", "5g"] as const).map((band) => {
-                            const channel = band === "2g" ? ap.channel_2g : ap.channel_5g;
-                            const power = band === "2g" ? ap.tx_power_2g : ap.tx_power_5g;
-                            const noise = band === "2g" ? ap.noise_2g : ap.noise_5g;
-                            const util = band === "2g" ? ap.channel_util_2g : ap.channel_util_5g;
+                          {(["2g", "5g", "6g"] as const).map((band) => {
+                            const channel = band === "2g" ? ap.channel_2g : band === "5g" ? ap.channel_5g : ap.channel_6g;
+                            const power = band === "2g" ? ap.tx_power_2g : band === "5g" ? ap.tx_power_5g : ap.tx_power_6g;
+                            const noise = band === "2g" ? ap.noise_2g : band === "5g" ? ap.noise_5g : ap.noise_6g;
+                            const util = band === "2g" ? ap.channel_util_2g : band === "5g" ? ap.channel_util_5g : ap.channel_util_6g;
                             if (channel == null && noise == null && util == null) return null;
                             return (
                               <div key={band}>
-                                <span className="font-semibold text-slate-400 dark:text-slate-500">{band === "2g" ? "2.4GHz" : "5GHz"}</span>
+                                <span className="font-semibold text-slate-400 dark:text-slate-500">
+                                  {band === "2g" ? "2.4GHz" : band === "5g" ? "5GHz" : "6GHz"}
+                                </span>
                                 {channel != null && <span> ch{channel}</span>}
                                 {power != null && <span>, pwr {power}</span>}
                                 {noise != null && (

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { downloadCsv, exportButtonClass, toCsv, todayStamp } from "../lib/csv";
 import { RunbookRef } from "../lib/types";
@@ -273,14 +273,22 @@ export default function Incidents() {
                   <h2 className="font-semibold text-navy dark:text-white">{detail.title}</h2>
                   <p className="text-xs text-slate-500 mt-1">{detail.alert_ids.length} correlated alert(s) · opened by {detail.created_by || "—"}</p>
                 </div>
-                {STATUS_FLOW.indexOf(detail.status) < STATUS_FLOW.length - 1 && (
-                  <button
-                    onClick={advanceStatus}
-                    className="text-xs bg-brandblue text-white rounded-lg px-3 py-1.5 font-semibold hover:bg-navy whitespace-nowrap"
+                <div className="flex items-center gap-2 shrink-0">
+                  <Link
+                    to={`/war-room?incident_id=${detail.id}`}
+                    className="text-xs bg-red-50 text-riskcrit border border-red-200 dark:bg-red-950/40 dark:border-red-800 rounded-lg px-3 py-1.5 font-semibold hover:bg-red-100 whitespace-nowrap"
                   >
-                    Mark {STATUS_FLOW[STATUS_FLOW.indexOf(detail.status) + 1].replace(/_/g, " ")}
-                  </button>
-                )}
+                    Open War Room
+                  </Link>
+                  {STATUS_FLOW.indexOf(detail.status) < STATUS_FLOW.length - 1 && (
+                    <button
+                      onClick={advanceStatus}
+                      className="text-xs bg-brandblue text-white rounded-lg px-3 py-1.5 font-semibold hover:bg-navy whitespace-nowrap"
+                    >
+                      Mark {STATUS_FLOW[STATUS_FLOW.indexOf(detail.status) + 1].replace(/_/g, " ")}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {detail.runbook && (

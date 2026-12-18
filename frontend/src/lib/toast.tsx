@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 
 export type ToastKind = "success" | "error" | "info";
 
@@ -61,12 +61,15 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     [dismiss]
   );
 
-  const value: ToastContextType = {
-    toast,
-    success: (message: string) => toast(message, "success"),
-    error: (message: string) => toast(message, "error"),
-    info: (message: string) => toast(message, "info"),
-  };
+  const value = useMemo<ToastContextType>(
+    () => ({
+      toast,
+      success: (message: string) => toast(message, "success"),
+      error: (message: string) => toast(message, "error"),
+      info: (message: string) => toast(message, "info"),
+    }),
+    [toast]
+  );
 
   return (
     <ToastContext.Provider value={value}>

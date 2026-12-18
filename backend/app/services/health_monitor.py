@@ -23,6 +23,10 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from app.services.platform_drivers import (
+    NAPALM_DRIVER_BY_NETMIKO_TYPE as NAPALM_DRIVER_MAP,
+)
+
 # --- Tunables (kept here rather than in Settings since they're
 # implementation details of individual checks, not app-wide config) ---
 PING_COUNT = 4
@@ -31,12 +35,6 @@ HTTP_TIMEOUT_SEC = 3.0
 DNS_TIMEOUT_SEC = 3.0
 MAX_ACCEPTABLE_LOSS_PCT = 10.0
 MAX_ACCEPTABLE_LATENCY_MS = 200.0
-
-NAPALM_DRIVER_MAP = {
-    "cisco_ios": "ios",
-    "juniper_junos": "junos",
-    "arista_eos": "eos",
-}
 
 
 @dataclass
@@ -140,7 +138,11 @@ def _napalm_getter(netmiko_type: str, ip_address: str, username: str, password: 
     device = driver(hostname=ip_address, username=username, password=password, timeout=10)
     device.open()
     try:
+        if not hasattr(device, getter):
+            return None
         return getattr(device, getter)()
+    except NotImplementedError:
+        return None
     finally:
         device.close()
 
@@ -159,6 +161,8 @@ def check_bgp_neighbors_from_raw(neighbors: dict | None) -> CheckOutcome:
     total = 0
     up = 0
     for vrf_data in neighbors.values():
+        if not isinstance(vrf_data, dict):
+            continue
         for peer_ip, peer in vrf_data.get("peers", {}).items():
             total += 1
             if peer.get("is_up"):
@@ -184,9 +188,19 @@ def check_ospf_neighbors_from_raw(ospf: dict | None) -> CheckOutcome:
     if ospf is None:
         return CheckOutcome("routing", "ospf_neighbor", True, "Not applicable for this platform")
 
+    if isinstance(ospf.get("snmp_neighbors"), list):
+        nbrs = ospf["snmp_neighbors"]
+        total = len(nbrs)
+        full = sum(1 for n in nbrs if str(n.get("state", "")).lower().startswith("full"))
+        if total == 0:
+            return CheckOutcome("routing", "ospf_neighbor", True, "No OSPF neighbors configured")
+        return CheckOutcome("routing", "ospf_neighbor", full == total, f"{full}/{total} OSPF neighbor(s) FULL")
+
     total = 0
     full = 0
     for vrf_data in ospf.values():
+        if not isinstance(vrf_data, dict):
+            continue
         for neighbors in vrf_data.get("neighbors", {}).values():
             if isinstance(neighbors, list):
                 for n in neighbors:

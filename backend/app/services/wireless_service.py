@@ -23,6 +23,7 @@ import datetime
 import logging
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
@@ -67,7 +68,7 @@ _OID_RADIO_CHANNEL = "1.3.6.1.4.1.14179.2.2.2.1.4"     # bsnAPIfPhyChannelNumber
 _OID_RADIO_TX_POWER = "1.3.6.1.4.1.14179.2.2.2.1.6"    # bsnAPIfPhyTxPowerLevel (controller power index, not dBm)
 _OID_RADIO_NOISE = "1.3.6.1.4.1.14179.2.2.2.1.14"      # bsnAPIfNoiseNow (dBm)
 _OID_RADIO_UTIL = "1.3.6.1.4.1.14179.2.2.2.1.11"       # bsnAPIfLoadChannelUtilization (percent)
-_RADIO_SLOT_BAND = {"0": "2g", "1": "5g"}
+_RADIO_SLOT_BAND = {"0": "2g", "1": "5g", "2": "6g"}
 
 # bsnMobileStationTable (1.3.6.1.4.1.14179.2.1.4.1) -- one row per
 # *associated client*, used only for the per-band (2.4/5GHz) split on
@@ -82,11 +83,11 @@ _OID_STA_PHY_TYPE = "1.3.6.1.4.1.14179.2.1.4.1.25"  # bsnMobileStationPhyType --
 _MAX_CLIENTS_WALKED = 4000
 # bsnMobileStationPhyType enum -> band. dot11b/g and the 2.4GHz flavors
 # of 11n/11ax map to 2.4GHz; dot11a and the 5GHz flavors of 11n/11ac/11ax
-# map to 5GHz. Unrecognized/future values are dropped from the split
-# rather than guessed.
+# map to 5GHz; 6GHz 11ax/11be map to 6GHz.
 _PHY_TYPE_BAND = {
     "1": "2g", "3": "2g", "4": "2g", "7": "2g", "8": "2g",   # dot11b, dot11g, dot11g-only, dot11n-2.4, dot11ax-2.4
     "2": "5g", "5": "5g", "6": "5g", "9": "5g",              # dot11a, dot11n-5, dot11ac, dot11ax-5
+    "10": "6g", "11": "6g",                                  # dot11ax-6, dot11be-6
 }
 
 # bsnDot11EssTable (1.3.6.1.4.1.14179.2.1.2.1) -- one row per SSID profile
@@ -169,6 +170,26 @@ _OID_DOT11_STATION_COUNT = "1.3.6.1.2.1.26.1.1.1.7"  # dot11StationCount, indexe
 _OID_TPLINK_AP_STATION_NUMBER = "1.3.6.1.4.1.11863.6.4.1.2.1.1.10"  # tpApStationNumber (clients per radio)
 _OID_TPLINK_AP_SSID = "1.3.6.1.4.1.11863.6.4.1.2.1.1.2"           # tpApSsid (SSID name per radio)
 
+# Cisco Catalyst 9800 (IOS-XE WLC) CISCO-LWAPP-AP-MIB (1.3.6.1.4.1.9.9.513)
+_OID_CLWAP_AP_NAME = "1.3.6.1.4.1.9.9.513.1.1.1.1.5"       # cLApName
+_OID_CLWAP_AP_MODEL = "1.3.6.1.4.1.9.9.513.1.1.1.1.32"     # cLApModel
+_OID_CLWAP_AP_SERIAL = "1.3.6.1.4.1.9.9.513.1.1.1.1.33"    # cLApSerialNumber
+_OID_CLWAP_AP_OPER = "1.3.6.1.4.1.9.9.513.1.1.1.1.19"      # cLApAdminStatus / state
+_OID_CLWAP_AP_IP = "1.3.6.1.4.1.9.9.513.1.1.1.1.4"         # cLApIfMacAddress / IP
+
+# Aruba Instant / AOS WLC WLSX-WLAN-MIB (1.3.6.1.4.1.14823)
+_OID_ARUBA_AP_NAME = "1.3.6.1.4.1.14823.2.2.1.5.2.1.4.1.3"       # wlanAPName
+_OID_ARUBA_AP_IP = "1.3.6.1.4.1.14823.2.2.1.5.2.1.4.1.2"         # wlanAPIpAddress
+_OID_ARUBA_AP_MODEL = "1.3.6.1.4.1.14823.2.2.1.5.2.1.4.1.13"     # wlanAPModelName
+_OID_ARUBA_AP_SERIAL = "1.3.6.1.4.1.14823.2.2.1.5.2.1.4.1.6"     # wlanAPSerialNumber
+_OID_ARUBA_AP_STATUS = "1.3.6.1.4.1.14823.2.2.1.5.2.1.4.1.19"    # wlanAPStatus (1=up)
+_OID_ARUBA_AP_CLIENTS = "1.3.6.1.4.1.14823.2.2.1.5.2.1.5.1.7"    # wlanAPNumClients
+_OID_ARUBA_SSID = "1.3.6.1.4.1.14823.2.2.1.5.2.1.7.1.2"          # wlanESSID
+
+# Ubiquiti UniFi SNMP MIB (UBNT-UniFi-MIB, 1.3.6.1.4.1.41112.1.6)
+_OID_UNIFI_VAP_ESSID = "1.3.6.1.4.1.41112.1.6.1.2.1.6"           # unifiVapEssId
+_OID_UNIFI_VAP_CLIENTS = "1.3.6.1.4.1.41112.1.6.1.2.1.8"         # unifiVapNumStations
+
 _SNMP_TRUE = "1"
 
 
@@ -241,8 +262,9 @@ def normalize_mac(raw: str | None) -> str | None:
 # against the whole sysDescr string.
 _AP_SYSDESCR_MARKERS = [
     "ruckus", "tp-link", "tplink", "eap", "omada", "ubiquiti", "unifi",
-    "aruba", "instant ap", "aironet", "meraki mr", "access point",
-    "wireless access point",
+    "aruba", "instant ap", "aironet", "catalyst 91", "c91", "meraki mr",
+    "juniper mist", "mist ap", "access point", "wireless access point",
+    "wi-fi 6", "wi-fi 7",
 ]
 
 
@@ -422,13 +444,79 @@ def poll_standalone_ap(db: Session, ap) -> dict:
         return _poll_standalone_ruckus(db, ap, device, auth, ip, timeout)
     if vendor == "tplink":
         return _poll_standalone_tplink(db, ap, device, auth, ip, timeout)
+    if vendor == "aruba":
+        return _poll_standalone_aruba(db, ap, device, auth, ip, timeout)
+    if vendor in ("ubiquiti", "unifi"):
+        return _poll_standalone_ubiquiti(db, ap, device, auth, ip, timeout)
 
     return {
         "error": "vendor_not_supported",
         "message": f"Standalone SNMP polling isn't implemented yet for vendor '{vendor}' -- "
-        "supported vendors: mikrotik, ruckus, tplink. Tell NetGuard's maintainer which vendor this AP "
-        "actually is and its client-count/SSID OIDs can be added the same way these were.",
+        "supported vendors: mikrotik, ruckus, tplink, aruba, ubiquiti, unifi.",
     }
+
+
+def _poll_standalone_aruba(db, ap, device, auth, ip: str, timeout: float) -> dict:
+    """Aruba Instant AP standalone SNMP poll via WLSX-WLAN-MIB or dot11StationCount."""
+    from app.services.snmp_service import _walk
+
+    client_rows = _walk(ip, auth, _OID_ARUBA_AP_CLIENTS, timeout)
+    ssid_rows = _walk(ip, auth, _OID_ARUBA_SSID, timeout)
+    if not client_rows and not ssid_rows:
+        dot11_rows = _walk(ip, auth, _OID_DOT11_STATION_COUNT, timeout)
+        if not dot11_rows:
+            return {
+                "error": "empty_walk",
+                "message": "Aruba AP answered SNMP but returned no WLSX-WLAN-MIB or dot11StationCount rows.",
+            }
+        total_clients = sum(_safe_int(v) or 0 for v in dot11_rows.values())
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ap.client_count = total_clients
+        ap.polled_at = now
+        db.commit()
+        db.refresh(ap)
+        return {"client_count": total_clients, "ssid_count": 0, "note": "client count via IEEE 802.11 MIB fallback"}
+
+    total_clients = sum(_safe_int(v) or 0 for v in client_rows.values())
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ap.client_count = total_clients
+    ap.polled_at = now
+    ssid_count = _upsert_ssids_for_standalone(db, device, ap, ssid_rows, {}, now)
+    db.commit()
+    db.refresh(ap)
+    return {"client_count": total_clients, "ssid_count": ssid_count}
+
+
+def _poll_standalone_ubiquiti(db, ap, device, auth, ip: str, timeout: float) -> dict:
+    """Ubiquiti UniFi AP SNMP poll via UBNT-UniFi-MIB or dot11StationCount."""
+    from app.services.snmp_service import _walk
+
+    client_rows = _walk(ip, auth, _OID_UNIFI_VAP_CLIENTS, timeout)
+    ssid_rows = _walk(ip, auth, _OID_UNIFI_VAP_ESSID, timeout)
+    if not client_rows and not ssid_rows:
+        dot11_rows = _walk(ip, auth, _OID_DOT11_STATION_COUNT, timeout)
+        if not dot11_rows:
+            return {
+                "error": "empty_walk",
+                "message": "UniFi AP answered SNMP but returned no UBNT-UniFi-MIB or dot11StationCount rows.",
+            }
+        total_clients = sum(_safe_int(v) or 0 for v in dot11_rows.values())
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ap.client_count = total_clients
+        ap.polled_at = now
+        db.commit()
+        db.refresh(ap)
+        return {"client_count": total_clients, "ssid_count": 0, "note": "client count via IEEE 802.11 MIB fallback"}
+
+    total_clients = sum(_safe_int(v) or 0 for v in client_rows.values())
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ap.client_count = total_clients
+    ap.polled_at = now
+    count_by_idx = {idx: _safe_int(v) for idx, v in client_rows.items()}
+    ssid_count = _upsert_ssids_for_standalone(db, device, ap, ssid_rows, count_by_idx, now)
+    db.commit()
+    db.refresh(ap)
+    return {"client_count": total_clients, "ssid_count": ssid_count}
 
 
 def _upsert_ssids_for_standalone(
@@ -988,23 +1076,421 @@ def build_snmp_auth(db: Session, device):
     return auth
 
 
+def _preload_controller_aps(db: Session, controller_id) -> dict[str, "WirelessAP"]:
+    from app.models.wireless import WirelessAP
+
+    rows = db.query(WirelessAP).filter_by(controller_device_id=controller_id).all()
+    return {r.ap_index: r for r in rows if r.ap_index is not None}
+
+
+def _preload_controller_ssids(db: Session, controller_id) -> dict[str, "WirelessSSID"]:  # noqa: F821
+    from app.models.wireless import WirelessSSID
+
+    rows = db.query(WirelessSSID).filter_by(controller_device_id=controller_id).all()
+    return {r.ssid_index: r for r in rows if r.ssid_index is not None}
+
+
+def _upsert_normalized_ap(
+    db: Session,
+    device,
+    *,
+    ap_index: str,
+    vendor: str,
+    now: datetime.datetime,
+    ap_cache: dict[str, "WirelessAP"] | None = None,
+    ap_name: str | None = None,
+    ap_model: str | None = None,
+    ap_ip: str | None = None,
+    mac_address: str | None = None,
+    oper_status: int | None = None,
+    client_count: int | None = None,
+    band_2g_clients: int | None = None,
+    band_5g_clients: int | None = None,
+    band_6g_clients: int | None = None,
+    channel_6g: int | None = None,
+    ap_software_version: str | None = None,
+    ap_serial_number: str | None = None,
+    rf_profile: str | None = None,
+    external_id: str | None = None,
+) -> None:
+    from app.models.wireless import WirelessAP
+
+    if ap_cache is not None:
+        existing = ap_cache.get(ap_index)
+    else:
+        existing = (
+            db.query(WirelessAP)
+            .filter_by(controller_device_id=device.id, ap_index=ap_index)
+            .first()
+        )
+    if existing is None:
+        existing = WirelessAP(
+            id=uuid.uuid4(),
+            controller_device_id=device.id,
+            ap_index=ap_index,
+            source="polled",
+            vendor=vendor,
+        )
+        db.add(existing)
+        if ap_cache is not None:
+            ap_cache[ap_index] = existing
+    existing.source = "polled"
+    existing.vendor = vendor
+    existing.ap_name = ap_name
+    existing.ap_model = ap_model
+    existing.ap_ip_address = ap_ip
+    existing.mac_address = normalize_mac(mac_address) or existing.mac_address
+    existing.oper_status = oper_status
+    existing.client_count = client_count
+    existing.band_2g_clients = band_2g_clients
+    existing.band_5g_clients = band_5g_clients
+    existing.band_6g_clients = band_6g_clients
+    existing.channel_6g = channel_6g
+    existing.ap_software_version = ap_software_version
+    existing.ap_serial_number = ap_serial_number
+    existing.rf_profile = rf_profile
+    existing.external_id = external_id
+    existing.polled_at = now
+
+
+def _poll_c9800_restconf(db: Session, device) -> dict | None:
+    """Poll a Cisco Catalyst 9800 IOS-XE WLC via RESTCONF YANG models.
+    Returns None if RESTCONF wireless YANG endpoints are unavailable so the
+    caller can fall back to SNMP."""
+    from app.models.wireless import WirelessSSID
+    from app.services import credential_service, restconf_service
+
+    if not device.supports_restconf or not device.restconf_url:
+        return None
+    try:
+        username = device.ssh_username or "admin"
+        password = credential_service.get_ssh_password(device)
+    except Exception:  # noqa: BLE001
+        return None
+
+    res = restconf_service.get(
+        device.restconf_url,
+        "data/Cisco-IOS-XE-wireless-ap-oper:ap-oper-data/capwap-data",
+        username,
+        password,
+    )
+    if not res.success or not res.response_body:
+        return None
+
+    import json as _json
+
+    try:
+        data = _json.loads(res.response_body)
+    except ValueError:
+        return None
+
+    aps = data.get("Cisco-IOS-XE-wireless-ap-oper:capwap-data") or data.get("capwap-data") or []
+    if not isinstance(aps, list) or not aps:
+        return None
+
+    ap_cache = _preload_controller_aps(db, device.id)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ap_count = 0
+    for ap in aps:
+        wtp_mac = ap.get("wtp-mac") or ap.get("ap-mac")
+        if not wtp_mac:
+            continue
+        static_info = ap.get("ap-static-info") or {}
+        name_info = ap.get("name") or static_info.get("ap-name") or wtp_mac
+        state_str = str((ap.get("ap-state") or {}).get("ap-operation-state", "")).lower()
+        oper = 1 if ("registered" in state_str or "up" in state_str or state_str == "") else 2
+        _upsert_normalized_ap(
+            db, device,
+            ap_index=str(wtp_mac),
+            vendor="cisco",
+            now=now,
+            ap_cache=ap_cache,
+            ap_name=str(name_info),
+            ap_model=((static_info.get("board-data") or {}).get("ap-model")),
+            ap_ip=ap.get("ip-addr"),
+            mac_address=wtp_mac,
+            oper_status=oper,
+            ap_software_version=((ap.get("ap-sw-version") or {}).get("sw-ver")),
+            ap_serial_number=((static_info.get("board-data") or {}).get("wtp-serial-num")),
+            rf_profile=((ap.get("tag-info") or {}).get("rf-tag-name")),
+            external_id=str(wtp_mac),
+        )
+        ap_count += 1
+
+    # Best-effort WLAN SSID read from C9800 RESTCONF
+    ssid_count = 0
+    wlan_res = restconf_service.get(
+        device.restconf_url,
+        "data/Cisco-IOS-XE-wireless-wlan-cfg:wlan-cfg-data/wlan-cfg-entries/wlan-cfg-entry",
+        username,
+        password,
+    )
+    if wlan_res.success and wlan_res.response_body:
+        try:
+            w_data = _json.loads(wlan_res.response_body)
+            wlans = w_data.get("Cisco-IOS-XE-wireless-wlan-cfg:wlan-cfg-entry") or w_data.get("wlan-cfg-entry") or []
+            ssid_cache = _preload_controller_ssids(db, device.id)
+            for idx, w in enumerate(wlans if isinstance(wlans, list) else []):
+                ssid_name = w.get("profile-name") or w.get("ssid")
+                if not ssid_name:
+                    continue
+                s_idx = str(w.get("wlan-id") or idx)
+                existing_ssid = ssid_cache.get(s_idx)
+                if existing_ssid is None:
+                    existing_ssid = WirelessSSID(
+                        id=uuid.uuid4(),
+                        controller_device_id=device.id,
+                        ssid_index=s_idx,
+                        ssid_name=ssid_name,
+                    )
+                    db.add(existing_ssid)
+                    ssid_cache[s_idx] = existing_ssid
+                existing_ssid.ssid_name = ssid_name
+                existing_ssid.admin_status = 1 if w.get("apf-vap-id-data", {}).get("wlan-status", True) else 0
+                existing_ssid.security_mode = "WPA2/WPA3"
+                existing_ssid.is_weak_security = False
+                existing_ssid.polled_at = now
+                ssid_count += 1
+        except ValueError:
+            pass
+
+    db.commit()
+    return {"ap_count": ap_count, "ssid_count": ssid_count, "protocol": "restconf-c9800"}
+
+
+def _poll_cloud_wireless_controller(db: Session, device) -> dict | None:
+    """Poll Meraki / Mist cloud wireless controllers via cloud_network_service."""
+    from app.models.wireless import WirelessSSID
+    from app.services import cloud_network_service, credential_service
+
+    vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor or "")
+    v_low = vendor.lower()
+    if v_low not in ("meraki", "mist"):
+        return None
+    token = credential_service.get_api_token(device)
+    if not token:
+        return {"ap_count": 0, "ssid_count": 0, "error": "api_token_missing"}
+
+    account_or_site = getattr(device, "cloud_account_id", None) or getattr(device, "cloud_resource_id", None)
+    if not account_or_site:
+        return {"ap_count": 0, "ssid_count": 0, "error": "cloud_site_or_network_id_missing"}
+
+    ap_cache = _preload_controller_aps(db, device.id)
+    ssid_cache = _preload_controller_ssids(db, device.id)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ap_count = 0
+    ssid_count = 0
+
+    if v_low == "meraki":
+        data = cloud_network_service.discover_meraki_network(
+            token, account_or_site, getattr(device, "api_endpoint", None) or cloud_network_service.MERAKI_DEFAULT_BASE
+        )
+        for dev in data.get("devices", []):
+            model = str(dev.get("model") or "")
+            if not model.upper().startswith(("MR", "CW")):
+                continue
+            serial = dev.get("serial") or dev.get("mac") or str(ap_count)
+            _upsert_normalized_ap(
+                db, device,
+                ap_index=str(serial),
+                vendor="meraki",
+                now=now,
+                ap_cache=ap_cache,
+                ap_name=dev.get("name") or serial,
+                ap_model=model,
+                ap_ip=dev.get("lanIp"),
+                mac_address=dev.get("mac"),
+                oper_status=1 if str(dev.get("status", "online")).lower() in ("online", "up", "") else 2,
+                client_count=_safe_int(str(dev.get("clients"))) if dev.get("clients") is not None else None,
+                band_2g_clients=_safe_int(str(dev.get("band_2g_clients"))) if dev.get("band_2g_clients") is not None else None,
+                band_5g_clients=_safe_int(str(dev.get("band_5g_clients"))) if dev.get("band_5g_clients") is not None else None,
+                band_6g_clients=_safe_int(str(dev.get("band_6g_clients"))) if dev.get("band_6g_clients") is not None else None,
+                channel_6g=_safe_int(str(dev.get("channel_6g"))) if dev.get("channel_6g") is not None else None,
+                ap_software_version=dev.get("firmware"),
+                ap_serial_number=dev.get("serial"),
+                rf_profile=dev.get("rfProfileId"),
+                external_id=str(serial),
+            )
+            ap_count += 1
+        for s in data.get("ssids", []):
+            if not s.get("name"):
+                continue
+            s_idx = str(s.get("number", ssid_count))
+            ex = ssid_cache.get(s_idx)
+            if ex is None:
+                ex = WirelessSSID(id=uuid.uuid4(), controller_device_id=device.id, ssid_index=s_idx, ssid_name=s["name"])
+                db.add(ex)
+                ssid_cache[s_idx] = ex
+            ex.ssid_name = s["name"]
+            ex.admin_status = 1 if s.get("enabled") else 0
+            auth_mode = str(s.get("authMode") or "").lower()
+            ex.security_mode = "Open" if auth_mode == "open" else auth_mode.upper() or "WPA2"
+            ex.is_weak_security = auth_mode in ("open", "wep")
+            ex.polled_at = now
+            ssid_count += 1
+    else:  # mist
+        data = cloud_network_service.discover_mist_site(
+            token, account_or_site, getattr(device, "api_endpoint", None) or cloud_network_service.MIST_DEFAULT_BASE
+        )
+        for dev in data.get("devices", []):
+            if dev.get("type") not in (None, "ap"):
+                continue
+            dev_id = str(dev.get("id") or dev.get("mac") or ap_count)
+            _upsert_normalized_ap(
+                db, device,
+                ap_index=dev_id,
+                vendor="mist",
+                now=now,
+                ap_cache=ap_cache,
+                ap_name=dev.get("name") or dev_id,
+                ap_model=dev.get("model"),
+                ap_ip=dev.get("ip"),
+                mac_address=dev.get("mac"),
+                oper_status=1 if (dev.get("status") or "").lower() == "connected" else 2,
+                client_count=_safe_int(str(dev.get("num_clients"))) if dev.get("num_clients") is not None else None,
+                band_2g_clients=_safe_int(str(dev.get("band_24_clients"))) if dev.get("band_24_clients") is not None else None,
+                band_5g_clients=_safe_int(str(dev.get("band_5_clients"))) if dev.get("band_5_clients") is not None else None,
+                band_6g_clients=_safe_int(str(dev.get("band_6_clients"))) if dev.get("band_6_clients") is not None else None,
+                ap_software_version=dev.get("version"),
+                ap_serial_number=dev.get("serial"),
+                rf_profile=dev.get("rf_template_id"),
+                external_id=dev_id,
+            )
+            ap_count += 1
+        for idx, w in enumerate(data.get("wlans", [])):
+            if not w.get("ssid"):
+                continue
+            s_idx = str(w.get("id") or idx)
+            ex = ssid_cache.get(s_idx)
+            if ex is None:
+                ex = WirelessSSID(id=uuid.uuid4(), controller_device_id=device.id, ssid_index=s_idx, ssid_name=w["ssid"])
+                db.add(ex)
+                ssid_cache[s_idx] = ex
+            ex.ssid_name = w["ssid"]
+            ex.admin_status = 1 if w.get("enabled", True) else 0
+            ex.polled_at = now
+            ssid_count += 1
+
+    db.commit()
+    return {"ap_count": ap_count, "ssid_count": ssid_count, "protocol": f"cloud_{v_low}"}
+
+
+def _poll_aruba_wlc_snmp(db: Session, device, auth, ip: str, timeout: float) -> dict | None:
+    """Poll an Aruba WLC / Instant controller via WLSX-WLAN-MIB concurrently."""
+    from app.models.wireless import WirelessSSID
+    from app.services.snmp_service import _walk
+
+    ap_names = _walk(ip, auth, _OID_ARUBA_AP_NAME, timeout)
+    if not ap_names:
+        return None
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="wlc-aruba") as pool:
+        f_ips = pool.submit(_walk, ip, auth, _OID_ARUBA_AP_IP, timeout)
+        f_models = pool.submit(_walk, ip, auth, _OID_ARUBA_AP_MODEL, timeout)
+        f_serials = pool.submit(_walk, ip, auth, _OID_ARUBA_AP_SERIAL, timeout)
+        f_status = pool.submit(_walk, ip, auth, _OID_ARUBA_AP_STATUS, timeout)
+        f_clients = pool.submit(_walk, ip, auth, _OID_ARUBA_AP_CLIENTS, timeout)
+        f_ssids = pool.submit(_walk, ip, auth, _OID_ARUBA_SSID, timeout)
+
+        ap_ips = f_ips.result()
+        ap_models = f_models.result()
+        ap_serials = f_serials.result()
+        ap_status = f_status.result()
+        ap_clients = f_clients.result()
+        ssids = f_ssids.result()
+
+    ap_cache = _preload_controller_aps(db, device.id)
+    ssid_cache = _preload_controller_ssids(db, device.id)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ap_count = 0
+    for idx, name in ap_names.items():
+        _upsert_normalized_ap(
+            db, device,
+            ap_index=idx,
+            vendor="aruba",
+            now=now,
+            ap_cache=ap_cache,
+            ap_name=str(name).strip() or None,
+            ap_model=ap_models.get(idx),
+            ap_ip=ap_ips.get(idx),
+            oper_status=_safe_int(ap_status.get(idx)),
+            client_count=_safe_int(ap_clients.get(idx)),
+            ap_serial_number=ap_serials.get(idx),
+        )
+        ap_count += 1
+
+    ssid_count = 0
+    for idx, sname in ssids.items():
+        s_str = str(sname).strip()
+        if not s_str:
+            continue
+        ex = ssid_cache.get(idx)
+        if ex is None:
+            ex = WirelessSSID(id=uuid.uuid4(), controller_device_id=device.id, ssid_index=idx, ssid_name=s_str)
+            db.add(ex)
+            ssid_cache[idx] = ex
+        ex.ssid_name = s_str
+        ex.admin_status = 1
+        ex.polled_at = now
+        ssid_count += 1
+
+    db.commit()
+    return {"ap_count": ap_count, "ssid_count": ssid_count, "protocol": "snmp-aruba"}
+
+
+def _poll_clwap_snmp(db: Session, device, auth, ip: str, timeout: float) -> dict | None:
+    """Fallback SNMP poll for Catalyst 9800 / IOS-XE WLC via CISCO-LWAPP-AP-MIB."""
+    from app.services.snmp_service import _walk
+
+    ap_names = _walk(ip, auth, _OID_CLWAP_AP_NAME, timeout)
+    if not ap_names:
+        return None
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="wlc-clwap") as pool:
+        f_models = pool.submit(_walk, ip, auth, _OID_CLWAP_AP_MODEL, timeout)
+        f_serials = pool.submit(_walk, ip, auth, _OID_CLWAP_AP_SERIAL, timeout)
+        f_oper = pool.submit(_walk, ip, auth, _OID_CLWAP_AP_OPER, timeout)
+        ap_models = f_models.result()
+        ap_serials = f_serials.result()
+        ap_oper = f_oper.result()
+
+    ap_cache = _preload_controller_aps(db, device.id)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ap_count = 0
+    for idx, name in ap_names.items():
+        _upsert_normalized_ap(
+            db, device,
+            ap_index=idx,
+            vendor="cisco",
+            now=now,
+            ap_cache=ap_cache,
+            ap_name=str(name).strip() or None,
+            ap_model=ap_models.get(idx),
+            oper_status=_safe_int(ap_oper.get(idx)),
+            ap_serial_number=ap_serials.get(idx),
+        )
+        ap_count += 1
+    db.commit()
+    return {"ap_count": ap_count, "ssid_count": 0, "protocol": "snmp-clwap"}
+
+
 def poll_wireless_controller(db: Session, device) -> dict:
-    """Walk a WLC's SNMP tables and upsert wireless_aps / wireless_ssids.
-
-    Parameters
-    ----------
-    db     : active SQLAlchemy session
-    device : app.models.device.Device instance with SNMP config
-
-    Returns
-    -------
-    dict with keys ``ap_count``, ``ssid_count`` for logging / Celery task
-    result propagation.  Both are 0 when the device is not an SNMP WLC.
+    """Poll a wireless controller (Cloud Meraki/Mist, Catalyst 9800 RESTCONF/LWAPP,
+    Aruba WLSX, or Cisco AireOS SNMP) and upsert wireless_aps / wireless_ssids.
     """
     from app.models.wireless import WirelessAP, WirelessSSID
     from app.services.snmp_service import _walk
 
-    # Build SNMP auth from the device's stored config (same as snmp_service).
+    cloud_res = _poll_cloud_wireless_controller(db, device)
+    if cloud_res is not None:
+        if cloud_res.get("ap_count", 0) > 0:
+            _export_aps_to_tsdb(db, device)
+        return cloud_res
+
+    c9800_res = _poll_c9800_restconf(db, device)
+    if c9800_res is not None:
+        if c9800_res.get("ap_count", 0) > 0:
+            _export_aps_to_tsdb(db, device)
+        return c9800_res
+
     auth = build_snmp_auth(db, device)
     if auth is None:
         return {"ap_count": 0, "ssid_count": 0, "error": "snmp_disabled"}
@@ -1012,91 +1498,112 @@ def poll_wireless_controller(db: Session, device) -> dict:
     ip = device.ip_address
     timeout = 5.0
 
-    # ------------------------------------------------------------------
-    # AP table walk -- anchor on AP name (bsnAPName) since it's the most
-    # universally populated column.  If empty → not a WLC, bail cleanly.
-    # ------------------------------------------------------------------
-    ap_names = _walk(ip, auth, _OID_AP_NAME, timeout)
+    # AireOS primary SNMP walk (institutional controllers can host 500-2000+ APs)
+    wlc_ap_limit = 2048
+    ap_names = _walk(ip, auth, _OID_AP_NAME, timeout, max_rows=wlc_ap_limit)
     if not ap_names:
-        logger.debug("wireless: %s returned no AireOS AP rows -- not a WLC or SNMP unreachable", ip)
+        aruba_res = _poll_aruba_wlc_snmp(db, device, auth, ip, timeout)
+        if aruba_res is not None:
+            if aruba_res.get("ap_count", 0) > 0:
+                _export_aps_to_tsdb(db, device)
+            return aruba_res
+        clwap_res = _poll_clwap_snmp(db, device, auth, ip, timeout)
+        if clwap_res is not None:
+            if clwap_res.get("ap_count", 0) > 0:
+                _export_aps_to_tsdb(db, device)
+            return clwap_res
+        logger.debug("wireless: %s returned no WLC AP rows -- not a WLC or SNMP unreachable", ip)
         return {"ap_count": 0, "ssid_count": 0}
 
-    ap_oper = _walk(ip, auth, _OID_AP_OPER, timeout)
-    ap_model = _walk(ip, auth, _OID_AP_MODEL, timeout)
-    ap_ip = _walk(ip, auth, _OID_AP_IP, timeout)
-    ap_clients = _walk(ip, auth, _OID_AP_CLIENTS, timeout)
-    ap_mac = _walk(ip, auth, _OID_AP_MAC, timeout)
-    ap_uptime = _walk(ip, auth, _OID_AP_UPTIME, timeout)
-    ap_sw_version = _walk(ip, auth, _OID_AP_SW_VERSION, timeout)
-    ap_serial = _walk(ip, auth, _OID_AP_SERIAL, timeout)
+    def _safe_walk(oid: str, max_rows: int = wlc_ap_limit) -> dict[str, str]:
+        try:
+            return _walk(ip, auth, oid, timeout, max_rows=max_rows)
+        except Exception:  # noqa: BLE001
+            return {}
 
-    # Per-radio (2.4GHz / 5GHz) channel/power/noise/utilization, keyed by
-    # AP index. bsnAPIfTable rows are indexed "<ap_index>.<slot>" -- see
-    # _RADIO_SLOT_BAND above. Best-effort: a controller/firmware that
-    # doesn't expose one of these columns just leaves those fields None
-    # on the AP row, same contract as everything else in this poll.
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="wlc-aireos") as pool:
+        f_oper = pool.submit(_walk, ip, auth, _OID_AP_OPER, timeout, max_rows=wlc_ap_limit)
+        f_model = pool.submit(_walk, ip, auth, _OID_AP_MODEL, timeout, max_rows=wlc_ap_limit)
+        f_ip = pool.submit(_walk, ip, auth, _OID_AP_IP, timeout, max_rows=wlc_ap_limit)
+        f_clients = pool.submit(_walk, ip, auth, _OID_AP_CLIENTS, timeout, max_rows=wlc_ap_limit)
+        f_mac = pool.submit(_walk, ip, auth, _OID_AP_MAC, timeout, max_rows=wlc_ap_limit)
+        f_uptime = pool.submit(_walk, ip, auth, _OID_AP_UPTIME, timeout, max_rows=wlc_ap_limit)
+        f_sw = pool.submit(_walk, ip, auth, _OID_AP_SW_VERSION, timeout, max_rows=wlc_ap_limit)
+        f_serial = pool.submit(_walk, ip, auth, _OID_AP_SERIAL, timeout, max_rows=wlc_ap_limit)
+        f_rchan = pool.submit(_safe_walk, _OID_RADIO_CHANNEL, wlc_ap_limit * 3)
+        f_rtx = pool.submit(_safe_walk, _OID_RADIO_TX_POWER, wlc_ap_limit * 3)
+        f_rnoise = pool.submit(_safe_walk, _OID_RADIO_NOISE, wlc_ap_limit * 3)
+        f_rutil = pool.submit(_safe_walk, _OID_RADIO_UTIL, wlc_ap_limit * 3)
+        f_sta_mac = pool.submit(_safe_walk, _OID_STA_AP_MAC, _MAX_CLIENTS_WALKED)
+        f_sta_phy = pool.submit(_safe_walk, _OID_STA_PHY_TYPE, _MAX_CLIENTS_WALKED)
+        f_ess_ssid = pool.submit(_walk, ip, auth, _OID_ESS_SSID, timeout)
+        f_ess_admin = pool.submit(_walk, ip, auth, _OID_ESS_ADMIN, timeout)
+        f_ess_clients = pool.submit(_walk, ip, auth, _OID_ESS_CLIENTS, timeout)
+        f_ess_wep = pool.submit(_walk, ip, auth, _OID_ESS_WEP_STATE, timeout)
+        f_ess_wpa1 = pool.submit(_walk, ip, auth, _OID_ESS_WPA1_ENABLE, timeout)
+        f_ess_wpa2 = pool.submit(_walk, ip, auth, _OID_ESS_WPA2_ENABLE, timeout)
+
+        ap_oper = f_oper.result()
+        ap_model = f_model.result()
+        ap_ip = f_ip.result()
+        ap_clients = f_clients.result()
+        ap_mac = f_mac.result()
+        ap_uptime = f_uptime.result()
+        ap_sw_version = f_sw.result()
+        ap_serial = f_serial.result()
+        radio_channel = f_rchan.result()
+        radio_tx_power = f_rtx.result()
+        radio_noise = f_rnoise.result()
+        radio_util = f_rutil.result()
+        sta_ap_mac = f_sta_mac.result()
+        sta_phy = f_sta_phy.result()
+        ess_ssids = f_ess_ssid.result()
+        ess_admin = f_ess_admin.result()
+        ess_clients = f_ess_clients.result()
+        ess_wep = f_ess_wep.result()
+        ess_wpa1 = f_ess_wpa1.result()
+        ess_wpa2 = f_ess_wpa2.result()
+
     radio_by_ap_index: dict[str, dict[str, dict[str, int]]] = {}
-    try:
-        radio_channel = _walk(ip, auth, _OID_RADIO_CHANNEL, timeout)
-        radio_tx_power = _walk(ip, auth, _OID_RADIO_TX_POWER, timeout)
-        radio_noise = _walk(ip, auth, _OID_RADIO_NOISE, timeout)
-        radio_util = _walk(ip, auth, _OID_RADIO_UTIL, timeout)
-        radio_rows = set(radio_channel) | set(radio_tx_power) | set(radio_noise) | set(radio_util)
-        for radio_idx in radio_rows:
-            if "." not in radio_idx:
-                continue
-            ap_idx, _, slot = radio_idx.rpartition(".")
-            band = _RADIO_SLOT_BAND.get(slot)
-            if not band:
-                continue
-            per_ap = radio_by_ap_index.setdefault(ap_idx, {})
-            per_ap[band] = {
-                "channel": _safe_int(radio_channel.get(radio_idx)),
-                "tx_power": _safe_int(radio_tx_power.get(radio_idx)),
-                "noise": _safe_int(radio_noise.get(radio_idx)),
-                "util": _safe_int(radio_util.get(radio_idx)),
-            }
-    except Exception:  # noqa: BLE001
-        logger.debug("wireless: per-radio telemetry walk failed for %s", ip, exc_info=True)
-        radio_by_ap_index = {}
+    radio_rows = set(radio_channel) | set(radio_tx_power) | set(radio_noise) | set(radio_util)
+    for radio_idx in radio_rows:
+        if "." not in radio_idx:
+            continue
+        ap_idx, _, slot = radio_idx.rpartition(".")
+        band = _RADIO_SLOT_BAND.get(slot)
+        if not band:
+            continue
+        per_ap = radio_by_ap_index.setdefault(ap_idx, {})
+        per_ap[band] = {
+            "channel": _safe_int(radio_channel.get(radio_idx)),
+            "tx_power": _safe_int(radio_tx_power.get(radio_idx)),
+            "noise": _safe_int(radio_noise.get(radio_idx)),
+            "util": _safe_int(radio_util.get(radio_idx)),
+        }
 
-    # Per-band client split (2.4GHz / 5GHz), keyed by AP index via AP MAC.
-    # Best-effort and bounded -- see _MAX_CLIENTS_WALKED above. Never lets
-    # a slow/partial client-table walk take down the AP/SSID poll it's
-    # layered on top of.
     band_by_ap_index: dict[str, dict[str, int]] = {}
-    sta_ap_mac: dict[str, str] = {}
-    sta_phy: dict[str, str] = {}
-    try:
-        mac_to_ap_index = {mac: idx for idx, mac in ap_mac.items()}
-        sta_ap_mac = _walk(ip, auth, _OID_STA_AP_MAC, timeout)
-        if len(sta_ap_mac) > _MAX_CLIENTS_WALKED:
-            logger.info(
-                "wireless: %s has %d associated clients, capping band-split walk at %d",
-                ip, len(sta_ap_mac), _MAX_CLIENTS_WALKED,
-            )
-        if sta_ap_mac and mac_to_ap_index:
-            sta_phy = _walk(ip, auth, _OID_STA_PHY_TYPE, timeout)
-            for sta_idx, ap_mac_addr in list(sta_ap_mac.items())[:_MAX_CLIENTS_WALKED]:
-                target_ap_index = mac_to_ap_index.get(ap_mac_addr)
-                band = _PHY_TYPE_BAND.get(str(sta_phy.get(sta_idx, "")).strip())
-                if not target_ap_index or not band:
-                    continue
-                counts = band_by_ap_index.setdefault(target_ap_index, {"2g": 0, "5g": 0})
-                counts[band] += 1
-    except Exception:  # noqa: BLE001
-        logger.debug("wireless: per-band client split failed for %s", ip, exc_info=True)
-        band_by_ap_index = {}
+    mac_to_ap_index = {mac: idx for idx, mac in ap_mac.items()}
+    if len(sta_ap_mac) > _MAX_CLIENTS_WALKED:
+        logger.info(
+            "wireless: %s has %d associated clients, capping band-split walk at %d",
+            ip, len(sta_ap_mac), _MAX_CLIENTS_WALKED,
+        )
+    if sta_ap_mac and mac_to_ap_index:
+        for sta_idx, ap_mac_addr in list(sta_ap_mac.items())[:_MAX_CLIENTS_WALKED]:
+            target_ap_index = mac_to_ap_index.get(ap_mac_addr)
+            band = _PHY_TYPE_BAND.get(str(sta_phy.get(sta_idx, "")).strip())
+            if not target_ap_index or not band:
+                continue
+            counts = band_by_ap_index.setdefault(target_ap_index, {"2g": 0, "5g": 0, "6g": 0})
+            counts[band] += 1
 
+    ap_cache = _preload_controller_aps(db, device.id)
+    ssid_cache = _preload_controller_ssids(db, device.id)
     now = datetime.datetime.now(datetime.timezone.utc)
     ap_count = 0
 
     for idx, name in ap_names.items():
-        existing = (
-            db.query(WirelessAP)
-            .filter_by(controller_device_id=device.id, ap_index=idx)
-            .first()
-        )
+        existing = ap_cache.get(idx)
         if existing is None:
             existing = WirelessAP(
                 id=uuid.uuid4(),
@@ -1106,25 +1613,19 @@ def poll_wireless_controller(db: Session, device) -> dict:
                 vendor="cisco",
             )
             db.add(existing)
+            ap_cache[idx] = existing
 
         existing.source = "polled"
-
         existing.ap_name = str(name).strip() or None
         existing.ap_model = ap_model.get(idx)
         existing.ap_ip_address = ap_ip.get(idx)
-        # Previously never set for polled rows even though bsnAPDot3MacAddress
-        # was already being walked (for the radio-table join above) --
-        # this is also what the Wireless page's AP-to-switchport
-        # correlation (find_switchport_for_ap) and the "already in
-        # inventory as a Device" lookup join against, so a polled AP with
-        # no mac_address couldn't be correlated to anything even though
-        # the data was sitting right there.
         existing.mac_address = normalize_mac(ap_mac.get(idx)) or existing.mac_address
         existing.oper_status = _safe_int(ap_oper.get(idx))
         existing.client_count = _safe_int(ap_clients.get(idx))
         band_counts = band_by_ap_index.get(idx)
         existing.band_2g_clients = band_counts["2g"] if band_counts else None
         existing.band_5g_clients = band_counts["5g"] if band_counts else None
+        existing.band_6g_clients = band_counts["6g"] if band_counts else None
 
         existing.ap_up_time = str(ap_uptime.get(idx)).strip() if ap_uptime.get(idx) is not None else None
         existing.ap_software_version = ap_sw_version.get(idx)
@@ -1133,37 +1634,28 @@ def poll_wireless_controller(db: Session, device) -> dict:
         radios = radio_by_ap_index.get(idx, {})
         radio_2g = radios.get("2g", {})
         radio_5g = radios.get("5g", {})
+        radio_6g = radios.get("6g", {})
         existing.channel_2g = radio_2g.get("channel")
         existing.channel_5g = radio_5g.get("channel")
+        existing.channel_6g = radio_6g.get("channel")
         existing.tx_power_2g = radio_2g.get("tx_power")
         existing.tx_power_5g = radio_5g.get("tx_power")
+        existing.tx_power_6g = radio_6g.get("tx_power")
         existing.noise_2g = radio_2g.get("noise")
         existing.noise_5g = radio_5g.get("noise")
+        existing.noise_6g = radio_6g.get("noise")
         existing.channel_util_2g = radio_2g.get("util")
         existing.channel_util_5g = radio_5g.get("util")
+        existing.channel_util_6g = radio_6g.get("util")
         existing.polled_at = now
         ap_count += 1
-
-    # ------------------------------------------------------------------
-    # SSID table walk
-    # ------------------------------------------------------------------
-    ess_ssids = _walk(ip, auth, _OID_ESS_SSID, timeout)
-    ess_admin = _walk(ip, auth, _OID_ESS_ADMIN, timeout)
-    ess_clients = _walk(ip, auth, _OID_ESS_CLIENTS, timeout)
-    ess_wep = _walk(ip, auth, _OID_ESS_WEP_STATE, timeout)
-    ess_wpa1 = _walk(ip, auth, _OID_ESS_WPA1_ENABLE, timeout)
-    ess_wpa2 = _walk(ip, auth, _OID_ESS_WPA2_ENABLE, timeout)
 
     ssid_count = 0
     for idx, ssid_name in ess_ssids.items():
         ssid_str = str(ssid_name).strip()
         if not ssid_str:
             continue
-        existing = (
-            db.query(WirelessSSID)
-            .filter_by(controller_device_id=device.id, ssid_index=idx)
-            .first()
-        )
+        existing = ssid_cache.get(idx)
         if existing is None:
             existing = WirelessSSID(
                 id=uuid.uuid4(),
@@ -1172,6 +1664,7 @@ def poll_wireless_controller(db: Session, device) -> dict:
                 ssid_name=ssid_str,
             )
             db.add(existing)
+            ssid_cache[idx] = existing
 
         security_mode, is_weak = _classify_ssid_security(
             ess_wep.get(idx), ess_wpa1.get(idx), ess_wpa2.get(idx)
@@ -1188,54 +1681,13 @@ def poll_wireless_controller(db: Session, device) -> dict:
     db.commit()
     logger.info("wireless: polled %s → %d APs, %d SSIDs", ip, ap_count, ssid_count)
 
-    # Push this poll's per-AP gauges to VictoriaMetrics for historical
-    # trending -- wireless_aps itself only ever holds the latest
-    # snapshot (see the module docstring on app.models.wireless), so
-    # this is the only place "was this AP degraded at 2pm yesterday" can
-    # be answered from. Best-effort, same as the alert-rule evaluation
-    # below: a VM hiccup must never make an otherwise-successful poll
-    # look like it failed.
-    try:
-        from app.core import vm_client
-        polled_aps = get_aps_for_controller(db, device.id)
-        vm_client.write_ap_polls(
-            device.id,
-            device.hostname,
-            now,
-            [
-                {
-                    "ap_id": str(ap.id),
-                    "ap_name": ap.ap_name,
-                    "client_count": ap.client_count,
-                    "band_2g_clients": ap.band_2g_clients,
-                    "band_5g_clients": ap.band_5g_clients,
-                    "channel_util_2g": ap.channel_util_2g,
-                    "channel_util_5g": ap.channel_util_5g,
-                    "noise_2g": ap.noise_2g,
-                    "noise_5g": ap.noise_5g,
-                    "tx_power_2g": ap.tx_power_2g,
-                    "tx_power_5g": ap.tx_power_5g,
-                }
-                for ap in polled_aps
-                if ap.ap_index is not None  # only this poll's rows, not other manual/stale ones
-            ],
-        )
-    except Exception:  # noqa: BLE001
-        logger.debug("wireless: VictoriaMetrics AP write failed for %s", ip, exc_info=True)
+    _export_aps_to_tsdb(db, device, now)
 
-    # Per-client AP association, for sticky-client detection -- see
-    # _sync_client_sessions below. Reuses sta_ap_mac/sta_phy, already
-    # walked above for the per-band client split, so this costs no extra
-    # SNMP round trips.
     try:
         _sync_client_sessions(db, device, sta_ap_mac, sta_phy, ap_mac, now)
     except Exception:  # noqa: BLE001
         logger.debug("wireless: client-session sync failed for %s", ip, exc_info=True)
 
-    # Custom Alert Rules on per-AP channel utilization / noise -- see
-    # alert_rule_engine.evaluate_ap_rules. Best-effort: a bad rule or an
-    # alert-pipeline hiccup here must never make the poll itself look
-    # like it failed, since the AP/SSID data above already committed.
     try:
         from app.services.alert_rule_engine import evaluate_ap_rules
         evaluate_ap_rules(db, device)
@@ -1245,13 +1697,69 @@ def poll_wireless_controller(db: Session, device) -> dict:
     return {"ap_count": ap_count, "ssid_count": ssid_count}
 
 
+def _export_aps_to_tsdb(db: Session, device, timestamp: datetime.datetime | None = None) -> None:
+    """Export all polled AP gauges (2.4 GHz, 5 GHz, and 6 GHz) to VictoriaMetrics
+    and invalidate Redis wireless/dashboard summary caches."""
+    now = timestamp or datetime.datetime.now(datetime.timezone.utc)
+    try:
+        from app.core import vm_client
+
+        polled_aps = get_aps_for_controller(db, device.id)
+        if polled_aps:
+            vm_client.write_ap_polls(
+                device.id,
+                device.hostname,
+                now,
+                [
+                    {
+                        "ap_id": str(ap.id),
+                        "ap_name": ap.ap_name,
+                        "client_count": ap.client_count,
+                        "band_2g_clients": ap.band_2g_clients,
+                        "band_5g_clients": ap.band_5g_clients,
+                        "band_6g_clients": getattr(ap, "band_6g_clients", None),
+                        "channel_util_2g": ap.channel_util_2g,
+                        "channel_util_5g": ap.channel_util_5g,
+                        "channel_util_6g": getattr(ap, "channel_util_6g", None),
+                        "noise_2g": ap.noise_2g,
+                        "noise_5g": ap.noise_5g,
+                        "noise_6g": getattr(ap, "noise_6g", None),
+                        "tx_power_2g": ap.tx_power_2g,
+                        "tx_power_5g": ap.tx_power_5g,
+                        "tx_power_6g": getattr(ap, "tx_power_6g", None),
+                    }
+                    for ap in polled_aps
+                    if ap.ap_index is not None
+                ],
+            )
+    except Exception:  # noqa: BLE001
+        logger.debug("wireless: VictoriaMetrics AP write failed for %s", getattr(device, "ip_address", "?"), exc_info=True)
+
+    try:
+        from app.services import redis_cache
+
+        redis_cache.invalidate_wireless_summary_cache(device.id)
+        redis_cache.invalidate_dashboard_summary_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _as_uuid(value):
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError):
+        return value
+
+
 def get_aps_for_controller(db: Session, controller_device_id) -> list:
     """Return all WirelessAP rows for a given controller, most-recently
     polled first."""
     from app.models.wireless import WirelessAP
     return (
         db.query(WirelessAP)
-        .filter_by(controller_device_id=str(controller_device_id))
+        .filter_by(controller_device_id=_as_uuid(controller_device_id))
         .order_by(WirelessAP.polled_at.desc(), WirelessAP.ap_name)
         .all()
     )
@@ -1262,14 +1770,22 @@ def get_ssids_for_controller(db: Session, controller_device_id) -> list:
     from app.models.wireless import WirelessSSID
     return (
         db.query(WirelessSSID)
-        .filter_by(controller_device_id=str(controller_device_id))
+        .filter_by(controller_device_id=_as_uuid(controller_device_id))
         .order_by(WirelessSSID.ssid_name)
         .all()
     )
 
 
 def get_wireless_summary(db: Session, controller_device_id, controller_hostname: str | None = None) -> dict:
-    """Aggregate snapshot stats for a single controller."""
+    """Aggregate snapshot stats for a single controller (with 15s Redis cache)."""
+    try:
+        from app.services import redis_cache
+
+        cached = redis_cache.get_wireless_summary_cache(controller_device_id)
+        if cached is not None:
+            return cached
+    except Exception:  # noqa: BLE001
+        pass
 
     aps = get_aps_for_controller(db, controller_device_id)
     ssids = get_ssids_for_controller(db, controller_device_id)
@@ -1278,9 +1794,10 @@ def get_wireless_summary(db: Session, controller_device_id, controller_hostname:
     total_clients = sum(a.client_count or 0 for a in aps)
     band_2g = sum(a.band_2g_clients or 0 for a in aps)
     band_5g = sum(a.band_5g_clients or 0 for a in aps)
+    band_6g = sum(getattr(a, "band_6g_clients", 0) or 0 for a in aps)
     polled_at = max((a.polled_at for a in aps), default=None) if aps else None
 
-    return {
+    summary = {
         "controller_device_id": str(controller_device_id),
         "controller_hostname": controller_hostname,
         "total_aps": len(aps),
@@ -1289,6 +1806,48 @@ def get_wireless_summary(db: Session, controller_device_id, controller_hostname:
         "total_clients": total_clients,
         "band_2g_clients": band_2g,
         "band_5g_clients": band_5g,
+        "band_6g_clients": band_6g,
         "ssid_count": len(ssids),
         "polled_at": polled_at,
     }
+    try:
+        from app.services import redis_cache
+
+        redis_cache.set_wireless_summary_cache(controller_device_id, summary, ttl_seconds=15)
+    except Exception:  # noqa: BLE001
+        pass
+    return summary
+
+
+def poll_controllers_concurrently(
+    controller_ids: list,
+    *,
+    session_factory=None,
+    max_workers: int = 4,
+) -> list[dict]:
+    """Poll multiple wireless controllers in parallel, giving each thread its own DB session."""
+    if not controller_ids:
+        return []
+    from app.core.database import SessionLocal
+    from app.models.device import Device
+
+    factory = session_factory or SessionLocal
+    workers = max(1, min(max_workers, len(controller_ids)))
+
+    def _one(cid) -> dict:
+        uid = _as_uuid(cid)
+        db = factory()
+        try:
+            dev = db.get(Device, uid)
+            if dev is None:
+                return {"controller_id": str(cid), "error": "not_found"}
+            res = poll_wireless_controller(db, dev)
+            return {"controller_id": str(cid), "hostname": dev.hostname, **res}
+        except Exception as exc:  # noqa: BLE001
+            return {"controller_id": str(cid), "error": str(exc)}
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wlc-batch") as pool:
+        return list(pool.map(_one, controller_ids))
+

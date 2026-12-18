@@ -234,9 +234,28 @@ const WIDGET_SPAN: Record<string, string> = {
   whats_changed: "sm:col-span-6 lg:col-span-6",
 };
 
+interface ChokeSummaryResponse {
+  summary: {
+    total_switches: number;
+    constrained_switches: number;
+    critical_switches: number;
+    spof_switches: number;
+    constrained_links: number;
+  };
+  top_switches: Array<{
+    device_id: string;
+    hostname: string;
+    choke_score: number;
+    severity: string;
+    is_spof: boolean;
+    bottleneck_tags: string[];
+  }>;
+}
+
 export default function Dashboard() {
   const { user } = useAuth();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [chokeSummary, setChokeSummary] = useState<ChokeSummaryResponse | null>(null);
   const [recentAlerts, setRecentAlerts] = useState<Alert[]>([]);
   const [groupStats, setGroupStats] = useState<GroupStat[]>([]);
   const [availability, setAvailability] = useState<FleetAvailabilitySummary | null>(null);
@@ -297,6 +316,11 @@ export default function Dashboard() {
       })
       .catch(() => setError("Could not reach the NetGuard API."))
       .finally(() => setLoading(false));
+
+    api
+      .get<ChokeSummaryResponse>("/choke-points/summary")
+      .then((res) => setChokeSummary(res.data))
+      .catch(() => {});
 
     api.get<Alert[]>("/alerts?status=active&limit=6").then((res) => setRecentAlerts(res.data)).catch(() => {});
 
@@ -391,6 +415,20 @@ export default function Dashboard() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Link
+            to="/choke-points"
+            className="h-9 px-3 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-brandblue hover:border-brandblue/40 transition-colors"
+            title="Open Campus Choke-Point Monitor"
+          >
+            ⚡ Choke-Points
+          </Link>
+          <Link
+            to="/cloud"
+            className="h-9 px-3 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-brandblue hover:border-brandblue/40 transition-colors"
+            title="Open Cloud & AWS Network Discovery"
+          >
+            ☁ Cloud & AWS
+          </Link>
           <button
             onClick={() => setShowCustomize(true)}
             className="h-9 px-3 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-brandblue hover:border-brandblue/40 transition-colors"
@@ -476,6 +514,43 @@ export default function Dashboard() {
           sublabel={`${summary?.critical_alerts ?? 0} critical`}
         />
       </div>
+
+      {chokeSummary && chokeSummary.summary.total_switches > 0 && (
+        <Card className="p-4 mb-6 flex items-center justify-between gap-4 flex-wrap">
+          <div className="flex items-center gap-4 flex-wrap">
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Campus Choke-Points
+              </p>
+              <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                {chokeSummary.summary.constrained_switches}/{chokeSummary.summary.total_switches} switches constrained
+                {chokeSummary.summary.critical_switches > 0 && (
+                  <span className="text-red-600 ml-2">· {chokeSummary.summary.critical_switches} critical</span>
+                )}
+                {chokeSummary.summary.spof_switches > 0 && (
+                  <span className="text-orange-600 ml-2">· {chokeSummary.summary.spof_switches} SPOF</span>
+                )}
+              </p>
+            </div>
+            {chokeSummary.top_switches.slice(0, 3).map((sw) => (
+              <Link
+                key={sw.device_id}
+                to={`/devices/${sw.device_id}`}
+                className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 hover:border-brandblue transition-colors"
+              >
+                <span className="font-semibold text-navy dark:text-white">{sw.hostname}</span>{" "}
+                <span className="font-mono font-bold text-amber-600">score {sw.choke_score}</span>
+                {sw.bottleneck_tags[0] && (
+                  <span className="ml-1.5 font-mono text-[10px] text-slate-500">{sw.bottleneck_tags[0]}</span>
+                )}
+              </Link>
+            ))}
+          </div>
+          <Link to="/choke-points" className="text-xs font-semibold text-brandblue hover:underline shrink-0">
+            Open Choke-Point Monitor →
+          </Link>
+        </Card>
+      )}
 
       {(() => {
         const widgetContent: Record<string, React.ReactNode> = {

@@ -42,6 +42,6 @@ class AuditLog(Base):
     # app/api/devices.py) and rejects DELETE outright, at the database
     # layer -- so a compromised application process, even with full use
     # of the app's own DB connection, cannot rewrite or erase history.
-    seq = Column(sa.BigInteger, nullable=True)
-    prev_hash = Column(String(64), nullable=True)
-    record_hash = Column(String(64), nullable=True)
+    seq = Column(sa.BigInteger, nullable=True, server_default=sa.FetchedValue())
+    prev_hash = Column(String(64), nullable=True, server_default=sa.FetchedValue())
+    record_hash = Column(String(64), nullable=True, server_default=sa.FetchedValue())

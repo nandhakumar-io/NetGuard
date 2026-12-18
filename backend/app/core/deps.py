@@ -9,7 +9,7 @@ from app.core.database import get_db
 from app.core.security import decode_access_token, decode_push_action_token
 from app.models.refresh_token import RefreshToken
 from app.models.user import User, UserRole
-from app.services import token_blocklist
+from app.services import redis_cache, token_blocklist
 
 # was:  tokenUrl="auth/login"
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
@@ -38,22 +38,22 @@ def get_current_user(
     except JWTError:
         raise credentials_exception
 
-    # Tokens issued alongside a session (see _issue_token_pair) carry that
-    # session's RefreshToken row id as `sid`. If the session has since been
-    # revoked -- Security > Active Sessions > Revoke, or "sign out of all
-    # other sessions" -- this still-unexpired access token must stop
-    # working immediately rather than staying valid until it naturally
-    # expires. Tokens with no `sid` (e.g. the one-off token /auth/register
-    # returns before any refresh token exists) skip this check.
+    # Low-latency Redis fast-path for active/revoked session check, with Postgres fallback
     sid = payload.get("sid")
     if sid:
         try:
             session_uuid = uuid.UUID(sid)
         except ValueError:
             raise credentials_exception
-        session = db.get(RefreshToken, session_uuid)
-        if session is None or session.revoked:
+        cached_active = redis_cache.is_session_active(sid)
+        if cached_active is False:
             raise credentials_exception
+        if cached_active is None:
+            session = db.get(RefreshToken, session_uuid)
+            if session is None or session.revoked:
+                redis_cache.mark_session_revoked(sid)
+                raise credentials_exception
+            redis_cache.mark_session_active(sid, str(session.user_id))
 
     # Per-token revocation via jti blocklist (Redis). Populated by Keycloak
     # backchannel logout (POST /sso/keycloak/logout) so that revoking a
@@ -130,6 +130,26 @@ def get_current_user_ws(token: str, db: Session, roles: tuple[UserRole, ...] = (
         if not email:
             return None
     except JWTError:
+        return None
+
+    sid = payload.get("sid")
+    if sid:
+        try:
+            session_uuid = uuid.UUID(sid)
+        except ValueError:
+            return None
+        cached_active = redis_cache.is_session_active(sid)
+        if cached_active is False:
+            return None
+        if cached_active is None:
+            session = db.get(RefreshToken, session_uuid)
+            if session is None or session.revoked:
+                redis_cache.mark_session_revoked(sid)
+                return None
+            redis_cache.mark_session_active(sid, str(session.user_id))
+
+    jti = payload.get("jti")
+    if jti and token_blocklist.is_revoked(jti):
         return None
 
     user = db.query(User).filter(User.email == email).first()
@@ -380,7 +400,9 @@ def require_opa_authz(action: str, get_resource=None):
         user: User = Depends(get_current_user),
         resource: dict = Depends(get_resource) if get_resource else Depends(lambda: {}),
     ) -> User:
-        from app.services.authz_service import authz_service  # local import: avoids cycle
+        from app.services.authz_service import (
+            authz_service,  # local import: avoids cycle
+        )
 
         allowed = await authz_service.check(user=user, action=action, resource=resource)
         if not allowed:

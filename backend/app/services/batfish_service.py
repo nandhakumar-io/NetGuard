@@ -29,10 +29,14 @@ SUPPORTED_VENDOR_PLATFORMS = {
     ("cisco", "ios"),
     ("cisco", "ios-xe"),
     ("cisco", "iosxe"),
+    ("cisco", "ios-xr"),
+    ("cisco", "iosxr"),
     ("cisco", "nx-os"),
     ("cisco", "nxos"),
     ("arista", "eos"),
     ("juniper", "junos"),
+    ("juniper", "junos evo"),
+    ("juniper", "junos-evo"),
 }
 
 

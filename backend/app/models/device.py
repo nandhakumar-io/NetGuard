@@ -29,6 +29,13 @@ class DeviceVendor(str, enum.Enum):
     # MIB instead of the generic (and wrong-for-TP-Link) HOST-RESOURCES
     # fallback every other vendor value fell back to before this existed.
     TPLINK = "tplink"
+    MERAKI = "meraki"
+    MIST = "mist"
+    AWS = "aws"
+    ARUBA = "aruba"
+    UBIQUITI = "ubiquiti"
+    FORTINET = "fortinet"
+    PALOALTO = "paloalto"
 
 
 class DeviceStatus(str, enum.Enum):
@@ -501,3 +508,14 @@ class Device(Base):
     # trusting a last-known-active flag that could be arbitrarily old.
     gnmi_subscription_active = Column(Boolean, nullable=False, default=False, server_default="false")
     gnmi_subscription_heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+
+    # --- Cloud-managed & cloud-native network devices (Meraki / Mist / AWS / UniFi) ---
+    supports_cloud_api = Column(Boolean, nullable=False, default=False, server_default="false")
+    supports_ssm = Column(Boolean, nullable=False, default=False, server_default="false")
+    cloud_provider = Column(String, nullable=True, index=True)  # e.g. "aws" | "meraki" | "mist" | "unifi" | "aruba_central"
+    cloud_region = Column(String, nullable=True)                # e.g. "us-east-1" | "ap-south-2"
+    cloud_account_id = Column(String, nullable=True)            # AWS Account ID / Meraki Org ID / Mist Org ID
+    cloud_resource_id = Column(String, nullable=True, index=True)  # EC2 i-..., TGW tgw-..., Meraki serial, Mist ID
+    api_endpoint = Column(String, nullable=True)                # e.g. "https://api.meraki.com/api/v1"
+    api_token_encrypted = Column(Text, nullable=True)           # Fernet-encrypted via DEVICE_CREDENTIAL_ENCRYPTION_KEY
+

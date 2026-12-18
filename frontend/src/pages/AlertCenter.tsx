@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, useCallback, FormEvent } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useNavigate } from "react-router-dom";
-import { api, getAccessToken } from "../lib/api";
+import { api, getAccessToken, getWebSocketUrl } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { Alert, AlertSummary, AlertRule, AlertRunbook, WebhookEndpoint, WebhookTestResult, WebhookDeliveryAttempt, AlertSnooze, EscalationPolicy, EscalatedAlertEntry, PushSubscription } from "../lib/types";
 import { useToast, errorMessage } from "../lib/toast";
@@ -323,8 +323,7 @@ export default function AlertCenter() {
   // WebSocket for realtime
   useEffect(() => {
     let mounted = true;
-    const base = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
-    const wsUrl = base.replace(/^http/, "ws") + "/alerts/ws?token=" + encodeURIComponent(getAccessToken() || "");
+    const wsUrl = getWebSocketUrl(`/alerts/ws?token=${encodeURIComponent(getAccessToken() || "")}`);
     let ws: WebSocket | null = null;
     let pollInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -1263,6 +1262,13 @@ export default function AlertCenter() {
                                     Open Incident
                                   </button>
                                 )}
+                                <button
+                                  onClick={() => navigate(`/war-room?alert_id=${alert.id}`)}
+                                  title="Assemble a single-screen War Room (affected devices, in-flight changes, config activity, Slack/Teams summary)"
+                                  className="text-xs font-medium text-red-700 hover:text-red-900 dark:text-red-300 bg-red-50 hover:bg-red-100 dark:bg-red-950/40 px-3 py-1.5 rounded-lg transition-colors"
+                                >
+                                  War Room
+                                </button>
                                 {!alert.acknowledged && (
                                   <button
                                     onClick={() => handleAcknowledge(alert.id)}

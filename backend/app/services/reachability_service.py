@@ -45,14 +45,30 @@ from app.services import alert_service, event_bus, notification_service
 _TCP_PROBE_PORTS = (22, 443, 80, 23)
 
 
+def _probe_single_port(ip_address: str, port: int, timeout: float) -> bool:
+    try:
+        with socket.create_connection((ip_address, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _tcp_probe(ip_address: str, timeout: float) -> bool:
-    for port in _TCP_PROBE_PORTS:
-        try:
-            with socket.create_connection((ip_address, port), timeout=timeout):
-                return True
-        except OSError:
-            continue
-    return False
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    pool = ThreadPoolExecutor(max_workers=len(_TCP_PROBE_PORTS), thread_name_prefix="tcp-probe")
+    try:
+        futures = [pool.submit(_probe_single_port, ip_address, port, timeout) for port in _TCP_PROBE_PORTS]
+        for fut in as_completed(futures):
+            try:
+                if fut.result():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+    finally:
+        # Don't block caller waiting on slow remaining port timeouts once one port answered
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _icmp_ping(ip_address: str, timeout: float = 1.0, count: int = 1) -> bool | None:

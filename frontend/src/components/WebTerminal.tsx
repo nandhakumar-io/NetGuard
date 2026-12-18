@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
-import { api, getAccessToken } from '../lib/api';
+import { api, getAccessToken, getWebSocketUrl } from '../lib/api';
 import { useAuth } from '../lib/auth';
 
 interface WebTerminalProps {
@@ -75,25 +75,9 @@ export const WebTerminal: React.FC<WebTerminalProps> = ({ deviceId, active = tru
     // Small delay to ensure container is fully rendered before fitting
     setTimeout(() => fitAddon.fit(), 50);
 
-    // Derive the WS host from the same VITE_API_BASE_URL the rest of the
-    // app's API client (lib/api.ts) uses -- this used to read a
-    // VITE_API_URL var that was never actually set anywhere (.env only
-    // defines VITE_API_BASE_URL), so it silently fell through to a
-    // hardcoded ":8000" guess on window.location.hostname every time,
-    // which only happened to work for the default local-dev setup.
-    let wsHost = `${window.location.hostname}:8000`;
-    if (import.meta.env.VITE_API_BASE_URL) {
-      try {
-          wsHost = new URL(import.meta.env.VITE_API_BASE_URL).host;
-      } catch {
-          // Malformed VITE_API_BASE_URL -- fall back to the wsHost default set above.
-      }
-    }
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const token = getAccessToken() || '';
-
     const pinParam = pinToken ? `&pin_token=${encodeURIComponent(pinToken)}` : '';
-    const wsUrl = `${protocol}//${wsHost}/api/v1/devices/${deviceId}/terminal?token=${token}${pinParam}`;
+    const wsUrl = getWebSocketUrl(`/devices/${deviceId}/terminal?token=${encodeURIComponent(token)}${pinParam}`);
     const ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {

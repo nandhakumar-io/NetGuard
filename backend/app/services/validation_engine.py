@@ -46,7 +46,7 @@ import ipaddress
 import re
 from dataclasses import dataclass, field
 
-from app.services.config_format_service import looks_like_xml
+from app.services.config_format_service import looks_like_json, looks_like_xml
 
 
 @dataclass
@@ -58,12 +58,7 @@ class ValidationResult:
 
 KNOWN_INVALID_TOKENS = ["TODO", "FIXME", "<placeholder>"]
 
-# --- Cisco IOS / Arista EOS command allow-list -------------------------
-# Both are classic IOS-style CLIs (EOS is an IOS derivative), so they share
-# one allow-list of recognized *first-word* config commands. Anything
-# whose first token isn't in here is flagged as an unrecognized/unsupported
-# command -- this is the "invalid commands, unsupported features" check
-# from SRS 6.4.
+# --- Cisco IOS / IOS-XE / NX-OS / IOS-XR / Arista EOS command allow-list ---
 IOS_STYLE_ALLOWED_COMMANDS = {
     "interface", "ip", "ipv6", "no", "vlan", "access-list", "route-map",
     "router", "line", "banner", "hostname", "snmp-server", "ntp", "logging",
@@ -75,30 +70,34 @@ IOS_STYLE_ALLOWED_COMMANDS = {
     "default", "negotiation", "storm-control", "flow-control", "power",
     "write", "wr", "copy", "reload", "access-group", "qos", "mac",
     "errdisable", "port-channel", "vlt-domain", "management",
+    # Modern NX-OS & IOS-XR additions
+    "feature", "vpc", "nv", "evpn", "fabric", "nxapi", "switchname",
+    "slot", "hardware", "nve", "route-policy", "prefix-set", "community-set",
+    "extcommunity-set", "grpc", "netconf-yang", "commit", "xml", "domain",
+    "ssh", "mpls", "segment-routing", "telemetry", "controller",
+    "neighbor", "remote-as", "update-source", "router-id", "area",
+    "wireless", "wlan", "ap",
 }
 
 # --- Juniper Junos command allow-list -----------------------------------
-# Junos config is entered as hierarchical `set`/`delete` statements rather
-# than IOS-style mode-nested lines, so it gets its own (much smaller)
-# allow-list keyed on the first word instead.
 JUNOS_ALLOWED_COMMANDS = {
     "set", "delete", "deactivate", "activate", "annotate", "edit", "top",
     "commit", "exit", "rollback", "show", "insert", "rename", "copy",
-    "protect", "unprotect", "wildcard",
-    # "configure" (enter configuration mode) is a no-op from a syntax
-    # standpoint -- it carries no hierarchy path to validate -- but it's
-    # how every real Junos change payload actually starts (it's also
-    # exactly what the New Change Request form's own placeholder text
-    # shows), so rejecting it as "unrecognized" failed validation on
-    # every change submitted in the conventional form.
-    "configure",
+    "protect", "unprotect", "wildcard", "configure",
+}
+
+_JUNOS_HIERARCHY_STANZAS = {
+    "system", "interfaces", "protocols", "routing-options", "routing-instances",
+    "security", "vlans", "firewall", "policy-options", "chassis", "snmp",
+    "services", "event-options", "forwarding-options", "switch-options",
+    "access", "groups", "apply-groups", "}",
 }
 
 _IOS_LIKE_VENDORS = {"cisco", "arista"}
 
 
 def _is_comment_or_blank(line: str) -> bool:
-    return (not line) or line.startswith("!") or line.startswith("#")
+    return (not line) or line.startswith("!") or line.startswith("#") or line.startswith("/*") or line.startswith("*/")
 
 
 def _first_token(line: str) -> str:
@@ -138,18 +137,32 @@ def _validate_ios_style(lines: list[str]) -> tuple[list[str], list[str]]:
 def _validate_junos(lines: list[str]) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
+    brace_depth = 0
 
     for line in lines:
         stripped = line.strip()
         if _is_comment_or_blank(stripped):
             continue
 
+        brace_depth += stripped.count("{") - stripped.count("}")
+        if brace_depth < 0:
+            errors.append(f"Unmatched closing brace '}}' in Junos configuration: '{stripped}'")
+            brace_depth = 0
+            continue
+
         token = _first_token(stripped)
+        # Inside a curly-brace stanza block, Junos leaves end with ';' or open a sub-block '{'
+        if brace_depth > 0 or stripped.endswith("{") or stripped == "}" or token in _JUNOS_HIERARCHY_STANZAS:
+            continue
+
         if token not in JUNOS_ALLOWED_COMMANDS:
             errors.append(f"Unrecognized or unsupported command: '{stripped}'")
             continue
         if token in ("set", "delete") and len(stripped.split()) < 2:
             errors.append(f"Malformed '{token}' statement (missing hierarchy path): '{stripped}'")
+
+    if brace_depth != 0:
+        errors.append("Unclosed '{' brace in Junos hierarchical configuration")
 
     return errors, warnings
 
@@ -507,11 +520,9 @@ def validate_syntax(
         if token.lower() in config_text.lower():
             errors.append(f"Placeholder/unsupported token found: '{token}'")
 
-    if looks_like_xml(config_text):
-        # Rollbacks for NETCONF devices supply raw XML snapshots, and
-        # users can theoretically paste XML natively. Skip CLI-specific
-        # syntax and cross-checks entirely -- the NETCONF commit/validate
-        # phase handles structural integrity of XML payloads natively.
+    if looks_like_xml(config_text) or looks_like_json(config_text):
+        # XML (NETCONF) and JSON (RESTCONF / Meraki / Mist / AWS APIs) bypass
+        # line-oriented CLI token checks.
         return ValidationResult(passed=len(errors) == 0, errors=errors, warnings=warnings)
 
     lines = [line for line in config_text.splitlines() if line.strip()]
@@ -519,10 +530,7 @@ def validate_syntax(
 
     if vendor == "juniper":
         struct_errors, struct_warnings = _validate_junos(lines)
-    elif vendor == "linux":
-        # Linux devices aren't IOS/Junos CLIs -- no command allow-list or
-        # network-inventory cross-checks apply; only the generic
-        # empty/placeholder checks above are meaningful here.
+    elif vendor in ("linux", "meraki", "mist", "aws", "ubiquiti"):
         struct_errors, struct_warnings = [], []
     else:
         struct_errors, struct_warnings = _validate_ios_style(lines)

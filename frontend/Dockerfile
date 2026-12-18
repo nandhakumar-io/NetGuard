@@ -1,19 +1,25 @@
-FROM public.ecr.aws/docker/library/node:22-slim
+# Stage 1: Build static React/Vite bundle
+FROM public.ecr.aws/docker/library/node:22-alpine AS builder
 
 WORKDIR /app
 
-# Copy the lockfile too and use `npm ci` (not `npm install`) so the image
-# always gets the exact, previously-resolved dependency tree instead of
-# silently re-resolving on every build.
 COPY package.json package-lock.json ./
-RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
-RUN npm install -g npm@latest
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 
 COPY . .
 
-ENV VITE_API_BASE_URL=https://netguard-api.notoriousdev.in/api/v1
+ARG VITE_API_BASE_URL=/api/v1
+ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 
-EXPOSE 6001
+RUN npm run build
 
-CMD ["npm", "run", "dev", "--", "--host"]
+# Stage 2: Minimal unprivileged Nginx runtime
+FROM nginxinc/nginx-unprivileged:1.27-alpine
+
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder /app/dist /usr/share/nginx/html
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1

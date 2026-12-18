@@ -51,12 +51,20 @@ _NO_SHUTDOWN_LINE_RE = re.compile(r"^\s*no\s+shutdown\s*$", re.IGNORECASE | re.M
 # ---------------------------------------------------------------------------
 
 _IFACE_RE = re.compile(r"^interface\s+(\S+)", re.IGNORECASE | re.MULTILINE)
-_IP_ADDR_RE = re.compile(r"ip\s+address\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d{1,3}(?:\.\d{1,3}){3})", re.IGNORECASE)
+_IP_ADDR_RE = re.compile(r"ip(?:v4)?\s+address\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d{1,3}(?:\.\d{1,3}){3})", re.IGNORECASE)
+_CIDR_ADDR_RE = re.compile(
+    r"(?:ip(?:v4)?\s+address|family\s+inet\s+address|address)\s+(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})\b",
+    re.IGNORECASE,
+)
 _VLAN_DECL_RE = re.compile(r"^vlan\s+(\d+)(?:\s*\n\s*name\s+(\S+))?", re.IGNORECASE | re.MULTILINE)
 _SWITCHPORT_ACCESS_VLAN_RE = re.compile(r"switchport\s+access\s+vlan\s+(\d+)", re.IGNORECASE)
 _NO_VLAN_RE = re.compile(r"\bno\s+vlan\s+(\d+)\b", re.IGNORECASE)
 _ROUTE_RE = re.compile(
     r"\bip\s+route\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\S+)", re.IGNORECASE
+)
+_JUNOS_ROUTE_RE = re.compile(
+    r"^\s*set\s+routing-options\s+static\s+route\s+(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})\s+next-hop\s+(\S+)",
+    re.IGNORECASE | re.MULTILINE,
 )
 _ACL_RULE_RE = re.compile(
     r"access-list\s+(\d+)\s+(permit|deny)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?", re.IGNORECASE
@@ -88,9 +96,9 @@ _BGP_NEIGHBOR_RM_RE = re.compile(
 _BGP_NEIGHBOR_PL_RE = re.compile(
     r"^\s*neighbor\s+(\S+)\s+prefix-list\s+(\S+)\s+(in|out)", re.IGNORECASE | re.MULTILINE
 )
-_JUNOS_BGP_ASN_RE = re.compile(r"^set\s+routing-options\s+autonomous-system\s+(\d+)", re.IGNORECASE | re.MULTILINE)
+_JUNOS_BGP_ASN_RE = re.compile(r"^\s*set\s+routing-options\s+autonomous-system\s+(\d+)", re.IGNORECASE | re.MULTILINE)
 _JUNOS_BGP_NEIGHBOR_RE = re.compile(
-    r"^(set|delete)\s+protocols\s+bgp\s+group\s+\S+\s+neighbor\s+(\S+)\s+peer-as\s+(\d+)",
+    r"^\s*(set|delete)\s+protocols\s+bgp\s+group\s+\S+\s+neighbor\s+(\S+)\s+peer-as\s+(\d+)",
     re.IGNORECASE | re.MULTILINE,
 )
 _NO_BGP_NEIGHBOR_RE = re.compile(r"\bno\s+neighbor\s+(\S+)\b", re.IGNORECASE)
@@ -101,8 +109,8 @@ _NO_BGP_NEIGHBOR_RE = re.compile(r"\bno\s+neighbor\s+(\S+)\b", re.IGNORECASE)
 _VNI_RE = re.compile(r"\b(?:vni|vxlan-id)\s+(\d+)\b", re.IGNORECASE)
 _NVE_INTERFACE_RE = re.compile(r"^interface\s+nve\s*\d+", re.IGNORECASE | re.MULTILINE)
 _EVPN_AF_RE = re.compile(r"\baddress-family\s+l2vpn\s+evpn\b", re.IGNORECASE)
-_JUNOS_EVPN_RE = re.compile(r"^set\s+.*\bprotocols\s+evpn\b", re.IGNORECASE | re.MULTILINE)
-_JUNOS_VNI_RE = re.compile(r"^set\s+.*\bvni\s+(\d+)\b", re.IGNORECASE | re.MULTILINE)
+_JUNOS_EVPN_RE = re.compile(r"^\s*set\s+.*\bprotocols\s+evpn\b", re.IGNORECASE | re.MULTILINE)
+_JUNOS_VNI_RE = re.compile(r"^\s*set\s+.*\bvni\s+(\d+)\b", re.IGNORECASE | re.MULTILINE)
 _NO_VNI_RE = re.compile(r"\bno\s+(?:vni|member\s+vni)\s+(\d+)\b", re.IGNORECASE)
 
 
@@ -145,10 +153,21 @@ class ParsedConfig:
     vnis_removed: set[int] = field(default_factory=set)
 
 
+def _prefix_to_netmask(prefix: str) -> str | None:
+    try:
+        return str(ipaddress.IPv4Network(f"0.0.0.0/{int(prefix)}").netmask)
+    except (ValueError, ipaddress.NetmaskValueError):
+        return None
+
+
 def parse_config(text: str) -> ParsedConfig:
     parsed = ParsedConfig()
     for m in _IP_ADDR_RE.finditer(text):
         parsed.ip_addresses.append((m.group(1), m.group(2)))
+    for m in _CIDR_ADDR_RE.finditer(text):
+        mask = _prefix_to_netmask(m.group(2))
+        if mask is not None:
+            parsed.ip_addresses.append((m.group(1), mask))
     for m in _VLAN_DECL_RE.finditer(text):
         parsed.vlans_declared.add(int(m.group(1)))
     for m in _NO_VLAN_RE.finditer(text):
@@ -157,6 +176,10 @@ def parse_config(text: str) -> ParsedConfig:
         parsed.vlans_in_use_by_ports.add(int(m.group(1)))
     for m in _ROUTE_RE.finditer(text):
         parsed.static_routes.append((m.group(1), m.group(2), m.group(3)))
+    for m in _JUNOS_ROUTE_RE.finditer(text):
+        mask = _prefix_to_netmask(m.group(2))
+        if mask is not None:
+            parsed.static_routes.append((m.group(1), mask, m.group(3)))
     for m in _ACL_RULE_RE.finditer(text):
         acl_id, action, target = m.group(1), m.group(2), m.group(3)
         parsed.acl_rules[acl_id].append((action.lower(), target.lower()))
@@ -595,7 +618,10 @@ class LLMScorer(RiskScorer):
         if provider == "ollama" and not settings.OLLAMA_BASE_URL:
             base.llm_error = "RISK_ENGINE_LLM_PROVIDER=ollama but OLLAMA_BASE_URL is not configured"
             return base
-        if provider not in ("anthropic", "ollama"):
+        if provider == "bedrock" and not settings.AWS_BEDROCK_MODEL_ID:
+            base.llm_error = "RISK_ENGINE_LLM_PROVIDER=bedrock but AWS_BEDROCK_MODEL_ID is not configured"
+            return base
+        if provider not in ("anthropic", "ollama", "bedrock"):
             base.llm_error = f"Unknown RISK_ENGINE_LLM_PROVIDER '{provider}'"
             return base
 
@@ -612,11 +638,6 @@ class LLMScorer(RiskScorer):
                 findings=findings, llm_applied=True, llm_error=None,
             )
         except Exception as exc:
-            # Never let a downstream model outage -- or a malformed/
-            # unexpected response shape from it -- block change analysis.
-            # Degrade to the deterministic rule-based result, but say why,
-            # so this is diagnosable from the API response instead of only
-            # from a server-side traceback.
             base.llm_error = f"{provider} call failed: {exc}"
             return base
 
@@ -627,15 +648,12 @@ class LLMScorer(RiskScorer):
         return list(data.get("findings", [])), int(data.get("additional_risk_points", 0))
 
     def _call_llm_raw(self, provider: str, prompt: str, timeout: float | None = None) -> dict:
-        """Shared provider dispatch: sends `prompt`, returns the parsed JSON
-        response body. Used by both the change-request risk prompt
-        (_prompt/_call_llm above) and the drift-analysis prompt
-        (_drift_prompt/analyze_drift below) so there's one place that knows
-        how to actually talk to Anthropic/Ollama and parse a JSON reply out
-        of it, instead of two near-duplicate call paths drifting apart.
-        """
         if provider == "ollama":
             return self._call_ollama_raw(prompt, timeout)
+        if provider == "bedrock":
+            from app.services import aws_service
+
+            return aws_service.invoke_bedrock_json(prompt)
         return self._call_anthropic_raw(prompt, timeout)
 
     @staticmethod
@@ -940,7 +958,9 @@ def analyze_drift(
         return _fallback("RISK_ENGINE_LLM_PROVIDER=anthropic but ANTHROPIC_API_KEY is not configured")
     if provider == "ollama" and not settings.OLLAMA_BASE_URL:
         return _fallback("RISK_ENGINE_LLM_PROVIDER=ollama but OLLAMA_BASE_URL is not configured")
-    if provider not in ("anthropic", "ollama"):
+    if provider == "bedrock" and not settings.AWS_BEDROCK_MODEL_ID:
+        return _fallback("RISK_ENGINE_LLM_PROVIDER=bedrock but AWS_BEDROCK_MODEL_ID is not configured")
+    if provider not in ("anthropic", "ollama", "bedrock"):
         return _fallback(f"Unknown RISK_ENGINE_LLM_PROVIDER '{provider}'")
 
     try:

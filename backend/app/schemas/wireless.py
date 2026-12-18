@@ -3,7 +3,10 @@ import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
-WIRELESS_AP_VENDORS = ["cisco", "aruba", "ruckus", "tplink", "ubiquiti", "mikrotik", "other"]
+WIRELESS_AP_VENDORS = [
+    "cisco", "aruba", "ruckus", "tplink", "ubiquiti", "mikrotik",
+    "meraki", "mist", "unifi", "cambium", "fortinet", "other",
+]
 
 
 class WirelessAPRead(BaseModel):
@@ -27,17 +30,24 @@ class WirelessAPRead(BaseModel):
     client_count: int | None
     band_2g_clients: int | None
     band_5g_clients: int | None
+    band_6g_clients: int | None = None
     ap_up_time: str | None
     ap_software_version: str | None
     ap_serial_number: str | None
     channel_2g: int | None
     channel_5g: int | None
+    channel_6g: int | None = None
     tx_power_2g: int | None
     tx_power_5g: int | None
+    tx_power_6g: int | None = None
     noise_2g: int | None
     noise_5g: int | None
+    noise_6g: int | None = None
     channel_util_2g: int | None
     channel_util_5g: int | None
+    channel_util_6g: int | None = None
+    rf_profile: str | None = None
+    external_id: str | None = None
     created_at: datetime.datetime
     polled_at: datetime.datetime
 
@@ -144,5 +154,6 @@ class WirelessSummary(BaseModel):
     total_clients: int
     band_2g_clients: int
     band_5g_clients: int
+    band_6g_clients: int = 0
     ssid_count: int
     polled_at: datetime.datetime | None

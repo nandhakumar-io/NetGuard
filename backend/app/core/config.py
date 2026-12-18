@@ -1,7 +1,8 @@
 from pathlib import Path
+
 from dotenv import load_dotenv
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # pydantic-settings' env_file="./.env" below only populates the declared
 # fields on the Settings class -- it's a self-contained mechanism and does
@@ -88,7 +89,7 @@ class Settings(BaseSettings):
 
     # Threat model T17 (DoS): app-level defaults; a single client (incl. an
     # unauthenticated one hitting /auth/login) previously had no limit at all.
-    RATE_LIMIT_DEFAULT: str = "120/minute"
+    RATE_LIMIT_DEFAULT: str = "600/minute"
     MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MiB
 
     @property
@@ -376,6 +377,7 @@ class Settings(BaseSettings):
     RISK_ENGINE_LLM_PROVIDER: str = "anthropic"
     ANTHROPIC_API_KEY: str | None = None
     ANTHROPIC_MODEL: str = "claude-sonnet-4-6"
+    ANTHROPIC_TIMEOUT_SECONDS: float = 30.0
 
     # Local Ollama server (RISK_ENGINE_LLM_PROVIDER == "ollama"). No API key
     # needed -- Ollama's HTTP API is unauthenticated by default, so this is
@@ -388,6 +390,12 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "llama3.1"
     OLLAMA_TIMEOUT_SECONDS: float = 30.0
+    OLLAMA_NUM_CTX: int = 8192
+
+    # Multi-stage approval chain (Peer Review -> Manager Sign-off -> Admin
+    # Approval) for Critical Risk / high blast-radius changes.
+    APPROVAL_CHAIN_ENABLED: bool = True
+    CREDENTIAL_ROTATION_POLICY_DAYS: int = 90
 
     # Critical Risk changes (score > RISK_MEDIUM_MAX) require a second,
     # distinct Network Administrator approval before deployment is
@@ -989,6 +997,39 @@ class Settings(BaseSettings):
 
     FABRIC_CHANNEL: str = "netguard-audit-channel"
     FABRIC_CHAINCODE: str = "netguard-evidence"
+
+    # --- SNMP scale & modern chassis --------------------------------------
+    SNMP_MAX_INTERFACES_WALKED: int = 512
+
+    # --- AWS Services integration (Secrets, KMS, Bedrock, Discovery, Telemetry, Alerts) ---
+    AWS_REGION: str = "us-east-1"
+    AWS_ACCESS_KEY_ID: str | None = None
+    AWS_SECRET_ACCESS_KEY: str | None = None
+    AWS_SESSION_TOKEN: str | None = None
+    AWS_ENDPOINT_URL: str | None = None  # optional LocalStack / custom VPC endpoint override
+    AWS_SECRETS_MANAGER_ENABLED: bool = False
+    AWS_SECRETS_MANAGER_PREFIX: str = "netguard/devices/"
+    AWS_SECRETS_CACHE_TTL_SECONDS: int = 60
+    CLOUD_DISCOVERY_MAX_WORKERS: int = 6
+    AWS_KMS_KEY_ID: str | None = None
+    AWS_BEDROCK_MODEL_ID: str = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+    AWS_BEDROCK_MAX_TOKENS: int = 1024
+    AWS_EVENTBRIDGE_BUS_NAME: str | None = None
+    AWS_SNS_TOPIC_ARN: str | None = None
+    AWS_TELEMETRY_S3_BUCKET: str | None = None
+    AWS_TELEMETRY_S3_PREFIX: str = "netguard-telemetry"
+
+    # --- Production concurrency & non-stalling pool limits ----------------
+    DB_POOL_SIZE: int = 25
+    DB_MAX_OVERFLOW: int = 50
+    DB_POOL_TIMEOUT_SECONDS: int = 10
+    DB_POOL_RECYCLE_SECONDS: int = 1800
+    SNMP_WALK_DEADLINE_SECONDS: float = 20.0
+    DEVICE_GATEWAY_MAX_CONCURRENT_POLLS: int = 32
+    DEVICE_GATEWAY_MAX_CONCURRENT_EXEC_JOBS: int = 16
+    DEVICE_GATEWAY_JOB_TIMEOUT_SECONDS: float = 110.0
+    SNMP_BULK_MAX_REPETITIONS: int = 25
+    TELEMETRY_RETENTION_DAYS: int = 30
 
     model_config = SettingsConfigDict(env_file=(".env", "../.env"), extra="ignore")
 

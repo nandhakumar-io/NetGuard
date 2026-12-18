@@ -214,6 +214,14 @@ def _ipam_overview(db: Session) -> dict:
 
 
 def _compute_summary(db: Session) -> dict:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.services import redis_cache
+
+    cached_summary = redis_cache.get_dashboard_summary_cache()
+    if cached_summary is not None:
+        return cached_summary
+
     devices_online = db.query(Device).filter(Device.status == DeviceStatus.ONLINE).count()
     devices_total = db.query(Device).count()
 
@@ -276,12 +284,44 @@ def _compute_summary(db: Session) -> dict:
     health_scores = [x[0].get("health_score") for x in metrics_with_device if x[0].get("health_score") is not None]
     global_health_score = int(sum(health_scores) / len(health_scores)) if health_scores else 100
 
+    UPLINK_ROLE_PATTERNS = ["wan", "uplink", "edge", "core", "isp", "internet"]
+    uplink_tuples = [
+        (r, d) for r, d in metrics_with_device
+        if d.is_uplink or (d.device_role and any(pat in d.device_role.lower() for pat in UPLINK_ROLE_PATTERNS))
+    ]
+    uplink_tuples = sorted(uplink_tuples, key=lambda x: x[0].get("interface_utilization_pct") or 0, reverse=True)[:10]
+
+    # Fetch all Top-N sparklines + 24h hourly fleet trends concurrently in 6 TSDB queries total
+    now = datetime.datetime.now(datetime.timezone.utc)
+    spark_since = now - datetime.timedelta(hours=SPARKLINE_LOOKBACK_HOURS)
+    spark_step = max(1, (SPARKLINE_LOOKBACK_HOURS * 3600) // SPARKLINE_MAX_POINTS)
+    history_since = now - datetime.timedelta(hours=24)
+
+    cpu_ids = [d.id for _, d in top_cpu]
+    mem_ids = [d.id for _, d in top_memory]
+    bw_ids = list({d.id for _, d in top_bandwidth} | {d.id for _, d in uplink_tuples})
+
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="dash-vm") as pool:
+        f_cpu_sp = pool.submit(vm_client.batch_device_sparklines, cpu_ids, "cpu_utilization_pct", spark_since, now, spark_step, SPARKLINE_MAX_POINTS)
+        f_mem_sp = pool.submit(vm_client.batch_device_sparklines, mem_ids, "memory_utilization_pct", spark_since, now, spark_step, SPARKLINE_MAX_POINTS)
+        f_bw_sp = pool.submit(vm_client.batch_device_sparklines, bw_ids, "interface_utilization_pct", spark_since, now, spark_step, SPARKLINE_MAX_POINTS)
+        f_cpu_h = pool.submit(vm_client.fleet_metric_history_hourly, "cpu_utilization_pct", history_since, now)
+        f_mem_h = pool.submit(vm_client.fleet_metric_history_hourly, "memory_utilization_pct", history_since, now)
+        f_bw_h = pool.submit(vm_client.fleet_metric_history_hourly, "interface_utilization_pct", history_since, now)
+
+        cpu_sparks = f_cpu_sp.result()
+        mem_sparks = f_mem_sp.result()
+        bw_sparks = f_bw_sp.result()
+        cpu_hist = f_cpu_h.result()
+        mem_hist = f_mem_h.result()
+        bw_hist = f_bw_h.result()
+
     top_cpu_devices = [
         {
             "hostname": d.hostname,
             "ip_address": d.ip_address,
             "cpu": row.get("cpu_utilization_pct") or 0,
-            "cpu_history": _metric_sparkline(db, d.id, "cpu_utilization_pct"),
+            "cpu_history": cpu_sparks.get(d.id, []),
             "tenant_name": tenants_by_id.get(d.tenant_id),
         }
         for row, d in top_cpu
@@ -291,7 +331,7 @@ def _compute_summary(db: Session) -> dict:
             "hostname": d.hostname,
             "ip_address": d.ip_address,
             "memory": row.get("memory_utilization_pct") or 0,
-            "memory_history": _metric_sparkline(db, d.id, "memory_utilization_pct"),
+            "memory_history": mem_sparks.get(d.id, []),
             "tenant_name": tenants_by_id.get(d.tenant_id),
         }
         for row, d in top_memory
@@ -301,18 +341,11 @@ def _compute_summary(db: Session) -> dict:
             "hostname": d.hostname,
             "ip_address": d.ip_address,
             "bandwidth": row.get("interface_utilization_pct") or 0,
-            "bandwidth_history": _metric_sparkline(db, d.id, "interface_utilization_pct"),
+            "bandwidth_history": bw_sparks.get(d.id, []),
             "tenant_name": tenants_by_id.get(d.tenant_id),
         }
         for row, d in top_bandwidth
     ]
-
-    UPLINK_ROLE_PATTERNS = ["wan", "uplink", "edge", "core", "isp", "internet"]
-    uplink_tuples = [
-        (r, d) for r, d in metrics_with_device
-        if d.is_uplink or (d.device_role and any(pat in d.device_role.lower() for pat in UPLINK_ROLE_PATTERNS))
-    ]
-    uplink_tuples = sorted(uplink_tuples, key=lambda x: x[0].get("interface_utilization_pct") or 0, reverse=True)[:10]
 
     uplinks = []
     for row, d in uplink_tuples:
@@ -328,15 +361,9 @@ def _compute_summary(db: Session) -> dict:
             "throughput_bps": throughput_bps,
             "link_speed_bps": speed_bps or None,
             "errors": row.get("interface_errors"),
-            "history": _metric_sparkline(db, d.id, "interface_utilization_pct"),
+            "history": bw_sparks.get(d.id, []),
             "tenant_name": tenants_by_id.get(d.tenant_id),
         })
-
-    history_since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=24)
-    now = datetime.datetime.now(datetime.timezone.utc)
-    cpu_hist = vm_client.fleet_metric_history_hourly("cpu_utilization_pct", history_since, now)
-    mem_hist = vm_client.fleet_metric_history_hourly("memory_utilization_pct", history_since, now)
-    bw_hist = vm_client.fleet_metric_history_hourly("interface_utilization_pct", history_since, now)
 
     hist_by_ts = {}
     for entry in cpu_hist:
@@ -595,7 +622,7 @@ def _compute_summary(db: Session) -> dict:
             weighted_sum += 1.0
     fleet_health_weighted_pct = round((weighted_sum / devices_total) * 100, 1) if devices_total else 100.0
 
-    return {
+    summary = {
         "devices_online": devices_online,
         "offline_devices": offline_devices,
         "wireless_ap_total": wireless_ap_total,
@@ -636,6 +663,8 @@ def _compute_summary(db: Session) -> dict:
             "unknown": unknown_count,
         },
     }
+    redis_cache.set_dashboard_summary_cache(summary, ttl_seconds=10)
+    return summary
 
 
 @router.get("/preferences", response_model=DashboardPreferenceRead)

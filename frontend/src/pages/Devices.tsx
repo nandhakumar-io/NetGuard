@@ -112,14 +112,36 @@ const VENDOR_DOT_STYLES: Record<string, string> = {
   cisco: "bg-sky-500",
   juniper: "bg-emerald-500",
   arista: "bg-violet-500",
+  aruba: "bg-orange-500",
+  meraki: "bg-lime-500",
+  mist: "bg-teal-500",
+  fortinet: "bg-red-500",
+  paloalto: "bg-rose-500",
+  ubiquiti: "bg-blue-600",
   tplink: "bg-amber-500",
+  aws: "bg-amber-400",
   linux: "bg-slate-400",
+};
+
+const VENDOR_DISPLAY_LABELS: Record<string, string> = {
+  cisco: "Cisco",
+  juniper: "Juniper",
+  arista: "Arista",
+  aruba: "Aruba",
+  meraki: "Meraki",
+  mist: "Mist",
+  fortinet: "Fortinet",
+  paloalto: "Palo Alto",
+  ubiquiti: "Ubiquiti",
+  tplink: "TP-Link",
+  aws: "AWS",
+  linux: "Linux",
 };
 
 function VendorBadge({ vendor }: { vendor?: string | null }) {
   const key = (vendor || "").toLowerCase().trim();
   if (!key) return <span className="text-slate-400 dark:text-slate-500 text-xs italic">—</span>;
-  const label = key === "tplink" ? "TP-Link" : key.charAt(0).toUpperCase() + key.slice(1);
+  const label = VENDOR_DISPLAY_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1);
   return (
     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300">
       <span className={`w-1.5 h-1.5 rounded-full ${VENDOR_DOT_STYLES[key] || "bg-slate-400"}`} aria-hidden="true" />
@@ -158,7 +180,7 @@ function groupKeyLabel(d: Device, groupBy: "none" | "site" | "data_center" | "de
     case "device_type":
       return DEVICE_TYPE_STYLES[(d.device_type || "").toLowerCase()]?.label || "Unclassified";
     case "vendor":
-      return d.vendor ? d.vendor.charAt(0).toUpperCase() + d.vendor.slice(1) : "Unknown Vendor";
+      return d.vendor ? (VENDOR_DISPLAY_LABELS[d.vendor.toLowerCase()] || d.vendor.charAt(0).toUpperCase() + d.vendor.slice(1)) : "Unknown Vendor";
     default:
       return "";
   }
@@ -243,6 +265,13 @@ const emptyForm = {
   netconf_use_lock: true,
   supports_restconf: false,
   restconf_url: "",
+  supports_cloud_api: false,
+  supports_ssm: false,
+  cloud_provider: "",
+  cloud_region: "",
+  cloud_account_id: "",
+  cloud_resource_id: "",
+  api_endpoint: "",
 };
 
 const TAB_NAMES = [
@@ -2679,6 +2708,11 @@ export default function Devices() {
       snmp_port: form.snmp_port ? Number(form.snmp_port) : null,
       netconf_port: form.netconf_port ? Number(form.netconf_port) : null,
       rack_position: form.rack_position ? Number(form.rack_position) : null,
+      cloud_provider: form.cloud_provider || null,
+      cloud_region: form.cloud_region || null,
+      cloud_account_id: form.cloud_account_id || null,
+      cloud_resource_id: form.cloud_resource_id || null,
+      api_endpoint: form.api_endpoint || null,
     };
     try {
       if (editingDeviceId) {
@@ -2726,6 +2760,13 @@ export default function Devices() {
       netconf_use_lock: true,
       supports_restconf: !!d.supports_restconf,
       restconf_url: d.restconf_url || "",
+      supports_cloud_api: !!d.supports_cloud_api,
+      supports_ssm: !!d.supports_ssm,
+      cloud_provider: d.cloud_provider || "",
+      cloud_region: d.cloud_region || "",
+      cloud_account_id: d.cloud_account_id || "",
+      cloud_resource_id: d.cloud_resource_id || "",
+      api_endpoint: d.api_endpoint || "",
     });
     setShowForm(true);
     setExpandedDeviceId(null);
@@ -3115,11 +3156,11 @@ export default function Devices() {
               value={form.vendor}
               onChange={(e) => setForm({ ...form, vendor: e.target.value })}
             >
-              <option value="cisco">Cisco</option>
-              <option value="juniper">Juniper</option>
-              <option value="arista">Arista</option>
-              <option value="linux">Linux</option>
-              <option value="tplink">TP-Link</option>
+              {Object.entries(VENDOR_DISPLAY_LABELS).map(([val, lbl]) => (
+                <option key={val} value={val}>
+                  {lbl}
+                </option>
+              ))}
             </select>
             <select
               className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
@@ -3222,7 +3263,7 @@ export default function Devices() {
               placeholder="SSH Username"
               value={form.ssh_username}
               onChange={(e) => setForm({ ...form, ssh_username: e.target.value })}
-              required
+              required={!form.supports_cloud_api}
             />
             <div className="md:col-span-2">
               <input
@@ -3388,6 +3429,58 @@ export default function Devices() {
                   onChange={(e) => setForm({ ...form, restconf_url: e.target.value })}
                 />
               </div>
+            )}
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.supports_cloud_api}
+                onChange={(e) => setForm({ ...form, supports_cloud_api: e.target.checked })}
+              />
+              Enable Cloud API (AWS / Meraki / Mist)
+            </label>
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.supports_ssm}
+                onChange={(e) => setForm({ ...form, supports_ssm: e.target.checked })}
+              />
+              Enable AWS SSM
+            </label>
+            {(form.supports_cloud_api || form.supports_ssm) && (
+              <>
+                <input
+                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Cloud Provider (aws, meraki, mist)"
+                  value={form.cloud_provider}
+                  onChange={(e) => setForm({ ...form, cloud_provider: e.target.value })}
+                />
+                <input
+                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Cloud Region (e.g. us-east-1)"
+                  value={form.cloud_region}
+                  onChange={(e) => setForm({ ...form, cloud_region: e.target.value })}
+                />
+                <input
+                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Cloud Resource ID (vpc-..., i-...)"
+                  value={form.cloud_resource_id}
+                  onChange={(e) => setForm({ ...form, cloud_resource_id: e.target.value })}
+                />
+                <input
+                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Cloud Account ID"
+                  value={form.cloud_account_id}
+                  onChange={(e) => setForm({ ...form, cloud_account_id: e.target.value })}
+                />
+                <div className="md:col-span-2">
+                  <input
+                    className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                    placeholder="Cloud API Endpoint (optional)"
+                    value={form.api_endpoint}
+                    onChange={(e) => setForm({ ...form, api_endpoint: e.target.value })}
+                  />
+                </div>
+              </>
             )}
             <button
               type="submit"
@@ -3834,11 +3927,11 @@ export default function Devices() {
               onChange={(e) => setBulkVendorValue(e.target.value)}
               disabled={bulkBusy}
             >
-              <option value="cisco" className="text-navy">Cisco</option>
-              <option value="juniper" className="text-navy">Juniper</option>
-              <option value="arista" className="text-navy">Arista</option>
-              <option value="linux" className="text-navy">Linux</option>
-              <option value="tplink" className="text-navy">TP-Link</option>
+              {Object.entries(VENDOR_DISPLAY_LABELS).map(([val, lbl]) => (
+                <option key={val} value={val} className="text-navy">
+                  {lbl}
+                </option>
+              ))}
             </select>
             <button
               onClick={bulkTagVendor}

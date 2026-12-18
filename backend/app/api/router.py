@@ -11,6 +11,8 @@ from app.api import (
     backups,
     change_requests,
     chatops,
+    choke_points,
+    cloud,
     compliance_baselines,
     config_intents,
     config_management,
@@ -122,3 +124,5 @@ api_router.include_router(tenant_board.router)
 api_router.include_router(tenants.router)
 api_router.include_router(tenant_digest.router)
 api_router.include_router(wireless.router)
+api_router.include_router(cloud.router)
+api_router.include_router(choke_points.router)

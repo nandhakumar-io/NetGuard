@@ -643,19 +643,6 @@ def poll_device(db: Session, device: Device) -> dict:
     or was simply unreachable.
     """
     device.last_snmp_poll_at = datetime.datetime.now(datetime.timezone.utc)
-
-    if not device.supports_snmp or not device.snmp_version:
-        device.last_snmp_poll_error = "SNMP monitoring is not enabled for this device"
-        db.commit()
-        raise SnmpNotConfiguredError(f"Device '{device.hostname}' is not configured for SNMP polling")
-
-    try:
-        auth = _build_snmp_auth(device)
-    except credential_service.CredentialNotFoundError as exc:
-        device.last_snmp_poll_error = str(exc)
-        db.commit()
-        raise
-
     previous = vm_client.latest_device_metrics(device.id)
     interval_seconds = (
         (datetime.datetime.now(datetime.timezone.utc) - previous["polled_at"]).total_seconds()
@@ -663,32 +650,67 @@ def poll_device(db: Session, device: Device) -> dict:
         else 0.0
     )
 
-    from app.core.config import settings
+    if not device.supports_snmp and getattr(device, "cloud_provider", None) == "aws" and getattr(device, "cloud_resource_id", None):
+        from app.services import aws_service
 
-    metrics = snmp_service.poll_health(
-        device.ip_address,
-        auth,
-        timeout=settings.SNMP_TIMEOUT_SECONDS,
-        vendor=device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor),
-        stack_aware=bool(getattr(device, "snmp_stack_aware", False)),
-    )
-    metrics.interface_utilization_pct = _compute_interface_utilization(metrics, previous, interval_seconds)
+        aws_health = aws_service.poll_aws_device_health(device)
+        octets_total = None
+        if aws_health.get("in_octets") is not None or aws_health.get("out_octets") is not None:
+            octets_total = (aws_health.get("in_octets") or 0) + (aws_health.get("out_octets") or 0)
+        per_if = [
+            {
+                "if_index": str(idx + 1),
+                "if_descr": iface.get("name", f"if{idx + 1}"),
+                "status": "up" if iface.get("oper_status") == "up" else "down",
+                "octets_total": None,
+                "speed_bps": None,
+                "errors": None,
+            }
+            for idx, iface in enumerate(aws_health.get("interfaces", []))
+        ]
+        metrics = SnmpMetrics(
+            cpu_utilization_pct=aws_health.get("cpu_utilization_pct"),
+            interface_errors=aws_health.get("interface_errors"),
+            interface_octets_total=octets_total,
+            interface_count=len(per_if) or None,
+            reachable=bool(aws_health.get("reachable")),
+            uptime_seconds=1 if aws_health.get("reachable") else None,
+            per_interface=per_if,
+        )
+        score, color = snmp_service.compute_health_score(metrics)
+        device.last_snmp_poll_error = None if metrics.reachable else "AWS CloudWatch reports resource unavailable"
+    else:
+        if not device.supports_snmp or not device.snmp_version:
+            device.last_snmp_poll_error = "SNMP monitoring is not enabled for this device"
+            db.commit()
+            raise SnmpNotConfiguredError(f"Device '{device.hostname}' is not configured for SNMP polling")
 
-    score, color = snmp_service.compute_health_score(metrics)
+        try:
+            auth = _build_snmp_auth(device)
+        except credential_service.CredentialNotFoundError as exc:
+            device.last_snmp_poll_error = str(exc)
+            db.commit()
+            raise
 
-    if metrics.reachable:
-        _populate_link_metrics(db, device, auth, metrics)
+        from app.core.config import settings
 
-    # poll_health doesn't raise on an unreachable device -- it returns an
-    # all-None SnmpMetrics (sysUpTime is the one OID every SNMP agent
-    # answers, so its absence means nothing came back at all) and lets
-    # evaluate_thresholds() below turn that into an Alert. That's still a
-    # real, worth-surfacing failure for last_snmp_poll_error even though
-    # poll_device itself completes "successfully" (a metric sample is
-    # still written, just an empty one).
-    device.last_snmp_poll_error = (
-        None if metrics.uptime_seconds is not None else "Device did not respond to SNMP GET (sysUpTime)"
-    )
+        metrics = snmp_service.poll_health(
+            device.ip_address,
+            auth,
+            timeout=settings.SNMP_TIMEOUT_SECONDS,
+            vendor=device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor),
+            stack_aware=bool(getattr(device, "snmp_stack_aware", False)),
+        )
+        metrics.interface_utilization_pct = _compute_interface_utilization(metrics, previous, interval_seconds)
+
+        score, color = snmp_service.compute_health_score(metrics)
+
+        if metrics.reachable:
+            _populate_link_metrics(db, device, auth, metrics)
+
+        device.last_snmp_poll_error = (
+            None if metrics.uptime_seconds is not None else "Device did not respond to SNMP GET (sysUpTime)"
+        )
 
     # Keep Device.status in sync with reality the moment we have direct
     # evidence, rather than making the operator wait for the next
@@ -729,6 +751,28 @@ def poll_device(db: Session, device: Device) -> dict:
         "polled_at": now,
     }
     vm_client.write_device_poll(device.id, device.hostname, now, row)
+    if not device.supports_snmp and getattr(device, "cloud_provider", None) == "aws" and getattr(device, "cloud_resource_id", None):
+        tunnel_total = len(metrics.per_interface) if metrics.per_interface else 0
+        tunnel_up = sum(1 for iface in (metrics.per_interface or []) if iface.get("status") == "up")
+        vm_client.write_cloud_poll(
+            device.id,
+            device.hostname,
+            "aws",
+            now,
+            {
+                "in_octets": aws_health.get("in_octets"),
+                "out_octets": aws_health.get("out_octets"),
+                "tunnel_up_count": tunnel_up if tunnel_total else None,
+                "tunnel_total_count": tunnel_total or None,
+            },
+        )
+
+    try:
+        from app.services import redis_cache
+
+        redis_cache.invalidate_dashboard_summary_cache()
+    except Exception:  # noqa: BLE001
+        pass
 
     _raise_alerts(db, device, metrics)
     _check_device_restart(db, device, metrics, previous)

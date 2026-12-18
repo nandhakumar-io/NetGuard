@@ -41,6 +41,11 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 from alembic import op
+from migration_helpers import (
+    add_column_if_missing,
+    create_foreign_key_if_missing,
+    create_index_if_missing,
+)
 
 revision = "0118"
 down_revision = ("0077", "0117")
@@ -49,18 +54,18 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column(
+    add_column_if_missing(
         "jit_elevations",
         sa.Column("device_id", postgresql.UUID(as_uuid=True), nullable=True),
     )
-    op.add_column(
+    add_column_if_missing(
         "jit_elevations",
         sa.Column("scoped_operation", sa.String(), nullable=True),
     )
-    op.create_index(
+    create_index_if_missing(
         "ix_jit_elevations_device_id", "jit_elevations", ["device_id"]
     )
-    op.create_foreign_key(
+    create_foreign_key_if_missing(
         "fk_jit_elevations_device_id",
         "jit_elevations",
         "devices",

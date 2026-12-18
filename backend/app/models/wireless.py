@@ -79,6 +79,7 @@ class WirelessAP(Base):
     client_count = Column(Integer, nullable=True)  # bsnApNumOfUsers (all radios)
     band_2g_clients = Column(Integer, nullable=True)  # per-radio breakdown, best-effort
     band_5g_clients = Column(Integer, nullable=True)
+    band_6g_clients = Column(Integer, nullable=True)  # Wi-Fi 6E / Wi-Fi 7 (6 GHz)
 
     # Extra troubleshooting telemetry, all best-effort/nullable -- a
     # controller or firmware that doesn't expose one of these just leaves
@@ -89,12 +90,18 @@ class WirelessAP(Base):
     ap_serial_number = Column(String, nullable=True)     # bsnAPDot3MacAddress-adjacent bsnAPSerialNumber, for warranty/RMA lookups without a site visit
     channel_2g = Column(Integer, nullable=True)     # bsnAPIfPhyChannelNumber, 802.11b/g/n radio
     channel_5g = Column(Integer, nullable=True)     # bsnAPIfPhyChannelNumber, 802.11a/n/ac radio
+    channel_6g = Column(Integer, nullable=True)     # 6 GHz radio channel (Wi-Fi 6E / 7)
     tx_power_2g = Column(Integer, nullable=True)    # bsnAPIfPhyTxPowerLevel (controller power index, not dBm)
     tx_power_5g = Column(Integer, nullable=True)
+    tx_power_6g = Column(Integer, nullable=True)
     noise_2g = Column(Integer, nullable=True)       # bsnAPIfNoiseNow, dBm -- helps distinguish "no clients" from "RF is unusable here"
     noise_5g = Column(Integer, nullable=True)
+    noise_6g = Column(Integer, nullable=True)
     channel_util_2g = Column(Integer, nullable=True)  # bsnAPIfLoadChannelUtilization, percent
     channel_util_5g = Column(Integer, nullable=True)
+    channel_util_6g = Column(Integer, nullable=True)
+    rf_profile = Column(String, nullable=True)       # AP group / RF profile / Meraki/Mist site tag
+    external_id = Column(String, nullable=True)      # Cloud controller AP ID / UUID / Meraki serial
 
     # --- Standalone AP's own SNMP credentials (source="manual" only) ---
     # A manually-added standalone AP (Ruckus/TP-Link/MikroTik, no WLC)
@@ -123,7 +130,10 @@ class WirelessAP(Base):
         UniqueConstraint("controller_device_id", "ap_index", name="uq_wireless_ap_controller_index"),
     )
 
-    WIRELESS_AP_VENDORS = ["cisco", "aruba", "ruckus", "tplink", "ubiquiti", "mikrotik", "other"]
+    WIRELESS_AP_VENDORS = [
+        "cisco", "aruba", "ruckus", "tplink", "ubiquiti", "mikrotik",
+        "meraki", "mist", "unifi", "cambium", "fortinet", "other",
+    ]
 
     def oper_status_label(self) -> str:
         if self.source == "manual" and self.oper_status is None:

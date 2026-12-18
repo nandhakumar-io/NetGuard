@@ -47,6 +47,7 @@ from app.schemas.device import (
     BulkDeviceAction,
     BulkDeviceActionRequest,
     BulkDeviceActionResult,
+    CloudCredentialsUpdate,
     ConnectionDiagnosticStep,
     ConnectionTestAndFixResult,
     DeviceCreate,
@@ -1786,6 +1787,46 @@ def set_ssh_credentials(
         detail=", ".join(touched) if touched else "no-op",
     )
 
+    return DeviceRead.from_device(device)
+
+
+@router.post("/{device_id}/cloud-credentials", response_model=DeviceRead)
+def set_cloud_credentials(
+    device_id: uuid.UUID,
+    payload: CloudCredentialsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(INVENTORY_MANAGER_ROLES),
+):
+    """Store encrypted cloud/controller API credentials (Meraki, Mist, UniFi,
+    Aruba Central, or AWS resource metadata) on a Device without returning the
+    token on read."""
+    device = db.get(Device, device_id)
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    touched: list[str] = []
+    if payload.api_token is not None:
+        credential_service.set_api_token(device, payload.api_token)
+        device.supports_cloud_api = bool(payload.api_token) or device.supports_cloud_api
+        touched.append("api_token")
+    for field_name in ("api_endpoint", "cloud_provider", "cloud_region", "cloud_account_id", "cloud_resource_id"):
+        val = getattr(payload, field_name)
+        if val is not None:
+            setattr(device, field_name, val)
+            touched.append(field_name)
+
+    db.commit()
+    db.refresh(device)
+
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action="Cloud Credentials Updated",
+        result="Success",
+        device_hostname=device.hostname,
+        detail=", ".join(touched) if touched else "no-op",
+    )
     return DeviceRead.from_device(device)
 
 

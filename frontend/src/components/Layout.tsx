@@ -141,6 +141,14 @@ const groups: NavGroup[] = [
         icon: <svg {...iconProps}><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /><path d="M11 8v3l2 2" /></svg>,
       },
       {
+        to: "/wireless", label: "Wireless & APs",
+        icon: <svg {...iconProps}><path d="M12 20h.01M8.5 16.43a5 5 0 017 0M5 12.86a10 10 0 0114 0M1.5 9.29a15 15 0 0121 0" /></svg>,
+      },
+      {
+        to: "/cloud", label: "Cloud & AWS",
+        icon: <svg {...iconProps}><path d="M18 10h-1.26A8 8 0 109 20h9a5 5 0 000-10z" /></svg>,
+      },
+      {
         to: "/groups", label: "Groups",
         icon: <svg {...iconProps}><path d="M12 2l9 5-9 5-9-5 9-5z" /><path d="M3 12l9 5 9-5" /><path d="M3 17l9 5 9-5" /></svg>,
       },
@@ -161,6 +169,10 @@ const groups: NavGroup[] = [
       {
         to: "/topology", label: "Topology",
         icon: <svg {...iconProps}><circle cx="12" cy="5" r="2" /><circle cx="5" cy="19" r="2" /><circle cx="19" cy="19" r="2" /><path d="M12 7v6M12 13l-5.5 4M12 13l5.5 4" /></svg>,
+      },
+      {
+        to: "/choke-points", label: "Choke-Point Monitor",
+        icon: <svg {...iconProps}><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" /></svg>,
       },
       {
         to: "/path-trace", label: "Path Trace",
@@ -211,6 +223,10 @@ const groups: NavGroup[] = [
       {
         to: "/incidents", label: "Incidents",
         icon: <svg {...iconProps}><path d="M12 9v4M12 17h.01" /><path d="M10.3 3.9L1.8 18a1.5 1.5 0 001.3 2.3h17.8a1.5 1.5 0 001.3-2.3L13.7 3.9a1.5 1.5 0 00-2.6 0z" /></svg>,
+      },
+      {
+        to: "/war-room", label: "War Room",
+        icon: <svg {...iconProps}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="M12 8v4M12 16h.01" /></svg>,
       },
     ],
   },

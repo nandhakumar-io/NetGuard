@@ -352,9 +352,12 @@ def run_deployment_for_device(db: Session, cr: ChangeRequest, device_id: uuid.UU
         event_bus.publish_event("deployment_status_changed", deployment_id=str(deployment.id), status=deployment.status.value, device=device.hostname)
         return deployment
 
-    netmiko_type = DEVICE_TYPE_MAP.get(
-        device.vendor.value if hasattr(device.vendor, "value") else device.vendor, "cisco_ios"
-    )
+    from app.services.platform_drivers import resolve_platform_profile
+
+    _vendor_val = device.vendor.value if hasattr(device.vendor, "value") else device.vendor
+    netmiko_type = resolve_platform_profile(
+        _vendor_val, getattr(device, "platform", None), getattr(device, "model", None)
+    ).netmiko_device_type
 
     # --- Real credential retrieval (was: hardcoded empty password) ---
     # Resolved up front so a missing/misconfigured credential fails loudly

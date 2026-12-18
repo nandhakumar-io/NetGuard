@@ -96,6 +96,20 @@ def create_foreign_key_if_missing(fk_name: str, source_table: str, *args, **kw) 
     op.create_foreign_key(fk_name, source_table, *args, **kw)
 
 
+def unique_constraint_exists(table_name: str, constraint_name: str) -> bool:
+    if not table_exists(table_name):
+        return False
+    return constraint_name in {uc["name"] for uc in _inspector().get_unique_constraints(table_name)}
+
+
+def create_unique_constraint_if_missing(
+    constraint_name: str, table_name: str, columns, **kw
+) -> None:
+    if unique_constraint_exists(table_name, constraint_name):
+        return
+    op.create_unique_constraint(constraint_name, table_name, columns, **kw)
+
+
 def drop_column_if_exists(table_name: str, column_name: str) -> None:
     if not column_exists(table_name, column_name):
         return

@@ -52,6 +52,10 @@ const AuditorExport = lazy(() => import("./pages/AuditorExport"));
 const TenantBoard = lazy(() => import("./pages/TenantBoard"));
 const Tenants = lazy(() => import("./pages/Tenants"));
 const Reports = lazy(() => import("./pages/Reports"));
+const ChokePoints = lazy(() => import("./pages/ChokePoints"));
+const CloudDiscovery = lazy(() => import("./pages/CloudDiscovery"));
+const Wireless = lazy(() => import("./pages/Wireless"));
+const WarRoom = lazy(() => import("./pages/WarRoom"));
 
 function RouteFallback() {
   return (
@@ -92,6 +96,7 @@ export default function App() {
           <Route path="/config-search" element={withSuspense(<ConfigSearchPage />)} />
           <Route path="/templates" element={withSuspense(<TemplatesPage />)} />
           <Route path="/topology" element={withSuspense(<Topology />)} />
+          <Route path="/choke-points" element={withSuspense(<ChokePoints />)} />
           <Route path="/path-trace" element={withSuspense(<PathTracePage />)} />
           <Route path="/syslog" element={withSuspense(<SyslogViewer />)} />
           <Route path="/traffic-analysis" element={withSuspense(<TrafficAnalysis />)} />
@@ -104,6 +109,7 @@ export default function App() {
           <Route path="/maintenance-windows" element={withSuspense(<MaintenanceWindowsPage />)} />
           <Route path="/firmware-upgrades" element={withSuspense(<FirmwareUpgradesPage />)} />
           <Route path="/incidents" element={withSuspense(<Incidents />)} />
+          <Route path="/war-room" element={withSuspense(<WarRoom />)} />
           <Route path="/insights" element={withSuspense(<Insights />)} />
           <Route path="/rbac-audit" element={withSuspense(<RbacAudit />)} />
           <Route path="/jit-access" element={withSuspense(<JitAccess />)} />
@@ -116,6 +122,8 @@ export default function App() {
           <Route path="/users" element={withSuspense(<Users />)} />
           <Route path="/backups" element={withSuspense(<Backups />)} />
           <Route path="/discovery" element={withSuspense(<Discovery />)} />
+          <Route path="/cloud" element={withSuspense(<CloudDiscovery />)} />
+          <Route path="/wireless" element={withSuspense(<Wireless />)} />
           <Route path="/tenant-board" element={withSuspense(<TenantBoard />)} />
           <Route path="/tenants" element={withSuspense(<Tenants />)} />
           <Route path="/reports" element={withSuspense(<Reports />)} />

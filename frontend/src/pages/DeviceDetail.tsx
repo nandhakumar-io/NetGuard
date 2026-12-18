@@ -1,9 +1,56 @@
-import { useEffect, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useCallback, useEffect, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
+import { useAuth, isAdmin } from "../lib/auth";
 import { DeviceOverview, DeviceTimelineEvent } from "../lib/types";
 import { useToast, errorMessage } from "../lib/toast";
 import StatCard from "../components/StatCard";
+
+interface DeviceChokeSummary {
+  switch: {
+    choke_score: number;
+    severity: string;
+    is_spof: boolean;
+    downstream_impacted: number;
+    bottleneck_tags: string[];
+    recommended_actions: string[];
+  };
+  constrained_links: Array<{
+    if_descr: string;
+    utilization_pct: number | null;
+    choke_score: number;
+    bottleneck_tags: string[];
+  }>;
+}
+
+interface ConnectionDiagResult {
+  steps: Array<{ name: string; success: boolean; detail: string }>;
+  overall_success: boolean;
+  status_before: string;
+  status_after: string;
+  fix_applied: boolean;
+  fix_detail?: string | null;
+}
+
+interface FhrpPoeResult {
+  fhrp_groups: Array<{
+    protocol: string;
+    group_id: string;
+    if_index: string;
+    state: string;
+    virtual_ip?: string | null;
+  }>;
+  fhrp_issues: Array<{
+    protocol: string;
+    group_id: string;
+    issue: string;
+    detail: string;
+  }>;
+  poe: {
+    pses: Array<{ pse_index: string; consumption_mw: number; usage_threshold_percent?: number | null }>;
+    powered_port_count: number;
+  } | null;
+}
 
 // Health/alerts/drift/syslog/deployments used to live on four separate
 // pages, so triaging "why is this device unhealthy" meant tab-hopping
@@ -54,31 +101,85 @@ function timeAgo(iso: string): string {
 export default function DeviceDetail() {
   const { deviceId } = useParams<{ deviceId: string }>();
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const admin = isAdmin(user);
   const toast = useToast();
 
   const [overview, setOverview] = useState<DeviceOverview | null>(null);
+  const [choke, setChoke] = useState<DeviceChokeSummary | null>(null);
   const [hours, setHours] = useState(72);
   const [loading, setLoading] = useState(true);
   const [kindFilter, setKindFilter] = useState<DeviceTimelineEvent["kind"] | "all">("all");
 
-  useEffect(() => {
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagResult, setDiagResult] = useState<ConnectionDiagResult | null>(null);
+  const [pollBusy, setPollBusy] = useState(false);
+  const [fhrpBusy, setFhrpBusy] = useState(false);
+  const [fhrpResult, setFhrpResult] = useState<FhrpPoeResult | null>(null);
+
+  const loadOverview = useCallback(() => {
     if (!deviceId) return;
-    let cancelled = false;
     setLoading(true);
     api
       .get<DeviceOverview>(`/devices/${deviceId}/overview`, { params: { hours } })
-      .then((res) => {
-        if (!cancelled) setOverview(res.data);
-      })
+      .then((res) => setOverview(res.data))
       .catch((err) => toast.error(errorMessage(err, "Failed to load device overview")))
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceId, hours]);
+      .finally(() => setLoading(false));
+    api
+      .get<DeviceChokeSummary>(`/choke-points/devices/${deviceId}`, { params: { lookback_hours: Math.min(168, hours) } })
+      .then((res) => setChoke(res.data))
+      .catch(() => setChoke(null));
+  }, [deviceId, hours, toast]);
+
+  useEffect(() => {
+    loadOverview();
+  }, [loadOverview]);
+
+  const runTestAndFix = async () => {
+    if (!deviceId) return;
+    setDiagBusy(true);
+    try {
+      const res = await api.post<ConnectionDiagResult>(`/devices/${deviceId}/connection/test-and-fix`);
+      setDiagResult(res.data);
+      if (res.data.fix_applied) {
+        toast.success(`Status updated: ${res.data.status_before} → ${res.data.status_after}`);
+        loadOverview();
+      } else {
+        toast.info(`Diagnostics completed (${res.data.overall_success ? "healthy" : "issues found"}).`);
+      }
+    } catch (err) {
+      toast.error(errorMessage(err, "Connection diagnostic failed"));
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const runLivePoll = async () => {
+    if (!deviceId) return;
+    setPollBusy(true);
+    try {
+      await api.post(`/devices/${deviceId}/metrics/poll`);
+      toast.success("Live telemetry poll completed.");
+      loadOverview();
+    } catch (err) {
+      toast.error(errorMessage(err, "On-demand poll failed"));
+    } finally {
+      setPollBusy(false);
+    }
+  };
+
+  const runFhrpPoe = async () => {
+    if (!deviceId) return;
+    setFhrpBusy(true);
+    try {
+      const res = await api.get<FhrpPoeResult>(`/devices/${deviceId}/fhrp-poe`);
+      setFhrpResult(res.data);
+    } catch (err) {
+      toast.error(errorMessage(err, "FHRP/PoE check failed"));
+    } finally {
+      setFhrpBusy(false);
+    }
+  };
 
   if (loading && !overview) {
     return <div className="p-8 text-sm text-slate-400">Loading device overview…</div>;
@@ -131,12 +232,165 @@ export default function DeviceDetail() {
         </div>
       </div>
 
+      {/* Emergency Triage & Live Diagnostics Bar */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm space-y-3">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+            Emergency Triage & Live Diagnostics
+          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              onClick={runTestAndFix}
+              disabled={diagBusy}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-brandblue text-white hover:bg-navy disabled:opacity-50"
+            >
+              {diagBusy ? "Probing…" : "Test & Fix Connection"}
+            </button>
+            {admin && (
+              <>
+                <button
+                  onClick={runLivePoll}
+                  disabled={pollBusy}
+                  className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {pollBusy ? "Polling…" : "Poll Live Metrics"}
+                </button>
+                <button
+                  onClick={runFhrpPoe}
+                  disabled={fhrpBusy}
+                  className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {fhrpBusy ? "Checking…" : "Check FHRP / PoE"}
+                </button>
+              </>
+            )}
+            <Link
+              to={`/devices/config?device=${deviceId}`}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-orange-300 dark:border-orange-700 text-orange-700 dark:text-orange-300 bg-orange-50 dark:bg-orange-950/30 hover:bg-orange-100"
+            >
+              Config / Rollback
+            </Link>
+            <Link
+              to="/path-trace"
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Path Trace
+            </Link>
+          </div>
+        </div>
+
+        {diagResult && (
+          <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-2 text-xs">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className={`font-bold ${diagResult.overall_success ? "text-risklow" : "text-riskcrit"}`}>
+                {diagResult.overall_success ? "Reachable" : "Connection Issues Detected"}
+              </span>
+              <span className="font-mono text-slate-500">
+                Status: {diagResult.status_before} → {diagResult.status_after}
+              </span>
+              {diagResult.fix_detail && <span className="text-brandblue font-medium">{diagResult.fix_detail}</span>}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {diagResult.steps.map((s, idx) => (
+                <div key={idx} className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2">
+                  <span className={s.success ? "text-risklow font-bold" : "text-riskcrit font-bold"}>
+                    {s.success ? "✓" : "✕"} {s.name}
+                  </span>
+                  <p className="text-slate-500 dark:text-slate-400 mt-0.5">{s.detail}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {fhrpResult && (
+          <div className="border-t border-slate-100 dark:border-slate-800 pt-3 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div>
+              <p className="font-bold text-navy dark:text-white mb-1">
+                HSRP / VRRP / GLBP ({fhrpResult.fhrp_groups.length})
+              </p>
+              {fhrpResult.fhrp_issues.length > 0 && (
+                <div className="mb-2 space-y-1">
+                  {fhrpResult.fhrp_issues.map((iss, i) => (
+                    <p key={i} className="text-riskcrit font-semibold">
+                      ⚠ {iss.protocol.toUpperCase()} grp {iss.group_id}: {iss.detail}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {fhrpResult.fhrp_groups.length === 0 ? (
+                <p className="text-slate-400">No FHRP groups reported by SNMP.</p>
+              ) : (
+                <div className="space-y-1">
+                  {fhrpResult.fhrp_groups.map((g, i) => (
+                    <p key={i} className="font-mono text-slate-600 dark:text-slate-300">
+                      {g.protocol.toUpperCase()} #{g.group_id} (if {g.if_index}): <b>{g.state}</b>
+                      {g.virtual_ip ? ` · VIP ${g.virtual_ip}` : ""}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <p className="font-bold text-navy dark:text-white mb-1">PoE Power Budget</p>
+              {!fhrpResult.poe ? (
+                <p className="text-slate-400">No PoE PSE telemetry reported by SNMP.</p>
+              ) : (
+                <div className="space-y-1">
+                  <p className="text-slate-600 dark:text-slate-300">
+                    Powered ports: <b>{fhrpResult.poe.powered_port_count}</b>
+                  </p>
+                  {fhrpResult.poe.pses.map((pse) => (
+                    <p key={pse.pse_index} className="font-mono text-slate-600 dark:text-slate-300">
+                      PSE #{pse.pse_index}: {(pse.consumption_mw / 1000).toFixed(1)} W
+                      {pse.usage_threshold_percent != null ? ` (threshold ${pse.usage_threshold_percent}%)` : ""}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <StatCard label="Active Alerts" value={overview.active_alert_count} accent={overview.active_alert_count > 0 ? "red" : "green"} />
         <StatCard label={`Drift (${hours}h)`} value={overview.drift_count} accent={overview.drift_count > 0 ? "amber" : "green"} />
         <StatCard label={`Notable Syslog (${hours}h)`} value={overview.notable_syslog_count} accent={overview.notable_syslog_count > 0 ? "amber" : "green"} />
         <StatCard label={`Config Changes (${hours}h)`} value={overview.deployment_count} accent="blue" />
       </div>
+
+      {choke && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm flex items-start justify-between gap-4 flex-wrap">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-400">Choke-Point Profile</span>
+              <span className="font-mono text-xs font-bold text-navy dark:text-white">
+                Score {choke.switch.choke_score}/100 ({choke.switch.severity})
+              </span>
+              {choke.switch.is_spof && (
+                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-red-50 text-riskcrit border border-red-200 dark:bg-red-950/40 dark:border-red-800">
+                  SPOF · {choke.switch.downstream_impacted} downstream
+                </span>
+              )}
+            </div>
+            {choke.switch.bottleneck_tags.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {choke.switch.bottleneck_tags.map((t) => (
+                  <span key={t} className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
+                    {t}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-400">No active bottleneck tags detected on this device.</p>
+            )}
+          </div>
+          <Link to="/choke-points" className="text-xs font-semibold text-brandblue hover:underline shrink-0">
+            Choke-Point Monitor →
+          </Link>
+        </div>
+      )}
 
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex-wrap gap-3">

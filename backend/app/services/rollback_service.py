@@ -63,14 +63,12 @@ def list_snapshots(db: Session, device_id: uuid.UUID) -> list[ConfigSnapshot]:
 
 
 def _netmiko_type(device: Device) -> str:
-    # Imported lazily to avoid a circular import (pipeline_service doesn't
-    # depend on this module, but importing it at module load time here
-    # would still create an import-order footgun if that ever changes).
-    from app.services.pipeline_service import DEVICE_TYPE_MAP
+    from app.services.platform_drivers import resolve_platform_profile
 
-    return DEVICE_TYPE_MAP.get(
-        device.vendor.value if hasattr(device.vendor, "value") else device.vendor, "cisco_ios"
-    )
+    vendor_val = device.vendor.value if hasattr(device.vendor, "value") else device.vendor
+    return resolve_platform_profile(
+        vendor_val, getattr(device, "platform", None), getattr(device, "model", None)
+    ).netmiko_device_type
 
 
 async def _live_running_config(device: Device, requested_by: str) -> str | None:

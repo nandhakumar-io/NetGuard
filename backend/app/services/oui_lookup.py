@@ -133,6 +133,18 @@ KNOWN_OUIS: dict[str, str] = {
     "001A1E": "Aruba",
     "000F61": "HP",
     "00110A": "HP",
+
+    # Cloud-Managed Wireless & Modern Security Vendors
+    "00180A": "Cisco Meraki",
+    "E0CBBC": "Cisco Meraki",
+    "881544": "Cisco Meraki",
+    "5C5B35": "Juniper Mist",
+    "D420B0": "Juniper Mist",
+    "0418D6": "Ubiquiti",
+    "7483C2": "Ubiquiti",
+    "F09FC2": "Ubiquiti",
+    "001B17": "Palo Alto",
+    "B40C25": "Palo Alto",
 }
 
 

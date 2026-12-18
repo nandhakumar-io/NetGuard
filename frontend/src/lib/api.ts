@@ -1,6 +1,20 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from "axios";
 
-const baseURL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1").replace(/\/+$/, "");
+const baseURL = API_BASE_URL;
+
+/**
+ * Build an absolute ws:// or wss:// URL for an API WebSocket route (e.g. "/notifications/ws").
+ * Handles both relative VITE_API_BASE_URL values (like "/api/v1" behind an Nginx reverse proxy)
+ * and absolute URLs (like "http://localhost:8000/api/v1" or "https://api.example.com/api/v1").
+ */
+export function getWebSocketUrl(path: string): string {
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8000";
+  const resolved = new URL(API_BASE_URL, origin);
+  resolved.protocol = resolved.protocol === "https:" ? "wss:" : "ws:";
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${resolved.origin}${resolved.pathname.replace(/\/+$/, "")}${normalizedPath}`;
+}
 
 // The access token lives in memory only (module-level variable), never in
 // localStorage/sessionStorage -- either one is readable by any script that
