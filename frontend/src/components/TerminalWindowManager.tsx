@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Maximize2, Minimize2, Minus, Terminal as TerminalIcon, X } from "lucide-react";
 import { WebTerminal } from "./WebTerminal";
 import { useTerminalSessions } from "../lib/terminalSessions";
 
-const DEFAULT_SIZE = { width: 900, height: 560 };
-const MIN_SIZE = { width: 480, height: 320 };
+const DEFAULT_SIZE = { width: 920, height: 580 };
+const MIN_SIZE = { width: 520, height: 340 };
 
 function clampToViewport(pos: { x: number; y: number }, size: { width: number; height: number }) {
-  const maxX = Math.max(0, window.innerWidth - 80);
-  const maxY = Math.max(0, window.innerHeight - 40);
+  const maxX = Math.max(0, window.innerWidth - 100);
+  const maxY = Math.max(0, window.innerHeight - 44);
   return {
-    x: Math.min(Math.max(pos.x, -size.width + 120), maxX),
+    x: Math.min(Math.max(pos.x, -size.width + 140), maxX),
     y: Math.min(Math.max(pos.y, 0), maxY),
   };
 }
@@ -20,11 +21,12 @@ function clampToViewport(pos: { x: number; y: number }, size: { width: number; h
 export function TerminalWindowManager() {
   const { sessions, activeId, closeTerminal, setActive } = useTerminalSessions();
   const [pos, setPos] = useState(() => ({
-    x: Math.max(40, window.innerWidth - DEFAULT_SIZE.width - 60),
-    y: 90,
+    x: Math.max(40, window.innerWidth - DEFAULT_SIZE.width - 48),
+    y: 76,
   }));
   const [size, setSize] = useState(DEFAULT_SIZE);
   const [minimized, setMinimized] = useState(false);
+  const [maximized, setMaximized] = useState(false);
   const dragState = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const resizeState = useRef<{ startX: number; startY: number; origW: number; origH: number } | null>(null);
 
@@ -41,7 +43,7 @@ export function TerminalWindowManager() {
   }, [onDragMove]);
 
   const startDrag = (e: React.MouseEvent) => {
-    // Don't start a window drag from the tab bar's own controls.
+    if (maximized) return;
     if ((e.target as HTMLElement).closest("[data-no-drag]")) return;
     dragState.current = { startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y };
     window.addEventListener("mousemove", onDragMove);
@@ -64,27 +66,22 @@ export function TerminalWindowManager() {
   }, [onResizeMove]);
 
   const startResize = (e: React.MouseEvent) => {
+    if (maximized) return;
     e.stopPropagation();
     resizeState.current = { startX: e.clientX, startY: e.clientY, origW: size.width, origH: size.height };
     window.addEventListener("mousemove", onResizeMove);
     window.addEventListener("mouseup", onResizeEnd);
   };
 
-  // Keep the window on-screen if the browser is resized.
   useEffect(() => {
     const onResize = () => setPos((p) => clampToViewport(p, size));
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, [size]);
 
-  // Dragging the corner handle resizes this panel but isn't a browser
-  // window resize, so it wouldn't otherwise reach WebTerminal's own
-  // 'resize' listener (which is what tells its FitAddon to re-measure).
-  // Nudge the same listener so the active terminal re-fits to the new
-  // panel dimensions.
   useEffect(() => {
     window.dispatchEvent(new Event("resize"));
-  }, [size.width, size.height, minimized]);
+  }, [size.width, size.height, minimized, maximized]);
 
   useEffect(() => {
     return () => {
@@ -97,64 +94,124 @@ export function TerminalWindowManager() {
 
   if (sessions.length === 0) return null;
 
-  return (
-    <div
-      className="fixed z-[100] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl flex flex-col overflow-hidden select-none"
-      style={{
+  const boxStyle: React.CSSProperties = maximized
+    ? {
+        left: 16,
+        top: 16,
+        width: "calc(100vw - 32px)",
+        height: minimized ? "auto" : "calc(100vh - 32px)",
+      }
+    : {
         left: pos.x,
         top: pos.y,
         width: size.width,
         height: minimized ? "auto" : size.height,
-      }}
+      };
+
+  return (
+    <div
+      className="fixed z-[100] bg-[#0d1017] border border-slate-700/80 ring-1 ring-white/5 rounded-xl shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden select-none transition-[border-radius] duration-150"
+      style={boxStyle}
     >
-      {/* Title bar: drag handle + tab strip */}
+      {/* Title bar: brand badge + session tabs + window controls */}
       <div
         onMouseDown={startDrag}
-        className="flex items-stretch bg-slate-800 border-b border-slate-700 cursor-move"
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest("[data-no-drag]")) return;
+          setMinimized(false);
+          setMaximized((v) => !v);
+        }}
+        className={`flex items-stretch bg-[#141925] border-b border-slate-800 ${maximized ? "cursor-default" : "cursor-move"}`}
       >
-        <div className="flex items-end gap-1 px-2 pt-2 overflow-x-auto flex-1 min-w-0">
-          {sessions.map((s) => (
-            <div
-              key={s.id}
-              data-no-drag
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={() => setActive(s.id)}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-t-md text-xs font-mono cursor-pointer whitespace-nowrap ${
-                s.id === activeId
-                  ? "bg-slate-900 text-slate-100 border border-b-0 border-slate-700"
-                  : "bg-slate-800 text-slate-400 hover:text-slate-200 border border-b-0 border-transparent"
-              }`}
-              title={s.hostname}
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-              {s.hostname}
-              <button
-                data-no-drag
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTerminal(s.id);
-                }}
-                className="text-slate-500 hover:text-red-400 leading-none bg-transparent border-0 px-0.5"
-                aria-label={`Close terminal for ${s.hostname}`}
-              >
-                ×
-              </button>
-            </div>
-          ))}
+        <div className="flex items-center gap-2 pl-3 pr-2 py-2 border-r border-slate-800/80 shrink-0">
+          <div className="w-6 h-6 rounded-md bg-sky-500/15 border border-sky-400/30 text-sky-400 flex items-center justify-center">
+            <TerminalIcon className="w-3.5 h-3.5" />
+          </div>
+          <span className="text-[11px] font-bold tracking-wide text-slate-300 uppercase hidden sm:inline">
+            Shell
+          </span>
         </div>
-        <div className="flex items-center gap-1 px-2" data-no-drag onMouseDown={(e) => e.stopPropagation()}>
+
+        <div className="flex items-end gap-1 px-2 pt-1.5 overflow-x-auto flex-1 min-w-0">
+          {sessions.map((s) => {
+            const isActive = s.id === activeId;
+            return (
+              <div
+                key={s.id}
+                data-no-drag
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => {
+                  setActive(s.id);
+                  if (minimized) setMinimized(false);
+                }}
+                className={`group flex items-center gap-2 px-3 py-1.5 rounded-t-lg text-xs font-mono cursor-pointer whitespace-nowrap border border-b-0 transition-colors ${
+                  isActive
+                    ? "bg-[#181825] text-slate-100 border-slate-700/80 shadow-[inset_0_2px_0_#38bdf8]"
+                    : "bg-transparent text-slate-400 hover:text-slate-200 hover:bg-white/5 border-transparent"
+                }`}
+                title={s.hostname}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    isActive ? "bg-emerald-400 shadow-[0_0_6px_#34d399]" : "bg-slate-500"
+                  }`}
+                />
+                <span>{s.hostname}</span>
+                <button
+                  data-no-drag
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTerminal(s.id);
+                  }}
+                  className="text-slate-500 hover:text-rose-400 hover:bg-rose-500/15 rounded p-0.5 leading-none transition-colors"
+                  aria-label={`Close terminal for ${s.hostname}`}
+                  title="Close tab"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <div
+          className="flex items-center gap-1 px-2.5 shrink-0"
+          data-no-drag
+          onMouseDown={(e) => e.stopPropagation()}
+        >
           <button
+            type="button"
             onClick={() => setMinimized((m) => !m)}
-            className="text-slate-400 hover:text-white text-xs font-bold bg-transparent border-0 px-2 py-1"
-            title={minimized ? "Restore" : "Minimize"}
+            className="text-slate-400 hover:text-white hover:bg-white/10 rounded-md p-1.5 transition-colors"
+            title={minimized ? "Restore window" : "Minimize window"}
           >
-            {minimized ? "▢" : "—"}
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMinimized(false);
+              setMaximized((v) => !v);
+            }}
+            className="text-slate-400 hover:text-white hover:bg-white/10 rounded-md p-1.5 transition-colors"
+            title={maximized ? "Exit full view" : "Maximize terminal"}
+          >
+            {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => sessions.forEach((s) => closeTerminal(s.id))}
+            className="text-slate-400 hover:text-rose-400 hover:bg-rose-500/15 rounded-md p-1.5 transition-colors"
+            title="Close all terminal sessions"
+          >
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
       {!minimized && (
-        <div className="relative flex-grow overflow-hidden p-1">
+        <div className="relative flex-grow overflow-hidden">
           {sessions.map((s) => (
             <div
               key={s.id}
@@ -163,16 +220,17 @@ export function TerminalWindowManager() {
               <WebTerminal deviceId={s.deviceId} active={s.id === activeId} />
             </div>
           ))}
-          {/* Resize handle, bottom-right corner */}
-          <div
-            onMouseDown={startResize}
-            className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize"
-            title="Resize"
-          >
-            <svg viewBox="0 0 16 16" className="w-full h-full text-slate-600">
-              <path d="M14 2 L2 14 M14 8 L8 14 M14 14 L14 14" stroke="currentColor" strokeWidth="1.5" fill="none" />
-            </svg>
-          </div>
+          {!maximized && (
+            <div
+              onMouseDown={startResize}
+              className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize opacity-60 hover:opacity-100 transition-opacity"
+              title="Drag to resize"
+            >
+              <svg viewBox="0 0 16 16" className="w-full h-full text-slate-500">
+                <path d="M14 4 L4 14 M14 9 L9 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" fill="none" />
+              </svg>
+            </div>
+          )}
         </div>
       )}
     </div>

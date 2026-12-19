@@ -4,12 +4,12 @@
 .env.local
 .env.*
 !.env.example
+!.env.device-gateway.example
 !.env.production
 backend/.env
 frontend/.env
 node_modules/
 backend/logs/
-.env.example
 __pycache__/
 *.py[cod]
 

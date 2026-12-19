@@ -152,3 +152,30 @@ html.dark .noc-panel {
 .noc-live-dot {
   animation: noc-pulse-dot 2s ease-in-out infinite;
 }
+
+/* WebTerminal (xterm.js) container & custom scrollbars */
+.netguard-xterm .xterm {
+  height: 100%;
+  padding: 2px;
+}
+.netguard-xterm .xterm-viewport {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+.netguard-xterm .xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+}
+.netguard-xterm .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+.netguard-xterm .xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.26);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.netguard-xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
