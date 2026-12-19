@@ -20,7 +20,6 @@ from app.models.network_ops import MacAddressEntry
 from app.services.snmp_service import (
     SnmpAuthConfig,
     _discover_arp_table,
-    _mac_from_snmp_value,
     _walk,
     walk_switchport_vlans,
 )

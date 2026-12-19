@@ -1,7 +1,8 @@
+import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 SyslogProtocolLiteral = Literal["udp", "tcp"]
 SeverityLiteral = Literal["info", "warning", "critical"]
@@ -30,7 +31,9 @@ class SyslogDestinationUpdate(BaseModel):
 
 
 class SyslogDestinationRead(BaseModel):
-    id: str
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
     name: str
     host: str
     port: int

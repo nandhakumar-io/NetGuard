@@ -45,6 +45,7 @@ from app.services import (
     audit_service,
     change_validation_service,
     credential_service,
+    deployment_engine,
     device_job_service,
     event_bus,
     evidence_service,

@@ -498,6 +498,44 @@ def snmp_poll_task(self, device_id: str) -> str:
 
 
 @celery_app.task(
+    name="app.tasks.backfill_device_facts_task",
+    bind=True,
+    soft_time_limit=25,
+    time_limit=35,
+)
+def backfill_device_facts_task(self, device_id: str) -> str:
+    """Best-effort SSH/NETCONF facts lookup to populate blank model/serial/os_version."""
+    from app.core.config import settings
+    from app.core.database import SessionLocal
+    from app.models.device import Device
+    from app.schemas.device_job import DeviceOperation
+    from app.services import device_job_service
+
+    db = SessionLocal()
+    try:
+        device = db.get(Device, uuid.UUID(device_id))
+        if device is None:
+            return "device_missing"
+        if device.platform and device.model and device.serial_number and device.os_version:
+            return "already_complete"
+        if settings.DEVICE_GATEWAY_ENABLED:
+            device_job_service.submit_job_sync(
+                tenant_id=str(device.tenant_id),
+                device_id=str(device.id),
+                operation=DeviceOperation.GET_FACTS,
+                params={},
+                requested_by="system:facts-backfill",
+                timeout_seconds=15.0,
+            )
+            return "ok"
+        return "skipped"
+    except Exception:  # noqa: BLE001
+        return "failed"
+    finally:
+        db.close()
+
+
+@celery_app.task(
     name="app.tasks.reachability_task",
     bind=True,
     soft_time_limit=30,

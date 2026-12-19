@@ -311,9 +311,11 @@ def _status(db: Session, arg: str) -> ChatOpsResult:
     active_alerts = (
         db.query(Alert).filter(Alert.device_id == device.id, Alert.resolved.is_(False)).count()
     )
+    from app.services.drift_service import HAS_DRIFT_CHANGES
+
     open_drifts = (
         db.query(ConfigDrift)
-        .filter(ConfigDrift.device_id == device.id, ConfigDrift.status == DriftStatus.OPEN)
+        .filter(ConfigDrift.device_id == device.id, ConfigDrift.status == DriftStatus.OPEN, HAS_DRIFT_CHANGES)
         .count()
     )
 

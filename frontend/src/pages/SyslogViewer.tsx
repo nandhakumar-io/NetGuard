@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { SyslogMessage, SyslogSummary } from "../lib/types";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
-import { EmptyState } from "../components/EmptyState";
 import { downloadCsv, todayStamp, toCsv } from "../lib/csv";
+import RemoteSyslogServersPanel from "../components/RemoteSyslogServersPanel";
 
 // Numeric syslog severity (0=most severe) -> display config. Matches
 // app.models.syslog_message.SyslogSeverity's numeric values exactly, so
@@ -31,6 +32,14 @@ function timeAgo(dateStr: string): string {
 }
 
 export default function SyslogViewer() {
+  const { user } = useAuth();
+  const canManage = user?.role === "network_admin";
+  const [tab, setTab] = useState<"feed" | "servers">("feed");
+  const [serverCount, setServerCount] = useState<number | null>(null);
+  const [collectorHost, setCollectorHost] = useState(() => window.location.hostname || "<NETGUARD_IP>");
+  const [collectorPort, setCollectorPort] = useState("1514");
+  const [copiedVendor, setCopiedVendor] = useState<string | null>(null);
+
   const [messages, setMessages] = useState<SyslogMessage[]>([]);
   const [summary, setSummary] = useState<SyslogSummary | null>(null);
   const [categories, setCategories] = useState<string[]>([]);
@@ -78,6 +87,10 @@ export default function SyslogViewer() {
       .get<string[]>("/syslog/categories")
       .then((res) => setCategories(res.data))
       .catch(() => {});
+    api
+      .get<unknown[]>("/syslog/destinations")
+      .then((res) => setServerCount(res.data.length))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -95,21 +108,136 @@ export default function SyslogViewer() {
     ? Math.max(...summary.volume_by_hour.map((p) => p.count), 1)
     : 1;
 
+  const cleanHost = collectorHost.trim() || "<NETGUARD_IP>";
+  const cleanPort = collectorPort.trim() || "1514";
+  const cliSnippets = [
+    {
+      vendor: "Cisco IOS / IOS-XE",
+      commands: `logging host ${cleanHost} transport udp port ${cleanPort}\nlogging trap informational\nlogging source-interface Loopback0`,
+    },
+    {
+      vendor: "Cisco NX-OS",
+      commands: `logging server ${cleanHost} 6 port ${cleanPort}\nlogging source-interface mgmt0`,
+    },
+    {
+      vendor: "Juniper Junos",
+      commands: `set system syslog host ${cleanHost} port ${cleanPort}\nset system syslog host ${cleanHost} any info\ncommit`,
+    },
+  ];
+
+  const copySnippet = async (vendor: string, commands: string) => {
+    await navigator.clipboard.writeText(commands);
+    setCopiedVendor(vendor);
+    window.setTimeout(() => setCopiedVendor((cur) => (cur === vendor ? null : cur)), 1800);
+  };
+
   return (
     <div className="pb-16 max-w-7xl mx-auto flex flex-col gap-6 pt-2">
-      <div>
-        <h1 className="text-3xl font-bold text-navy dark:text-white">Syslog</h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 font-medium">
-          Collection &amp; correlation of raw device syslog -- auth failures, hardware faults, and ACL hits that
-          SNMP polling alone never surfaces.
-        </p>
+      <div className="flex items-start justify-between flex-wrap gap-4">
+        <div>
+          <h1 className="text-3xl font-bold text-navy dark:text-white">Syslog</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 font-medium">
+            Collection &amp; correlation of raw device syslog, plus remote syslog server forwarding configuration.
+          </p>
+        </div>
+
+        <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-1 shadow-sm">
+          <button
+            type="button"
+            onClick={() => setTab("feed")}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors ${
+              tab === "feed"
+                ? "bg-navy text-white"
+                : "text-slate-600 dark:text-slate-300 hover:text-navy dark:hover:text-white"
+            }`}
+          >
+            Live Syslog Feed
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("servers")}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors inline-flex items-center gap-1.5 ${
+              tab === "servers"
+                ? "bg-navy text-white"
+                : "text-slate-600 dark:text-slate-300 hover:text-navy dark:hover:text-white"
+            }`}
+          >
+            Remote Syslog Servers
+            {serverCount !== null && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                  tab === "servers"
+                    ? "bg-white/20 text-white"
+                    : "bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300"
+                }`}
+              >
+                {serverCount}
+              </span>
+            )}
+          </button>
+        </div>
       </div>
 
-      {error && (
-        <div className="bg-red-50 border border-red-200 text-riskcrit text-sm font-semibold rounded-lg px-4 py-3 shadow-sm">
-          {error}
+      {tab === "servers" ? (
+        <div className="flex flex-col gap-6">
+          <RemoteSyslogServersPanel canManage={canManage} onCountChange={setServerCount} />
+
+          <section className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-5">
+            <div className="flex items-start justify-between flex-wrap gap-3 mb-4">
+              <div>
+                <h2 className="text-base font-bold text-navy dark:text-white">
+                  Device-to-NetGuard Syslog Collector Setup
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Point managed switches and routers at NetGuard&apos;s inbound syslog collector (<span className="font-mono">UDP {cleanPort}</span>) or <span className="font-mono">POST /api/v1/syslog/ingest</span>.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  value={collectorHost}
+                  onChange={(e) => setCollectorHost(e.target.value)}
+                  placeholder="Collector IP / host"
+                  className="text-xs font-mono border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 rounded-md px-2.5 py-1.5 w-40"
+                />
+                <input
+                  value={collectorPort}
+                  onChange={(e) => setCollectorPort(e.target.value)}
+                  placeholder="1514"
+                  className="text-xs font-mono border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 rounded-md px-2.5 py-1.5 w-20"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {cliSnippets.map((item) => (
+                <div
+                  key={item.vendor}
+                  className="border border-slate-200 dark:border-slate-700 rounded-lg bg-slate-50 dark:bg-slate-900 overflow-hidden flex flex-col"
+                >
+                  <div className="flex items-center justify-between px-3 py-2 border-b border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/70">
+                    <span className="text-xs font-bold text-navy dark:text-white">{item.vendor}</span>
+                    <button
+                      type="button"
+                      onClick={() => copySnippet(item.vendor, item.commands)}
+                      className="text-[11px] font-bold text-brandblue hover:text-navy dark:text-sky-400"
+                    >
+                      {copiedVendor === item.vendor ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <pre className="p-3 text-[11px] font-mono text-slate-700 dark:text-slate-300 overflow-x-auto leading-relaxed">
+                    {item.commands}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          </section>
         </div>
-      )}
+      ) : (
+        <>
+          {error && (
+            <div className="bg-red-50 border border-red-200 text-riskcrit text-sm font-semibold rounded-lg px-4 py-3 shadow-sm">
+              {error}
+            </div>
+          )}
 
       {/* Summary strip */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
@@ -289,6 +417,8 @@ export default function SyslogViewer() {
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }

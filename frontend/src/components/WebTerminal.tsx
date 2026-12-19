@@ -4,6 +4,7 @@ import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
 import { api, getAccessToken, getWebSocketUrl } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import PasswordInput from './PasswordInput';
 
 interface WebTerminalProps {
   deviceId: string;
@@ -157,9 +158,8 @@ export const WebTerminal: React.FC<WebTerminalProps> = ({ deviceId, active = tru
         <form onSubmit={verifyPin} className="bg-slate-800 rounded-xl p-6 w-full max-w-xs space-y-3">
           <p className="text-sm text-slate-200 font-semibold">Enter your Security PIN to open a terminal.</p>
           {pinError && <p className="text-xs text-red-400">{pinError}</p>}
-          <input
+          <PasswordInput
             autoFocus
-            type="password"
             inputMode="numeric"
             maxLength={8}
             value={pinInput}

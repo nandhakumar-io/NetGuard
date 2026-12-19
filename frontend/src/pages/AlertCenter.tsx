@@ -7,6 +7,7 @@ import { Alert, AlertSummary, AlertRule, AlertRunbook, WebhookEndpoint, WebhookT
 import { useToast, errorMessage } from "../lib/toast";
 import { useConfirm } from "../lib/confirm";
 import SavedViews from "../components/SavedViews";
+import PasswordInput from "../components/PasswordInput";
 
 const SEVERITY_CONFIG = {
   critical: { color: "text-riskcrit", bg: "bg-riskcrit", bgLight: "bg-red-50", border: "border-riskcrit/20", icon: "🚨", label: "Critical" },
@@ -2248,9 +2249,8 @@ export default function AlertCenter() {
             {pinError && (
               <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{pinError}</p>
             )}
-            <input
+            <PasswordInput
               autoFocus
-              type="password"
               inputMode="numeric"
               value={pinInput}
               onChange={(e) => setPinInput(e.target.value)}

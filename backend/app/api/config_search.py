@@ -32,7 +32,168 @@ router = APIRouter(prefix="/config-search", tags=["configuration-search"])
 
 MAX_MATCHES_PER_DEVICE = 25
 MAX_QUERY_LENGTH = 200
+MAX_BLOCK_LINES = 300
 CONTEXT_CHARS = 0  # whole matched line is already the context; kept as a knob for later
+
+_XML_OPEN_RE = re.compile(r"^\s*<([A-Za-z_][\w:.-]*)(?:\s[^<>]*)?>\s*(?:<!--.*?-->\s*)?$")
+_XML_CLOSE_RE = re.compile(r"^\s*</([A-Za-z_][\w:.-]*)\s*>\s*$")
+
+
+def _xml_open_tag(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("<?", "<!", "</")) or stripped.endswith("/>"):
+        return None
+    m = _XML_OPEN_RE.match(line)
+    if not m:
+        return None
+    tag = m.group(1)
+    if f"</{tag}>" in stripped:
+        return None
+    return tag
+
+
+def _xml_close_tag(line: str) -> str | None:
+    m = _XML_CLOSE_RE.match(line)
+    return m.group(1) if m else None
+
+
+def _detect_xml_block(lines: list[str], idx: int, max_block_lines: int) -> tuple[int, int] | None:
+    total = len(lines)
+    open_tag = _xml_open_tag(lines[idx])
+    if open_tag:
+        depth = 0
+        limit = min(total, idx + max_block_lines)
+        for j in range(idx, limit):
+            if _xml_open_tag(lines[j]) == open_tag:
+                depth += 1
+            elif _xml_close_tag(lines[j]) == open_tag:
+                depth -= 1
+                if depth == 0:
+                    return (idx + 1, j + 1) if j > idx else None
+        return None
+
+    close_tag = _xml_close_tag(lines[idx])
+    if close_tag:
+        depth = 0
+        floor = max(-1, idx - max_block_lines)
+        for j in range(idx, floor, -1):
+            if _xml_close_tag(lines[j]) == close_tag:
+                depth += 1
+            elif _xml_open_tag(lines[j]) == close_tag:
+                depth -= 1
+                if depth == 0:
+                    return (j + 1, idx + 1) if idx > j else None
+        return None
+
+    # Line is inside an XML element (e.g. <community>public</community> inside <snmp>)
+    closed_counts: dict[str, int] = {}
+    floor = max(-1, idx - max_block_lines)
+    for j in range(idx - 1, floor, -1):
+        c_tag = _xml_close_tag(lines[j])
+        if c_tag:
+            closed_counts[c_tag] = closed_counts.get(c_tag, 0) + 1
+            continue
+        o_tag = _xml_open_tag(lines[j])
+        if o_tag:
+            if closed_counts.get(o_tag, 0) > 0:
+                closed_counts[o_tag] -= 1
+            else:
+                res = _detect_xml_block(lines, j, max_block_lines)
+                if res and res[0] <= idx + 1 <= res[1]:
+                    return res
+    return None
+
+
+def _detect_brace_block(lines: list[str], idx: int, max_block_lines: int) -> tuple[int, int] | None:
+    total = len(lines)
+    cur = lines[idx]
+    delta = cur.count("{") - cur.count("}")
+    if delta > 0:
+        depth = 0
+        limit = min(total, idx + max_block_lines)
+        for j in range(idx, limit):
+            depth += lines[j].count("{") - lines[j].count("}")
+            if depth <= 0:
+                return (idx + 1, j + 1) if j > idx else None
+        return None
+
+    if delta < 0:
+        depth = 0
+        floor = max(-1, idx - max_block_lines)
+        for j in range(idx, floor, -1):
+            depth += lines[j].count("}") - lines[j].count("{")
+            if depth <= 0:
+                return (j + 1, idx + 1) if idx > j else None
+        return None
+
+    # Check if inside an enclosing { ... } block
+    balance = 0
+    floor = max(-1, idx - max_block_lines)
+    for j in range(idx - 1, floor, -1):
+        balance += lines[j].count("{") - lines[j].count("}")
+        if balance > 0:
+            res = _detect_brace_block(lines, j, max_block_lines)
+            if res and res[0] <= idx + 1 <= res[1]:
+                return res
+    return None
+
+
+def _detect_indent_block(lines: list[str], idx: int, max_block_lines: int) -> tuple[int, int] | None:
+    total = len(lines)
+    raw = lines[idx]
+    stripped = raw.strip()
+    if not stripped or stripped == "!":
+        return None
+    indent = len(raw) - len(raw.lstrip(" \t"))
+
+    start = idx
+    if indent > 0:
+        found_parent = None
+        floor = max(-1, idx - max_block_lines)
+        for j in range(idx - 1, floor, -1):
+            s = lines[j].strip()
+            if not s or s == "!":
+                continue
+            j_indent = len(lines[j]) - len(lines[j].lstrip(" \t"))
+            if j_indent < indent:
+                found_parent = (j, j_indent)
+                break
+        if found_parent is None:
+            return None
+        start, parent_indent = found_parent
+    else:
+        parent_indent = indent
+
+    end = start
+    limit = min(total, start + max_block_lines)
+    for j in range(start + 1, limit):
+        s = lines[j].strip()
+        if not s:
+            continue
+        if s == "!":
+            break
+        j_indent = len(lines[j]) - len(lines[j].lstrip(" \t"))
+        if j_indent <= parent_indent:
+            break
+        end = j
+
+    if end > start:
+        return (start + 1, end + 1)
+    return None
+
+
+def _detect_block_range(lines: list[str], line_no: int, max_block_lines: int = MAX_BLOCK_LINES) -> tuple[int, int] | None:
+    """Return 1-indexed (start_line, end_line) for the enclosing XML, curly-brace,
+    or indented config block around `line_no`, or None if standalone / oversized.
+    """
+    idx = line_no - 1
+    if idx < 0 or idx >= len(lines):
+        return None
+    return (
+        _detect_xml_block(lines, idx, max_block_lines)
+        or _detect_brace_block(lines, idx, max_block_lines)
+        or _detect_indent_block(lines, idx, max_block_lines)
+    )
 
 
 class _DeviceMatch:
@@ -114,11 +275,18 @@ def search_configs(
             ip_address=device.ip_address,
             vendor=device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor),
         )
-        for line_no, line in enumerate(config_text.splitlines(), start=1):
+        lines = config_text.splitlines()
+        for line_no, line in enumerate(lines, start=1):
             if pattern.search(line):
                 device_match.total_match_count += 1
                 if len(device_match.matches) < MAX_MATCHES_PER_DEVICE:
-                    device_match.matches.append({"line_number": line_no, "text": line.strip()})
+                    block_range = _detect_block_range(lines, line_no)
+                    device_match.matches.append({
+                        "line_number": line_no,
+                        "text": line.strip(),
+                        "block_start": block_range[0] if block_range else None,
+                        "block_end": block_range[1] if block_range else None,
+                    })
 
         if device_match.matches:
             results.append(device_match)
@@ -141,4 +309,45 @@ def search_configs(
             }
             for r in results
         ],
+    }
+
+
+@router.get("/{device_id}/config")
+def get_searchable_device_config(
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    """Returns the decrypted lines of the device's most recent ConfigSnapshot
+    so Config Search can expand enclosing blocks or display the full config
+    with exact line-number alignment to search results.
+    """
+    device = db.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    snapshot = (
+        db.query(ConfigSnapshot)
+        .filter(ConfigSnapshot.device_id == device.id)
+        .order_by(ConfigSnapshot.created_at.desc())
+        .first()
+    )
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="No configuration snapshot on file for this device")
+
+    try:
+        config_text = snapshot_service.decrypt_config(snapshot.running_config_encrypted)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to decrypt configuration snapshot: {exc}")
+
+    lines = config_text.splitlines()
+    return {
+        "device_id": str(device.id),
+        "hostname": device.hostname,
+        "ip_address": device.ip_address,
+        "vendor": device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor),
+        "snapshot_id": str(snapshot.id),
+        "captured_at": snapshot.created_at.isoformat() if snapshot.created_at else None,
+        "total_lines": len(lines),
+        "lines": lines,
     }

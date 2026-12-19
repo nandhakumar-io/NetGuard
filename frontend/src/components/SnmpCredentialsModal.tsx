@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api } from "../lib/api";
 import { Device } from "../lib/types";
+import PasswordInput from "./PasswordInput";
 
 interface SnmpTestResult {
   success: boolean;
@@ -359,8 +360,7 @@ export default function SnmpCredentialsModal({
             {!isV3 ? (
               <div>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Community string</label>
-                <input
-                  type="password"
+                <PasswordInput
                   autoComplete="new-password"
                   className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
                   placeholder={localDevice.snmp_credentials_configured ? "•••••••• (leave blank to keep current)" : "e.g. public"}
@@ -375,8 +375,7 @@ export default function SnmpCredentialsModal({
                     <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
                       Auth passphrase ({localDevice.snmp_auth_protocol || "SHA"})
                     </label>
-                    <input
-                      type="password"
+                    <PasswordInput
                       autoComplete="new-password"
                       className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
                       placeholder={localDevice.snmp_credentials_configured ? "•••••••• (leave blank to keep current)" : "required"}
@@ -390,8 +389,7 @@ export default function SnmpCredentialsModal({
                     <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
                       Privacy passphrase ({localDevice.snmp_priv_protocol || "AES128"})
                     </label>
-                    <input
-                      type="password"
+                    <PasswordInput
                       autoComplete="new-password"
                       className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
                       placeholder={localDevice.snmp_credentials_configured ? "•••••••• (leave blank to keep current)" : "required"}

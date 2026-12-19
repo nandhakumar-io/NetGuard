@@ -74,6 +74,7 @@ celery_app.conf.update(
     task_routes={
         "app.tasks.snmp_poll_task": {"queue": "polling"},
         "app.tasks.reachability_task": {"queue": "polling"},
+        "app.tasks.backfill_device_facts_task": {"queue": "polling"},
         # Network Discovery / IPAM scanning: split off the continuous
         # "polling" queue into its own "discovery" queue, consumed by
         # its own `discovery` service (see docker-compose.yaml). These

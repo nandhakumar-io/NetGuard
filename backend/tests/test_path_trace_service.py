@@ -245,3 +245,21 @@ def test_run_trace_flow_fields_none_for_unmonitored_hop():
     # flow_service should NOT have been called because no device matched
     assert flow_called == [], "flow_service must not be called when hop has no matching device"
 
+
+def test_icmp_rtt_ms_falls_back_to_tcp_on_permission_error():
+    """Hardened containers with cap_drop: ALL raise PermissionError on ping;
+    _icmp_rtt_ms must catch it instead of crashing path trace and use _tcp_rtt_ms.
+    """
+    import unittest.mock as mock
+
+    with (
+        mock.patch.object(pts.subprocess, "run", side_effect=PermissionError(1, "Operation not permitted", "ping")),
+        mock.patch.object(pts, "_tcp_rtt_ms", return_value=(4.2, 0.0)) as mock_tcp,
+    ):
+        rtt_ms, loss_pct = pts._icmp_rtt_ms("172.16.101.182")
+
+    mock_tcp.assert_called_once()
+    assert rtt_ms == 4.2
+    assert loss_pct == 0.0
+
+

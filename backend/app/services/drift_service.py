@@ -35,6 +35,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
@@ -278,6 +279,7 @@ def detect_drift(
         (added or removed) and active_window is None and not _is_attributed(db, device)
     )
 
+    has_changes = bool(added or removed)
     drift = ConfigDrift(
         device_id=device.id,
         baseline=baseline,
@@ -290,7 +292,7 @@ def detect_drift(
         severity=severity,
         ai_summary=ai_summary,
         cli_diff="\n".join(drift_analysis.cli_diff) if drift_analysis.cli_diff else None,
-        status=DriftStatus.OPEN,
+        status=DriftStatus.OPEN if has_changes else DriftStatus.DISMISSED,
         maintenance_window_id=active_window.id if active_window else None,
         unattributed=unattributed,
     )
@@ -551,14 +553,20 @@ async def remediate_drift(db: Session, drift: ConfigDrift, device: Device, actor
     return cr
 
 
+HAS_DRIFT_CHANGES = or_(ConfigDrift.added_lines > 0, ConfigDrift.removed_lines > 0)
+
+
 def list_drifts(
     db: Session,
     device_id: uuid.UUID | None = None,
     status: DriftStatus | None = None,
     severity: DriftSeverity | None = None,
     limit: int = 100,
+    include_clean: bool = False,
 ) -> list[ConfigDrift]:
     query = db.query(ConfigDrift)
+    if not include_clean:
+        query = query.filter(HAS_DRIFT_CHANGES)
     if device_id is not None:
         query = query.filter(ConfigDrift.device_id == device_id)
     if status is not None:
@@ -720,7 +728,11 @@ def weekly_golden_config_drift(db: Session, days: int = 7) -> list[ConfigDrift]:
 
 def fleet_summary(db: Session) -> dict:
     """Powers the Drift Dashboard Widget: fleet-wide drift posture at a glance."""
-    open_drifts = db.query(ConfigDrift).filter(ConfigDrift.status == DriftStatus.OPEN).all()
+    open_drifts = (
+        db.query(ConfigDrift)
+        .filter(ConfigDrift.status == DriftStatus.OPEN, HAS_DRIFT_CHANGES)
+        .all()
+    )
     total_open = len(open_drifts)
     by_severity = {s.value: 0 for s in DriftSeverity}
     for d in open_drifts:
@@ -752,7 +764,7 @@ def drift_trend(db: Session, days: int = 90, bucket_days: int = 7) -> list[dict]
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     rows = (
         db.query(ConfigDrift.detected_at, ConfigDrift.severity, ConfigDrift.device_id)
-        .filter(ConfigDrift.detected_at >= since)
+        .filter(ConfigDrift.detected_at >= since, HAS_DRIFT_CHANGES)
         .all()
     )
 
@@ -815,7 +827,7 @@ def flapping_devices(db: Session, days: int = 30, min_events: int = 3) -> list[d
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     rows = (
         db.query(ConfigDrift)
-        .filter(ConfigDrift.detected_at >= since)
+        .filter(ConfigDrift.detected_at >= since, HAS_DRIFT_CHANGES)
         .order_by(ConfigDrift.detected_at.desc())
         .all()
     )

@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import get_current_user, require_roles
 from app.models.device import Device
-from app.models.syslog_destination import SyslogDestination
+from app.models.syslog_destination import SyslogDestination, SyslogProtocol
 from app.models.syslog_message import SyslogMessage, SyslogSeverity
 from app.models.user import UserRole
 from app.schemas.syslog import SyslogIngestRequest, SyslogMessageRead, SyslogSummary
@@ -151,7 +151,9 @@ def create_syslog_destination(
     db: Session = Depends(get_db),
     user=Depends(_admin_only),
 ):
-    dest = SyslogDestination(**body.model_dump(), created_by=getattr(user, "email", None))
+    payload = body.model_dump()
+    payload["protocol"] = SyslogProtocol(payload["protocol"])
+    dest = SyslogDestination(**payload, created_by=getattr(user, "email", None))
     db.add(dest)
     db.commit()
     db.refresh(dest)
@@ -169,6 +171,8 @@ def update_syslog_destination(
     if not dest:
         raise HTTPException(status_code=404, detail="Syslog destination not found")
     for field, value in body.model_dump(exclude_unset=True).items():
+        if field == "protocol" and value is not None:
+            value = SyslogProtocol(value)
         setattr(dest, field, value)
     db.commit()
     db.refresh(dest)

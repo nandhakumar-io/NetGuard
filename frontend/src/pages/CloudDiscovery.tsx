@@ -4,6 +4,7 @@ import { api } from "../lib/api";
 import { useAuth, isAdmin } from "../lib/auth";
 import { useToast, errorMessage } from "../lib/toast";
 import { Device } from "../lib/types";
+import PasswordInput from "../components/PasswordInput";
 
 interface CloudCapabilities {
   aws_sdk_installed: boolean;
@@ -448,8 +449,7 @@ export default function CloudDiscovery() {
           className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-5 shadow-sm space-y-3"
         >
           <h2 className="text-base font-semibold text-navy dark:text-white">Cisco Meraki Cloud Discovery</h2>
-          <input
-            type="password"
+          <PasswordInput
             required
             value={merakiToken}
             onChange={(e) => setMerakiToken(e.target.value)}
@@ -556,8 +556,7 @@ export default function CloudDiscovery() {
           className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-5 shadow-sm space-y-3"
         >
           <h2 className="text-base font-semibold text-navy dark:text-white">Juniper Mist Cloud Discovery</h2>
-          <input
-            type="password"
+          <PasswordInput
             required
             value={mistToken}
             onChange={(e) => setMistToken(e.target.value)}

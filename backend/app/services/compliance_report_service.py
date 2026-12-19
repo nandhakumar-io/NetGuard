@@ -76,9 +76,11 @@ def build_report(db: Session, window_days: int = 30) -> ComplianceReport:
             .order_by(ConfigDrift.detected_at.desc())
             .first()
         )
+        from app.services.drift_service import HAS_DRIFT_CHANGES
+
         open_drift_count = (
             db.query(func.count(ConfigDrift.id))
-            .filter(ConfigDrift.device_id == device.id, ConfigDrift.status == DriftStatus.OPEN)
+            .filter(ConfigDrift.device_id == device.id, ConfigDrift.status == DriftStatus.OPEN, HAS_DRIFT_CHANGES)
             .scalar()
             or 0
         )

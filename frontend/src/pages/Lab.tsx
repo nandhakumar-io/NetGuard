@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import PasswordInput from "../components/PasswordInput";
 import {
   GNS3BootstrapRequest,
   GNS3BootstrapResponse,
@@ -412,9 +413,8 @@ export default function Lab() {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-500 uppercase mb-1">SSH Password</label>
-                  <input
+                  <PasswordInput
                     required
-                    type="password"
                     className="border border-slate-300 rounded-lg px-3 py-2 text-sm w-full"
                     value={bootstrapForm.ssh_password}
                     onChange={(e) => setBootstrapForm((f) => ({ ...f, ssh_password: e.target.value }))}
@@ -425,8 +425,7 @@ export default function Lab() {
                 <label className="block text-xs font-semibold text-slate-500 uppercase mb-1">
                   Enable Password (optional)
                 </label>
-                <input
-                  type="password"
+                <PasswordInput
                   className="border border-slate-300 rounded-lg px-3 py-2 text-sm w-full"
                   value={bootstrapForm.enable_password || ""}
                   onChange={(e) => setBootstrapForm((f) => ({ ...f, enable_password: e.target.value }))}

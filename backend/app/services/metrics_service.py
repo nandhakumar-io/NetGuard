@@ -1044,10 +1044,12 @@ def unstable_devices(db: Session, hours: int = 24, limit: int = 10) -> list[dict
     ):
         interface_counts[device_id] = count
 
+    from app.services.drift_service import HAS_DRIFT_CHANGES
+
     drift_counts: dict[uuid.UUID, int] = {}
     for device_id, count in (
         db.query(ConfigDrift.device_id, func.count(ConfigDrift.id))
-        .filter(ConfigDrift.detected_at >= since)
+        .filter(ConfigDrift.detected_at >= since, HAS_DRIFT_CHANGES)
         .group_by(ConfigDrift.device_id)
         .all()
     ):

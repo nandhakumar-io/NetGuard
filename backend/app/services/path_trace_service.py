@@ -30,8 +30,10 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from sqlalchemy.orm import Session
 
@@ -42,6 +44,7 @@ from app.services import flow_service, reachability_service, topology_service
 _TRACE_TOOL_TIMEOUT_SECONDS = 15
 _MAX_HOPS = 30
 _MTR_CYCLES = 5
+_TCP_RTT_PORTS = (22, 443, 80, 53, 23)
 
 # A hop's RTT counts as "degraded" (rather than plain "ok") once it's this
 # slow, or if it lost part of its probe samples -- same rough threshold
@@ -72,13 +75,39 @@ def _resolve_target_ip(target_input: str) -> str | None:
         return None
 
 
+def _tcp_connect_rtt_ms(ip_address: str, port: int, timeout: float) -> float | None:
+    start = time.perf_counter()
+    try:
+        with socket.create_connection((ip_address, port), timeout=timeout):
+            return round((time.perf_counter() - start) * 1000.0, 2)
+    except OSError:
+        return None
+
+
+def _tcp_rtt_ms(ip_address: str, timeout: float = 1.0) -> tuple[float | None, float]:
+    """Best-effort unprivileged TCP-connect RTT probe when ICMP raw sockets
+    aren't permitted (e.g. hardened containers with cap_drop: ALL).
+    """
+    pool = ThreadPoolExecutor(max_workers=len(_TCP_RTT_PORTS), thread_name_prefix="trace-tcp-rtt")
+    try:
+        futures = [pool.submit(_tcp_connect_rtt_ms, ip_address, port, timeout) for port in _TCP_RTT_PORTS]
+        for fut in as_completed(futures):
+            try:
+                rtt = fut.result()
+                if rtt is not None:
+                    return rtt, 0.0
+            except Exception:  # noqa: BLE001
+                continue
+        return None, 100.0
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _icmp_rtt_ms(ip_address: str, timeout: float = 1.0, count: int = 2) -> tuple[float | None, float]:
     """Best-effort average RTT + packet loss % over `count` ICMP pings.
-    Returns (None, 100.0) if the `ping` binary is unavailable or every
-    probe was lost -- callers treat a None RTT as HopStatus.TIMEOUT,
-    exactly like a genuinely silent hop, since this app's runtime can't
-    tell "no ping binary" apart from "hop didn't answer" any more
-    precisely than that without raw sockets.
+    Falls back to a TCP-connect RTT sample if ICMP/raw sockets aren't
+    permitted in this runtime environment (e.g. PermissionError on ping);
+    returns (None, 100.0) if unreachable or timed out.
     """
     is_windows = platform.system().lower() == "windows"
     count_flag = "-n" if is_windows else "-c"
@@ -89,12 +118,20 @@ def _icmp_rtt_ms(ip_address: str, timeout: float = 1.0, count: int = 2) -> tuple
         result = subprocess.run(
             ["ping", count_flag, str(count), timeout_flag, timeout_value, ip_address],
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=timeout * count + 3,
             text=True,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
         return None, 100.0
+    except OSError:
+        return _tcp_rtt_ms(ip_address, timeout=timeout)
+
+    stderr_lower = (result.stderr or "").lower()
+    if result.returncode != 0 and any(
+        hint in stderr_lower for hint in ("operation not permitted", "permission denied", "socket", "cap_")
+    ):
+        return _tcp_rtt_ms(ip_address, timeout=timeout)
 
     output = result.stdout or ""
     loss_match = re.search(r"(\d+(?:\.\d+)?)%\s*(?:packet)?\s*loss", output)
@@ -352,7 +389,7 @@ def _l3_routing_trace(db: Session, source_device: Device, target_ip: str, device
     leaving managed L3 hops."""
     if not getattr(source_device, "supports_snmp", False):
         return None
-    from app.services import snmp_service
+    from app.services import metrics_service, snmp_service
     from app.services.wireless_service import build_snmp_auth
 
     hops: list[dict] = []
@@ -374,7 +411,12 @@ def _l3_routing_trace(db: Session, source_device: Device, target_ip: str, device
         if current.ip_address == target_ip:
             return hops
 
-        auth = build_snmp_auth(db, current)
+        auth = None
+        if getattr(current, "supports_snmp", False):
+            try:
+                auth = metrics_service.build_snmp_auth(current)
+            except Exception:  # noqa: BLE001
+                auth = build_snmp_auth(db, current)
         if auth is None:
             break
         try:

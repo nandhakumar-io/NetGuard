@@ -92,9 +92,11 @@ def build_device_timeline(db: Session, device_id: uuid.UUID, hours: int = 72, li
                 }
             )
 
+    from app.services.drift_service import HAS_DRIFT_CHANGES
+
     drifts = (
         db.query(ConfigDrift)
-        .filter(ConfigDrift.device_id == device_id, ConfigDrift.detected_at >= since)
+        .filter(ConfigDrift.device_id == device_id, ConfigDrift.detected_at >= since, HAS_DRIFT_CHANGES)
         .order_by(desc(ConfigDrift.detected_at))
         .all()
     )
@@ -168,6 +170,8 @@ def build_device_overview(db: Session, device: Device, hours: int = 72) -> dict:
     """Everything the unified device panel needs in one call: identity,
     live health, recent counts per source, and the merged timeline.
     """
+    from app.services.drift_service import HAS_DRIFT_CHANGES
+
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
 
     health = metrics_service.device_health(db, device)
@@ -180,7 +184,7 @@ def build_device_overview(db: Session, device: Device, hours: int = 72) -> dict:
     )
     drift_count = (
         db.query(ConfigDrift)
-        .filter(ConfigDrift.device_id == device.id, ConfigDrift.detected_at >= since)
+        .filter(ConfigDrift.device_id == device.id, ConfigDrift.detected_at >= since, HAS_DRIFT_CHANGES)
         .count()
     )
     notable_syslog_count = (

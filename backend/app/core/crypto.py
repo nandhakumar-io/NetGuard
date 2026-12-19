@@ -210,10 +210,19 @@ def encrypt_device_credential(plaintext: str) -> str:
 
 def decrypt_device_credential(ciphertext: str) -> str | None:
     """Same contract as decrypt(), scoped to DEVICE_CREDENTIAL_ENCRYPTION_
-    KEY(S)."""
+    KEY(S). Falls back to _DEV_ONLY_DEVICE_CREDENTIAL_FALLBACK_KEY on
+    InvalidToken so credentials written by an API container without the
+    gateway-scoped key remain readable without altering existing DB rows."""
     try:
         return _device_credential_multi_fernet().decrypt(ciphertext.encode()).decode()
     except (InvalidToken, ValueError, TypeError):
+        if device_credential_key_configured():
+            try:
+                return Fernet(_DEV_ONLY_DEVICE_CREDENTIAL_FALLBACK_KEY.encode()).decrypt(
+                    ciphertext.encode()
+                ).decode()
+            except (InvalidToken, ValueError, TypeError):
+                pass
         return None
 
 

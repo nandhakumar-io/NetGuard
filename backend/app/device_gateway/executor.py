@@ -32,6 +32,32 @@ def _acquire_device_exec_lock(lock_name: str, wait_seconds: float = 8.0) -> bool
         time.sleep(0.25)
 
 
+def _backfill_blank_identity(
+    db: Session,
+    device: Device,
+    *,
+    platform: str | None = None,
+    model: str | None = None,
+    serial_number: str | None = None,
+    os_version: str | None = None,
+) -> None:
+    changed = False
+    if not device.platform and platform:
+        device.platform = str(platform)
+        changed = True
+    if not device.model and model:
+        device.model = str(model)
+        changed = True
+    if not device.serial_number and serial_number:
+        device.serial_number = str(serial_number)
+        changed = True
+    if not device.os_version and os_version:
+        device.os_version = str(os_version)
+        changed = True
+    if changed:
+        db.commit()
+
+
 def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResult:
     from datetime import datetime, timezone
 
@@ -40,10 +66,29 @@ def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResu
         # RESTCONF) at all -- it's app.services.metrics_service.poll_device.
         import json
 
-        from app.services import credential_service, metrics_service
+        from app.services import credential_service, metrics_service, snmp_service
 
         try:
             sample = metrics_service.poll_device(db, device)
+            if not (device.platform and device.model and device.serial_number and device.os_version):
+                try:
+                    auth = metrics_service.build_snmp_auth(device)
+                    ident = snmp_service.detect_device_identity(
+                        device.ip_address,
+                        auth,
+                        timeout=3.0,
+                        vendor=device.vendor.value if device.vendor else None,
+                    )
+                    _backfill_blank_identity(
+                        db,
+                        device,
+                        platform=ident.get("detected_platform"),
+                        model=ident.get("detected_model"),
+                        serial_number=ident.get("detected_serial_number"),
+                        os_version=ident.get("detected_os_version"),
+                    )
+                except Exception:  # noqa: BLE001 - best-effort backfill must never fail poll
+                    logger.debug("device_gateway: identity backfill skipped on %s", device.hostname, exc_info=True)
             return DeviceJobResult(
                 job_id=job.job_id,
                 success=True,
@@ -98,6 +143,21 @@ def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResu
             result = pm.reboot() if hasattr(pm, "reboot") else None
         elif job.operation == DeviceOperation.GET_FACTS:
             result = pm.get_facts()
+            if result is not None and result.success and result.output:
+                try:
+                    import json
+
+                    facts = json.loads(result.output)
+                    if isinstance(facts, dict):
+                        _backfill_blank_identity(
+                            db,
+                            device,
+                            model=facts.get("model"),
+                            serial_number=facts.get("serial_number"),
+                            os_version=facts.get("os_version"),
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
         elif job.operation == DeviceOperation.GET_BGP_NEIGHBORS:
             result = pm.get_bgp_neighbors()
         elif job.operation == DeviceOperation.GET_OSPF_NEIGHBORS:

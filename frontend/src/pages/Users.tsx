@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import PasswordInput from "../components/PasswordInput";
 
 interface AdminUser {
   id: string;
@@ -874,7 +875,7 @@ function NewUserModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
           </div>
           <div>
             <label className="text-xs font-bold text-slate-500 block mb-1">Temporary Password</label>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm" />
+            <PasswordInput value={password} onChange={(e) => setPassword(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm" />
           </div>
           <div>
             <label className="text-xs font-bold text-slate-500 block mb-1">Role</label>

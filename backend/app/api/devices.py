@@ -1998,6 +1998,14 @@ def set_ssh_credentials(
     db.commit()
     db.refresh(device)
 
+    if not (device.platform and device.model and device.serial_number and device.os_version):
+        try:
+            from app.tasks import backfill_device_facts_task
+
+            backfill_device_facts_task.delay(str(device.id))
+        except Exception:  # noqa: BLE001
+            pass
+
     audit_service.record_event(
         db, actor=current_user.email, tenant_id=current_user.tenant_id, action="SSH Credentials Updated", result="Success",
         device_hostname=device.hostname,

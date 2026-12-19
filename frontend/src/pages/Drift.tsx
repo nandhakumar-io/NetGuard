@@ -725,6 +725,12 @@ export default function DriftPage() {
                 </div>
               </div>
 
+              {detail.added_lines === 0 && detail.removed_lines === 0 && (
+                <div className="rounded-lg bg-green-50 border border-green-200 px-3 py-2 text-xs text-risklow font-semibold">
+                  Configuration matches baseline — no drift detected (+0/-0 lines).
+                </div>
+              )}
+
               <div className="grid grid-cols-3 gap-3 text-center">
                 <div className="bg-slate-50 rounded-lg p-2">
                   <p className="text-lg font-bold text-navy">{detail.compliance_score}</p>

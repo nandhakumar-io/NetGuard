@@ -1629,6 +1629,60 @@ def _detect_os_version_from_sysdescr(sys_descr: str | None) -> str | None:
     return None
 
 
+def detect_device_identity(
+    ip_address: str, auth: "SnmpAuthConfig", timeout: float = 3.0, vendor: str | None = None
+) -> dict[str, str | None]:
+    """Lightweight SNMP identity detection (sysDescr + chassis model/serial only).
+
+    Skips heavy ARP/routing/LLDP/CDP table walks so routine SNMP_POLL jobs can
+    safely backfill blank Device.platform/model/serial_number/os_version fields.
+    """
+    is_juniper = (vendor or "").lower() == "juniper"
+    with ThreadPoolExecutor(max_workers=4 if is_juniper else 2, thread_name_prefix="snmp-ident") as pool:
+        f_sysdescr = pool.submit(_get_via_pysnmp, ip_address, auth, OIDS["sysDescr"], timeout)
+        f_inv = pool.submit(_discover_physical_inventory, ip_address, auth, timeout)
+        f_jnx_descr = (
+            pool.submit(_get_via_pysnmp, ip_address, auth, JUNIPER_BOX_OIDS["jnxBoxDescr"], timeout)
+            if is_juniper
+            else None
+        )
+        f_jnx_serial = (
+            pool.submit(_get_via_pysnmp, ip_address, auth, JUNIPER_BOX_OIDS["jnxBoxSerialNo"], timeout)
+            if is_juniper
+            else None
+        )
+
+        def _safe(fut):
+            if fut is None:
+                return None
+            try:
+                return fut.result()
+            except Exception:  # noqa: BLE001
+                return None
+
+        sys_descr = _safe(f_sysdescr)
+        inventory = _safe(f_inv) or []
+        box_descr = _safe(f_jnx_descr)
+        box_serial = _safe(f_jnx_serial)
+
+    detected_model, detected_serial_number = _detect_chassis_summary(inventory)
+    detected_platform = _detect_platform_from_sysdescr(sys_descr)
+    detected_os_version = _detect_os_version_from_sysdescr(sys_descr)
+
+    if is_juniper:
+        detected_model = detected_model or box_descr
+        detected_serial_number = detected_serial_number or box_serial
+        if not detected_platform and box_descr:
+            detected_platform = "Junos"
+
+    return {
+        "detected_platform": detected_platform,
+        "detected_model": detected_model,
+        "detected_serial_number": detected_serial_number,
+        "detected_os_version": detected_os_version,
+    }
+
+
 def discover_inventory(
     ip_address: str, auth: "SnmpAuthConfig", timeout: float = 5.0, vendor: str | None = None
 ) -> dict:

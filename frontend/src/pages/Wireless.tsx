@@ -12,6 +12,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
+import PasswordInput from "../components/PasswordInput";
 
 interface WirelessController {
   device_id: string;
@@ -1036,8 +1037,7 @@ export default function WirelessPage({ initialShowForm = false }: { initialShowF
               {snmpForm.snmp_version !== "v3" ? (
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">Community string</label>
-                  <input
-                    type="password"
+                  <PasswordInput
                     value={snmpForm.snmp_community}
                     onChange={(e) => setSnmpForm({ ...snmpForm, snmp_community: e.target.value })}
                     placeholder="e.g. public"
@@ -1069,8 +1069,7 @@ export default function WirelessPage({ initialShowForm = false }: { initialShowF
                   {snmpForm.snmp_security_level !== "noAuthNoPriv" && (
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">Auth key</label>
-                      <input
-                        type="password"
+                      <PasswordInput
                         value={snmpForm.snmp_auth_key}
                         onChange={(e) => setSnmpForm({ ...snmpForm, snmp_auth_key: e.target.value })}
                         className="w-full rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-2 py-1.5"
@@ -1080,8 +1079,7 @@ export default function WirelessPage({ initialShowForm = false }: { initialShowF
                   {snmpForm.snmp_security_level === "authPriv" && (
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">Priv key</label>
-                      <input
-                        type="password"
+                      <PasswordInput
                         value={snmpForm.snmp_priv_key}
                         onChange={(e) => setSnmpForm({ ...snmpForm, snmp_priv_key: e.target.value })}
                         className="w-full rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-2 py-1.5"

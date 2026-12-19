@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api } from "../lib/api";
+import PasswordInput from "./PasswordInput";
 
 interface BulkDeviceActionResult {
   action: string;
@@ -107,8 +108,7 @@ export default function BulkRotateCredentialsModal({
                 value={sshUsername}
                 onChange={(e) => setSshUsername(e.target.value)}
               />
-              <input
-                type="password"
+              <PasswordInput
                 autoComplete="new-password"
                 className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
                 placeholder="New password (leave blank to keep current)"
@@ -119,24 +119,21 @@ export default function BulkRotateCredentialsModal({
 
             <div className="space-y-2">
               <p className="text-[11px] font-bold uppercase tracking-wide text-slate-400">SNMP</p>
-              <input
-                type="password"
+              <PasswordInput
                 autoComplete="off"
                 className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
                 placeholder="v1/v2c community string"
                 value={snmpCommunity}
                 onChange={(e) => setSnmpCommunity(e.target.value)}
               />
-              <input
-                type="password"
+              <PasswordInput
                 autoComplete="off"
                 className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
                 placeholder="v3 auth passphrase"
                 value={snmpV3Auth}
                 onChange={(e) => setSnmpV3Auth(e.target.value)}
               />
-              <input
-                type="password"
+              <PasswordInput
                 autoComplete="off"
                 className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
                 placeholder="v3 privacy passphrase"

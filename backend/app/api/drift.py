@@ -88,7 +88,11 @@ def get_compliance_rollup(
     drift_rows = (
         db.query(Device.tenant_id, ConfigDrift.device_id, ConfigDrift.compliance_score)
         .join(Device, Device.id == ConfigDrift.device_id)
-        .filter(ConfigDrift.status == DriftStatus.OPEN, Device.tenant_id.in_(tenant_ids))
+        .filter(
+            ConfigDrift.status == DriftStatus.OPEN,
+            drift_service.HAS_DRIFT_CHANGES,
+            Device.tenant_id.in_(tenant_ids),
+        )
         .all()
     )
     devices_out_by_tenant: dict[uuid.UUID, set[uuid.UUID]] = {}

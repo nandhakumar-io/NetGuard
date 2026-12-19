@@ -24,6 +24,11 @@ def record_event(
     filters reads by it. A row written with tenant_id=None is visible
     fleet-wide, same "NULL = global" convention as AlertRule/WebhookEndpoint.
     """
+    if isinstance(tenant_id, str) and tenant_id.strip().lower() in ("", "none"):
+        tenant_id = None
+    if isinstance(change_request_id, str) and change_request_id.strip().lower() in ("", "none"):
+        change_request_id = None
+
     entry = AuditLog(
         actor=actor,
         action=action,

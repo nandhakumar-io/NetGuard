@@ -40,6 +40,7 @@ import SnmpCredentialsModal from "../components/SnmpCredentialsModal";
 import SshCredentialsModal from "../components/SshCredentialsModal";
 import BulkRotateCredentialsModal from "../components/BulkRotateCredentialModal";
 import { ImpactClassificationBadge, ImpactClassification } from "../components/ImpactClassificationBadge";
+import { VENDOR_CATALOG, getEffectiveCapabilities } from "../lib/deviceCatalog";
 
 const HEALTH_COLOR_STYLES: Record<string, { dot: string; text: string; bg: string }> = {
   green: { dot: "bg-risklow", text: "text-risklow", bg: "bg-green-50 dark:bg-green-950/40 border-green-200 dark:border-green-800" },
@@ -243,7 +244,11 @@ const emptyForm = {
   hostname: "",
   ip_address: "",
   vendor: "cisco",
-  device_type: "",
+  device_type: "switch",
+  model: "Catalyst 9300",
+  platform: "IOS-XE",
+  os_version: "",
+  serial_number: "",
   site: "",
   device_role: "",
   data_center: "",
@@ -251,7 +256,7 @@ const emptyForm = {
   rack_position: "",
   ssh_username: "",
   ssh_credential_ref: "",
-  supports_snmp: false,
+  supports_snmp: true,
   snmp_stack_aware: false,
   snmp_version: "v2c",
   snmp_port: "161",
@@ -260,7 +265,7 @@ const emptyForm = {
   snmp_security_level: "authPriv",
   snmp_auth_protocol: "SHA",
   snmp_priv_protocol: "AES128",
-  supports_netconf: false,
+  supports_netconf: true,
   netconf_port: "830",
   netconf_use_lock: true,
   supports_restconf: false,
@@ -581,13 +586,53 @@ function DeviceInlineDetails({
       .finally(() => setDiscoveryLoading(false));
   };
 
+  const refreshTimersRef = useRef<number[]>([]);
+
+  const clearRefreshTimers = () => {
+    refreshTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    refreshTimersRef.current = [];
+  };
+
+  useEffect(() => {
+    return () => {
+      clearRefreshTimers();
+    };
+  }, [device.id]);
+
+  const refreshDeviceRecord = async () => {
+    try {
+      const res = await api.get<Device>(`/devices/${device.id}`);
+      onDeviceUpdated(res.data);
+      return res.data;
+    } catch {
+      return null;
+    }
+  };
+
+  const scheduleIdentityRefresh = () => {
+    clearRefreshTimers();
+    const delays = [1500, 4000, 8000];
+    delays.forEach((delay) => {
+      const timerId = window.setTimeout(async () => {
+        const latest = await refreshDeviceRecord();
+        if (latest && latest.platform && latest.model && latest.serial_number && latest.os_version) {
+          clearRefreshTimers();
+        }
+      }, delay);
+      refreshTimersRef.current.push(timerId);
+    });
+  };
+
   const loadDiscovery = () => {
     setDiscoveryLoading(true);
     setDiscoveryError(null);
     setDiscovery(null);
     api
       .get<DeviceDiscoveryResult>(`/devices/${device.id}/discovery`)
-      .then((res) => setDiscovery(res.data))
+      .then((res) => {
+        setDiscovery(res.data);
+        refreshDeviceRecord();
+      })
       .catch((err: any) =>
         setDiscoveryError(err?.response?.data?.detail || "SNMP discovery failed for this device.")
       )
@@ -690,6 +735,7 @@ function DeviceInlineDetails({
     try {
       await api.post(`/devices/${device.id}/metrics/poll`);
       loadHealth();
+      refreshDeviceRecord();
     } catch (err: any) {
       setHealthError(err?.response?.data?.detail || "On-demand poll failed.");
     } finally {
@@ -764,6 +810,12 @@ function DeviceInlineDetails({
   };
 
   useEffect(() => {
+    if (
+      activeTab === "Overview" &&
+      (!device.platform || !device.model || !device.serial_number || !device.os_version)
+    ) {
+      refreshDeviceRecord();
+    }
     if ((activeTab === "Overview" || activeTab === "Health" || activeTab === "Interfaces") && !health && !healthLoading) {
       loadHealth();
     }
@@ -1170,19 +1222,6 @@ function DeviceInlineDetails({
                   </div>
                   {canManage && (
                     <div className="flex items-center gap-2">
-                      {device.supports_snmp && (
-                        <button
-                          onClick={() => setShowSnmpCredsModal(true)}
-                          className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center gap-1"
-                        >
-                          🔑 Credentials
-                          {device.snmp_credentials_configured ? (
-                            <span className="w-1.5 h-1.5 rounded-full bg-risklow" />
-                          ) : (
-                            <span className="w-1.5 h-1.5 rounded-full bg-riskmed" />
-                          )}
-                        </button>
-                      )}
                       <button
                         onClick={pollNow}
                         disabled={polling}
@@ -2130,6 +2169,7 @@ function DeviceInlineDetails({
           onSaved={(updated) => {
             onDeviceUpdated(updated);
             setShowSnmpCredsModal(false);
+            scheduleIdentityRefresh();
           }}
         />
       )}
@@ -2141,6 +2181,7 @@ function DeviceInlineDetails({
           onSaved={(updated) => {
             onDeviceUpdated(updated);
             setShowSshCredsModal(false);
+            scheduleIdentityRefresh();
           }}
         />
       )}
@@ -2157,6 +2198,8 @@ export default function Devices() {
   const canManage = user?.role === "network_admin";
   const [devices, setDevices] = useState<Device[]>([]);
   const [form, setForm] = useState(emptyForm);
+  const [showAllFormFields, setShowAllFormFields] = useState(false);
+  const [customModelInput, setCustomModelInput] = useState(false);
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -2727,12 +2770,72 @@ export default function Devices() {
       .finally(() => setFleetHealthLoading(false));
   }, [vendorFilter]);
 
+  const formCaps = useMemo(
+    () =>
+      getEffectiveCapabilities(
+        form.vendor,
+        form.device_type,
+        form.platform,
+        form.model,
+        showAllFormFields
+      ),
+    [form.vendor, form.device_type, form.platform, form.model, showAllFormFields]
+  );
+
+  const applyDevicePreset = (
+    nextVendor: string,
+    requestedType?: string,
+    requestedModel?: string
+  ) => {
+    const v = (nextVendor || "cisco").toLowerCase();
+    const catalog = VENDOR_CATALOG[v] || VENDOR_CATALOG.cisco;
+    const nextType =
+      requestedType !== undefined &&
+      (requestedType === "" || catalog.supportedTypes.includes(requestedType))
+        ? requestedType
+        : catalog.defaultType;
+    const models = catalog.modelsByType[nextType] || [];
+    const chosen =
+      requestedModel !== undefined
+        ? models.find((m) => m.value === requestedModel) || null
+        : models[0] || null;
+
+    setCustomModelInput(false);
+    setForm((prev) => ({
+      ...prev,
+      vendor: nextVendor,
+      device_type: nextType,
+      model: chosen ? chosen.value : requestedModel ?? "",
+      platform: chosen ? chosen.platform : catalog.platforms[0] || "",
+      supports_snmp: chosen ? !!chosen.defaultSnmp : v !== "aws",
+      snmp_stack_aware: chosen?.stackAwareCapable ? prev.snmp_stack_aware : false,
+      supports_netconf: chosen ? !!chosen.defaultNetconf : false,
+      netconf_use_lock: chosen?.netconfUseLock ?? true,
+      supports_restconf: chosen ? !!chosen.defaultRestconf : false,
+      restconf_url: chosen?.defaultRestconf
+        ? (chosen.restconfPlaceholder || "").replace("10.0.0.1", prev.ip_address || "10.0.0.1")
+        : "",
+      supports_cloud_api: chosen ? !!chosen.cloudManaged : v === "aws" || v === "meraki" || v === "mist",
+      supports_ssm: chosen ? !!chosen.defaultSsm : false,
+      cloud_provider: chosen?.cloudProvider || (v === "aws" || v === "meraki" || v === "mist" ? v : ""),
+      api_endpoint: chosen?.defaultApiEndpoint || "",
+      ...(chosen?.hidePhysicalLocation && !editingDeviceId
+        ? { data_center: "", rack: "", rack_position: "" }
+        : {}),
+    }));
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError(null);
     const payload = {
       ...form,
+      ip_address: form.ip_address.trim() || (formCaps.cloudManaged ? "0.0.0.0" : ""),
+      model: form.model || null,
+      platform: form.platform || null,
+      os_version: form.os_version || null,
+      serial_number: form.serial_number || null,
       snmp_port: form.snmp_port ? Number(form.snmp_port) : null,
       netconf_port: form.netconf_port ? Number(form.netconf_port) : null,
       rack_position: form.rack_position ? Number(form.rack_position) : null,
@@ -2750,6 +2853,8 @@ export default function Devices() {
         await api.post("/devices", payload);
       }
       setForm(emptyForm);
+      setCustomModelInput(false);
+      setShowAllFormFields(false);
       setShowForm(false);
       setEditingDeviceId(null);
       load();
@@ -2761,12 +2866,22 @@ export default function Devices() {
   };
 
   const startEdit = (d: Device) => {
+    const v = (d.vendor || "cisco").toLowerCase();
+    const t = (d.device_type || "").toLowerCase();
+    const models = VENDOR_CATALOG[v]?.modelsByType[t] || [];
+    const hasCustomModel = !!d.model && !models.some((m) => m.value === d.model);
+    setCustomModelInput(hasCustomModel);
+    setShowAllFormFields(false);
     setEditingDeviceId(d.id);
     setForm({
       hostname: d.hostname || "",
       ip_address: d.ip_address || "",
       vendor: d.vendor || "cisco",
       device_type: d.device_type || "",
+      model: d.model || "",
+      platform: d.platform || "",
+      os_version: d.os_version || "",
+      serial_number: d.serial_number || "",
       site: d.site || "",
       device_role: d.device_role || "",
       data_center: d.data_center || "",
@@ -2804,6 +2919,8 @@ export default function Devices() {
   const cancelForm = () => {
     setShowForm(false);
     setEditingDeviceId(null);
+    setCustomModelInput(false);
+    setShowAllFormFields(false);
     setForm(emptyForm);
   };
 
@@ -3218,39 +3335,46 @@ export default function Devices() {
 
       {canManage && showForm && (
         <form onSubmit={submit} className="bg-white dark:bg-slate-800 border-2 border-brandblue/30 rounded-xl p-5 shadow-sm">
-          <div className="flex items-center justify-between mb-1">
-            <h3 className="text-sm font-bold text-navy dark:text-white">
-              {editingDeviceId ? `Edit Device — ${devices.find((d) => d.id === editingDeviceId)?.hostname || ""}` : "Add Device"}
-            </h3>
-            {editingDeviceId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h3 className="text-sm font-bold text-navy dark:text-white">
+                {editingDeviceId ? `Edit Device — ${devices.find((d) => d.id === editingDeviceId)?.hostname || ""}` : "Add Device"}
+              </h3>
+              <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
+                {VENDOR_DISPLAY_LABELS[form.vendor] || form.vendor}
+                {form.device_type ? ` · ${DEVICE_TYPE_STYLES[form.device_type]?.label || form.device_type}` : ""}
+                {form.model ? ` · ${form.model}` : ""}
+                {form.platform ? ` (${form.platform})` : ""}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
               <button
                 type="button"
-                onClick={cancelForm}
-                className="text-[11px] uppercase tracking-wider font-bold text-slate-400 hover:text-navy dark:hover:text-white"
+                onClick={() => setShowAllFormFields((v) => !v)}
+                className="text-[11px] font-semibold text-brandblue hover:underline"
+                title="Toggle between fields tailored to the selected device/model and every available field"
               >
-                ✕ Cancel Edit
+                {showAllFormFields ? "Adaptive fields only" : "Show all fields"}
               </button>
-            )}
+              {editingDeviceId && (
+                <button
+                  type="button"
+                  onClick={cancelForm}
+                  className="text-[11px] uppercase tracking-wider font-bold text-slate-400 hover:text-navy dark:hover:text-white"
+                >
+                  ✕ Cancel Edit
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Row 1: Vendor -> Device Type -> Model -> OS / Platform */}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-            <input
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              placeholder="Hostname (e.g. RTR-01)"
-              value={form.hostname}
-              onChange={(e) => setForm({ ...form, hostname: e.target.value })}
-              required
-            />
-            <input
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              placeholder="IP Address"
-              value={form.ip_address}
-              onChange={(e) => setForm({ ...form, ip_address: e.target.value })}
-              required
-            />
             <select
               className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
               value={form.vendor}
-              onChange={(e) => setForm({ ...form, vendor: e.target.value })}
+              title="Device vendor"
+              onChange={(e) => applyDevicePreset(e.target.value)}
             >
               {Object.entries(VENDOR_DISPLAY_LABELS).map(([val, lbl]) => (
                 <option key={val} value={val}>
@@ -3258,37 +3382,137 @@ export default function Devices() {
                 </option>
               ))}
             </select>
+
             <select
               className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
               value={form.device_type}
-              title="Classification shown as a badge in the device list and usable as a filter (switch, router, wireless AP, NVR, etc.)"
+              title="Classification shown as a badge in the device list and usable as a filter"
               onChange={(e) => {
                 const val = e.target.value;
-                if (val === "ap" && !editingDeviceId) {
-                  // An AP's real fields (SSID, channel, client counts,
-                  // WLC polling) live on the dedicated Wireless AP panel,
-                  // not this generic Device form's SNMP/NETCONF/RESTCONF
-                  // fields -- jump straight there instead of showing this
-                  // form with an AP type selected and irrelevant switch
-                  // fields underneath. Only for a brand-new device: don't
-                  // yank someone out of an in-progress edit of an
-                  // existing inventoried AP Device just for re-selecting
-                  // its own type in the dropdown.
+                const hasApModels = !!(VENDOR_CATALOG[form.vendor]?.modelsByType?.ap?.length);
+                if (val === "ap" && !editingDeviceId && !hasApModels) {
                   setShowWirelessAdd(true);
                   cancelForm();
                   setClassificationView("ap");
                   setApSubView("wireless");
                   return;
                 }
-                setForm({ ...form, device_type: val });
+                applyDevicePreset(form.vendor, val);
               }}
             >
-              {DEVICE_TYPE_OPTIONS.map((opt) => (
+              {DEVICE_TYPE_OPTIONS.filter((opt) => {
+                if (showAllFormFields || opt.value === "" || opt.value === form.device_type) return true;
+                const allowed = VENDOR_CATALOG[form.vendor]?.supportedTypes;
+                return !allowed || allowed.includes(opt.value);
+              }).map((opt) => (
                 <option key={opt.value || "unclassified"} value={opt.value}>
                   {opt.label}
                 </option>
               ))}
             </select>
+
+            {formCaps.modelOptions.length > 0 && !customModelInput ? (
+              <select
+                className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                value={
+                  formCaps.modelOptions.some((m) => m.value === form.model)
+                    ? form.model
+                    : "__custom__"
+                }
+                title="Select device hardware/virtual model (auto-adapts OS platform and supported protocols)"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "__custom__") {
+                    setCustomModelInput(true);
+                    setForm((prev) => ({ ...prev, model: "" }));
+                  } else {
+                    applyDevicePreset(form.vendor, form.device_type, val);
+                  }
+                }}
+              >
+                {formCaps.modelOptions.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+                <option value="__custom__">Other / Custom model…</option>
+              </select>
+            ) : (
+              <div className="flex gap-1">
+                <input
+                  className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Model (e.g. C9300-48P)"
+                  value={form.model}
+                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                />
+                {formCaps.modelOptions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomModelInput(false);
+                      applyDevicePreset(form.vendor, form.device_type, formCaps.modelOptions[0].value);
+                    }}
+                    className="px-2 text-xs text-slate-400 hover:text-navy dark:hover:text-white border border-slate-300 dark:border-slate-600 rounded-lg"
+                    title="Back to preset models"
+                  >
+                    ↺
+                  </button>
+                )}
+              </div>
+            )}
+
+            <select
+              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+              value={form.platform}
+              title="Operating system / driver platform"
+              onChange={(e) => setForm({ ...form, platform: e.target.value })}
+            >
+              <option value="">Platform (auto)</option>
+              {Array.from(
+                new Set([
+                  ...formCaps.platforms,
+                  ...(form.platform ? [form.platform] : []),
+                ])
+              ).map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Row 2: Hostname, IP / Management Endpoint, OS Version, Serial */}
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3">
+            <input
+              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+              placeholder={formCaps.hostnamePlaceholder}
+              value={form.hostname}
+              onChange={(e) => setForm({ ...form, hostname: e.target.value })}
+              required
+            />
+            <input
+              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+              placeholder={formCaps.ipPlaceholder}
+              value={form.ip_address}
+              onChange={(e) => setForm({ ...form, ip_address: e.target.value })}
+              required={formCaps.ipRequired}
+            />
+            <input
+              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+              placeholder={formCaps.osPlaceholder}
+              value={form.os_version}
+              onChange={(e) => setForm({ ...form, os_version: e.target.value })}
+            />
+            <input
+              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+              placeholder="Serial Number (optional)"
+              value={form.serial_number}
+              onChange={(e) => setForm({ ...form, serial_number: e.target.value })}
+            />
+          </div>
+
+          {/* Row 3: Site, Role, and Physical Placement (hidden for pure cloud resources) */}
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3">
             <input
               className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
               placeholder="Site (optional)"
@@ -3298,286 +3522,319 @@ export default function Devices() {
             <input
               list="device-role-options"
               className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              placeholder="Device Role (e.g. core, access — optional)"
-              title="Selects which compliance baseline template (Drift page) this device is checked against, so a core switch and an access switch aren't judged against the same expected config."
+              placeholder={`Device Role (e.g. ${formCaps.roleSuggestions.slice(0, 2).join(", ")} — optional)`}
+              title="Selects which compliance baseline template (Drift page) this device is checked against."
               value={form.device_role}
               onChange={(e) => setForm({ ...form, device_role: e.target.value })}
             />
             <datalist id="device-role-options">
-              <option value="core" />
-              <option value="distribution" />
-              <option value="access" />
-              <option value="edge-firewall" />
-              <option value="wan-edge" />
+              {formCaps.roleSuggestions.map((r) => (
+                <option key={r} value={r} />
+              ))}
             </datalist>
-            <input
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              placeholder="Data Center (optional)"
-              title="Top-level grouping for the Topology page's Data Center / Rack view."
-              value={form.data_center}
-              onChange={(e) => setForm({ ...form, data_center: e.target.value })}
-            />
-            <input
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              placeholder="Rack (optional)"
-              title="Rack this device is mounted in, nested under Data Center in the Topology grouping view."
-              value={form.rack}
-              onChange={(e) => setForm({ ...form, rack: e.target.value })}
-            />
-            <input
-              type="number"
-              min={1}
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              placeholder="Rack position (U, optional)"
-              title="Sort order top-to-bottom within the rack view -- cosmetic only."
-              value={form.rack_position}
-              onChange={(e) => setForm({ ...form, rack_position: e.target.value })}
-            />
+            {formCaps.showPhysicalLocation && (
+              <>
+                <input
+                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Data Center (optional)"
+                  title="Top-level grouping for the Topology page's Data Center / Rack view."
+                  value={form.data_center}
+                  onChange={(e) => setForm({ ...form, data_center: e.target.value })}
+                />
+                <input
+                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Rack (optional)"
+                  title="Rack this device is mounted in, nested under Data Center in the Topology grouping view."
+                  value={form.rack}
+                  onChange={(e) => setForm({ ...form, rack: e.target.value })}
+                />
+                <input
+                  type="number"
+                  min={1}
+                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                  placeholder="Rack position (U, optional)"
+                  title="Sort order top-to-bottom within the rack view -- cosmetic only."
+                  value={form.rack_position}
+                  onChange={(e) => setForm({ ...form, rack_position: e.target.value })}
+                />
+              </>
+            )}
           </div>
 
           {form.device_type === "ap" && (
             <div className="mt-3 flex items-start gap-2 bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 rounded-lg px-3 py-2.5 text-xs text-sky-700 dark:text-sky-300">
               <span className="text-base leading-none">📶</span>
               <span>
-                This form only sets inventory basics (hostname, IP, site/rack) for an AP tracked as a Device.
-                SSID, channel, client counts and WLC polling live on the dedicated{" "}
+                For standalone AP SSID/channel/client polling, you can also use the{" "}
                 <button
                   type="button"
                   onClick={() => { setClassificationView("ap"); setApSubView("wireless"); }}
                   className="font-semibold underline underline-offset-2 hover:text-sky-900 dark:hover:text-sky-100"
                 >
                   Wireless AP page
-                </button>{" "}
-                — the SSH/SNMP/NETCONF/RESTCONF fields below are for switches/routers and can be left off for most APs.
+                </button>
+                .
               </span>
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3">
-            <input
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              placeholder="SSH Username"
-              value={form.ssh_username}
-              onChange={(e) => setForm({ ...form, ssh_username: e.target.value })}
-              required={!form.supports_cloud_api}
-            />
-            <div className="md:col-span-2">
-              <input
-                className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                placeholder="SSH Credential Ref (legacy/optional)"
-                value={form.ssh_credential_ref}
-                onChange={(e) => setForm({ ...form, ssh_credential_ref: e.target.value })}
-              />
-            </div>
-          </div>
-          <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
-            The SSH password itself is set after saving, via the 🔑 SSH Credentials button on the device's
-            Overview tab — they're stored encrypted, not as a plain form field.
-          </p>
-
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-              <input
-                type="checkbox"
-                checked={form.supports_snmp}
-                onChange={(e) => setForm({ ...form, supports_snmp: e.target.checked })}
-              />
-              Enable SNMP monitoring
-            </label>
-            {form.supports_snmp && (
-              <>
-                <select
-                  className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                  value={form.snmp_version}
-                  onChange={(e) => setForm({ ...form, snmp_version: e.target.value })}
-                >
-                  <option value="v1">SNMP v1</option>
-                  <option value="v2c">SNMP v2c</option>
-                  <option value="v3">SNMP v3</option>
-                </select>
+          {formCaps.showSsh && (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3">
                 <input
                   className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                  placeholder="Port"
-                  type="number"
-                  value={form.snmp_port}
-                  onChange={(e) => setForm({ ...form, snmp_port: e.target.value })}
+                  placeholder={formCaps.sshRequired ? "SSH Username" : "SSH Username (optional)"}
+                  value={form.ssh_username}
+                  onChange={(e) => setForm({ ...form, ssh_username: e.target.value })}
+                  required={formCaps.sshRequired && !form.supports_cloud_api}
                 />
-                {form.snmp_version !== "v3" ? (
+                {showAllFormFields && (
                   <div className="md:col-span-2">
                     <input
                       className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                      placeholder="SNMP Community Credential Ref (legacy env-var fallback — or set the community itself after creating the device via 🔑 Credentials)"
-                      value={form.snmp_community_ref}
-                      onChange={(e) => setForm({ ...form, snmp_community_ref: e.target.value })}
-                    />
-                  </div>
-                ) : (
-                  <div className="md:col-span-2">
-                    <input
-                      className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                      placeholder="SNMPv3 Username"
-                      value={form.snmp_username}
-                      onChange={(e) => setForm({ ...form, snmp_username: e.target.value })}
+                      placeholder="SSH Credential Ref (legacy/optional)"
+                      value={form.ssh_credential_ref}
+                      onChange={(e) => setForm({ ...form, ssh_credential_ref: e.target.value })}
                     />
                   </div>
                 )}
-                {form.snmp_version === "v3" && (
+              </div>
+              <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
+                The SSH password itself is set after saving, via 🔑 SSH Credentials in the device's
+                Overview section (hidden by default with an eye toggle) — stored encrypted, not as a plain form field.
+              </p>
+            </>
+          )}
+
+          {formCaps.showSnmp && (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={form.supports_snmp}
+                    onChange={(e) => setForm({ ...form, supports_snmp: e.target.checked })}
+                  />
+                  Enable SNMP monitoring
+                </label>
+                {form.supports_snmp && (
                   <>
                     <select
                       className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                      value={form.snmp_security_level}
-                      onChange={(e) => setForm({ ...form, snmp_security_level: e.target.value })}
+                      value={form.snmp_version}
+                      onChange={(e) => setForm({ ...form, snmp_version: e.target.value })}
                     >
-                      <option value="noAuthNoPriv">noAuthNoPriv</option>
-                      <option value="authNoPriv">authNoPriv</option>
-                      <option value="authPriv">authPriv</option>
+                      <option value="v1">SNMP v1</option>
+                      <option value="v2c">SNMP v2c</option>
+                      <option value="v3">SNMP v3</option>
                     </select>
-                    {form.snmp_security_level !== "noAuthNoPriv" && (
-                      <select
-                        className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                        value={form.snmp_auth_protocol}
-                        onChange={(e) => setForm({ ...form, snmp_auth_protocol: e.target.value })}
-                      >
-                        {["MD5", "SHA", "SHA224", "SHA256", "SHA384", "SHA512"].map((p) => (
-                          <option key={p} value={p}>{p}</option>
-                        ))}
-                      </select>
+                    <input
+                      className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                      placeholder="Port"
+                      type="number"
+                      value={form.snmp_port}
+                      onChange={(e) => setForm({ ...form, snmp_port: e.target.value })}
+                    />
+                    {form.snmp_version !== "v3" ? (
+                      showAllFormFields ? (
+                        <div className="md:col-span-2">
+                          <input
+                            className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                            placeholder="SNMP Community Credential Ref (legacy env-var fallback)"
+                            value={form.snmp_community_ref}
+                            onChange={(e) => setForm({ ...form, snmp_community_ref: e.target.value })}
+                          />
+                        </div>
+                      ) : (
+                        <p className="md:col-span-4 text-[11px] text-slate-400 dark:text-slate-500 italic">
+                          Set the SNMP community string after saving via 📡 SNMP Credentials in the device's Overview section.
+                        </p>
+                      )
+                    ) : (
+                      <div className="md:col-span-2">
+                        <input
+                          className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                          placeholder="SNMPv3 Username"
+                          value={form.snmp_username}
+                          onChange={(e) => setForm({ ...form, snmp_username: e.target.value })}
+                        />
+                      </div>
                     )}
-                    {form.snmp_security_level === "authPriv" && (
-                      <select
-                        className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                        value={form.snmp_priv_protocol}
-                        onChange={(e) => setForm({ ...form, snmp_priv_protocol: e.target.value })}
-                      >
-                        {["DES", "3DES", "AES128", "AES192", "AES256"].map((p) => (
-                          <option key={p} value={p}>{p}</option>
-                        ))}
-                      </select>
+                    {form.snmp_version === "v3" && (
+                      <>
+                        <select
+                          className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                          value={form.snmp_security_level}
+                          onChange={(e) => setForm({ ...form, snmp_security_level: e.target.value })}
+                        >
+                          <option value="noAuthNoPriv">noAuthNoPriv</option>
+                          <option value="authNoPriv">authNoPriv</option>
+                          <option value="authPriv">authPriv</option>
+                        </select>
+                        {form.snmp_security_level !== "noAuthNoPriv" && (
+                          <select
+                            className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                            value={form.snmp_auth_protocol}
+                            onChange={(e) => setForm({ ...form, snmp_auth_protocol: e.target.value })}
+                          >
+                            {["MD5", "SHA", "SHA224", "SHA256", "SHA384", "SHA512"].map((p) => (
+                              <option key={p} value={p}>{p}</option>
+                            ))}
+                          </select>
+                        )}
+                        {form.snmp_security_level === "authPriv" && (
+                          <select
+                            className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                            value={form.snmp_priv_protocol}
+                            onChange={(e) => setForm({ ...form, snmp_priv_protocol: e.target.value })}
+                          >
+                            {["DES", "3DES", "AES128", "AES192", "AES256"].map((p) => (
+                              <option key={p} value={p}>{p}</option>
+                            ))}
+                          </select>
+                        )}
+                        <p className="md:col-span-4 text-[11px] text-slate-400 dark:text-slate-500 italic">
+                          Set the auth/privacy passphrases after saving via 📡 SNMP Credentials in the device's Overview section.
+                        </p>
+                      </>
                     )}
-                    <p className="md:col-span-4 text-[11px] text-slate-400 dark:text-slate-500 italic">
-                      Set the actual auth/privacy passphrases after creating the device, via the 🔑 Credentials
-                      button on its Health tab — they're stored encrypted, not as plain form fields.
-                    </p>
                   </>
+                )}
+              </div>
+
+              {form.supports_snmp && formCaps.showStackAware && (
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-1">
+                  <label
+                    className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 md:col-span-4"
+                    title="For a stacked switch (multiple physical members joined as one logical switch): report the WORST member's CPU/memory instead of an arbitrary one. Leave off for single-chassis devices."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={!!form.snmp_stack_aware}
+                      onChange={(e) => setForm({ ...form, snmp_stack_aware: e.target.checked })}
+                    />
+                    Stacked switch (report worst stack member's CPU/memory, not an arbitrary one)
+                  </label>
+                </div>
+              )}
+            </>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+            {formCaps.showNetconf && (
+              <>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={form.supports_netconf}
+                    onChange={(e) => setForm({ ...form, supports_netconf: e.target.checked })}
+                  />
+                  Enable NETCONF
+                </label>
+                {form.supports_netconf && (
+                  <input
+                    className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                    placeholder="NETCONF Port (default 830)"
+                    type="number"
+                    value={form.netconf_port}
+                    onChange={(e) => setForm({ ...form, netconf_port: e.target.value })}
+                  />
+                )}
+                {form.supports_netconf && (
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300" title="Turn off if this device's NETCONF agent doesn't support <lock> (or rejects it) -- otherwise every push/restore fails at the lock step.">
+                    <input
+                      type="checkbox"
+                      checked={form.netconf_use_lock}
+                      onChange={(e) => setForm({ ...form, netconf_use_lock: e.target.checked })}
+                    />
+                    Lock datastore on push
+                  </label>
                 )}
               </>
             )}
-          </div>
 
-          {form.supports_snmp && (
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-1">
-              <label
-                className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 md:col-span-4"
-                title="For a stacked switch (multiple physical members joined as one logical switch): report the WORST member's CPU/memory instead of an arbitrary one. Leave off for single-chassis devices."
-              >
+            {formCaps.showRestconf && (
+              <>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={form.supports_restconf}
+                    onChange={(e) => setForm({ ...form, supports_restconf: e.target.checked })}
+                  />
+                  {formCaps.restconfLabel}
+                </label>
+                {form.supports_restconf && (
+                  <div className="md:col-span-2">
+                    <input
+                      className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
+                      placeholder={formCaps.restconfPlaceholder}
+                      value={form.restconf_url}
+                      onChange={(e) => setForm({ ...form, restconf_url: e.target.value })}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+
+            {formCaps.showCloudApi && (
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
                 <input
                   type="checkbox"
-                  checked={!!form.snmp_stack_aware}
-                  onChange={(e) => setForm({ ...form, snmp_stack_aware: e.target.checked })}
+                  checked={form.supports_cloud_api}
+                  onChange={(e) => setForm({ ...form, supports_cloud_api: e.target.checked })}
                 />
-                Stacked switch (report worst stack member's CPU/memory, not an arbitrary one)
+                Enable Cloud API ({form.vendor === "aws" ? "AWS" : form.vendor === "meraki" ? "Meraki" : form.vendor === "mist" ? "Mist" : "AWS / Meraki / Mist"})
               </label>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mt-3">
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-              <input
-                type="checkbox"
-                checked={form.supports_netconf}
-                onChange={(e) => setForm({ ...form, supports_netconf: e.target.checked })}
-              />
-              Enable NETCONF
-            </label>
-            {form.supports_netconf && (
-              <input
-                className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                placeholder="NETCONF Port (default 830)"
-                type="number"
-                value={form.netconf_port}
-                onChange={(e) => setForm({ ...form, netconf_port: e.target.value })}
-              />
             )}
-            {form.supports_netconf && (
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300" title="Turn off if this device's NETCONF agent doesn't support <lock> (or rejects it) -- otherwise every push/restore fails at the lock step.">
+
+            {formCaps.showSsm && (
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
                 <input
                   type="checkbox"
-                  checked={form.netconf_use_lock}
-                  onChange={(e) => setForm({ ...form, netconf_use_lock: e.target.checked })}
+                  checked={form.supports_ssm}
+                  onChange={(e) => setForm({ ...form, supports_ssm: e.target.checked })}
                 />
-                Lock datastore on push
+                Enable AWS SSM
               </label>
             )}
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-              <input
-                type="checkbox"
-                checked={form.supports_restconf}
-                onChange={(e) => setForm({ ...form, supports_restconf: e.target.checked })}
-              />
-              Enable RESTCONF
-            </label>
-            {form.supports_restconf && (
-              <div className="md:col-span-2">
-                <input
-                  className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                  placeholder="RESTCONF URL (e.g. https://10.0.0.1/restconf)"
-                  value={form.restconf_url}
-                  onChange={(e) => setForm({ ...form, restconf_url: e.target.value })}
-                />
-              </div>
-            )}
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-              <input
-                type="checkbox"
-                checked={form.supports_cloud_api}
-                onChange={(e) => setForm({ ...form, supports_cloud_api: e.target.checked })}
-              />
-              Enable Cloud API (AWS / Meraki / Mist)
-            </label>
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-              <input
-                type="checkbox"
-                checked={form.supports_ssm}
-                onChange={(e) => setForm({ ...form, supports_ssm: e.target.checked })}
-              />
-              Enable AWS SSM
-            </label>
-            {(form.supports_cloud_api || form.supports_ssm) && (
+
+            {(formCaps.showCloudApi || formCaps.showSsm) && (form.supports_cloud_api || form.supports_ssm) && (
               <>
                 <input
                   className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                  placeholder="Cloud Provider (aws, meraki, mist)"
+                  placeholder={formCaps.cloudLabels.providerPlaceholder}
                   value={form.cloud_provider}
                   onChange={(e) => setForm({ ...form, cloud_provider: e.target.value })}
                 />
                 <input
                   className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                  placeholder="Cloud Region (e.g. us-east-1)"
+                  placeholder={formCaps.cloudLabels.regionPlaceholder}
                   value={form.cloud_region}
                   onChange={(e) => setForm({ ...form, cloud_region: e.target.value })}
                 />
                 <input
                   className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                  placeholder="Cloud Resource ID (vpc-..., i-...)"
+                  placeholder={formCaps.cloudLabels.resourcePlaceholder}
                   value={form.cloud_resource_id}
                   onChange={(e) => setForm({ ...form, cloud_resource_id: e.target.value })}
                 />
                 <input
                   className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                  placeholder="Cloud Account ID"
+                  placeholder={formCaps.cloudLabels.accountPlaceholder}
                   value={form.cloud_account_id}
                   onChange={(e) => setForm({ ...form, cloud_account_id: e.target.value })}
                 />
                 <div className="md:col-span-2">
                   <input
                     className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-                    placeholder="Cloud API Endpoint (optional)"
+                    placeholder={formCaps.cloudLabels.endpointPlaceholder}
                     value={form.api_endpoint}
                     onChange={(e) => setForm({ ...form, api_endpoint: e.target.value })}
                   />
                 </div>
               </>
             )}
+
             <button
               type="submit"
               disabled={loading}

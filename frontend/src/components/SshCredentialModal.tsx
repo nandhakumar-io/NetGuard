@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api } from "../lib/api";
 import { Device } from "../lib/types";
+import PasswordInput from "./PasswordInput";
 
 interface SshTestResult {
   success: boolean;
@@ -89,8 +90,7 @@ export default function SshCredentialsModal({
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Password</label>
-            <input
-              type="password"
+            <PasswordInput
               autoComplete="new-password"
               className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm"
               placeholder={device.ssh_credentials_configured ? "•••••••• (leave blank to keep current)" : ""}

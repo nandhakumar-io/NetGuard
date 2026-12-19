@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useConfirm } from "../lib/confirm";
+import PasswordInput from "../components/PasswordInput";
 
 interface SessionInfo {
   id: string;
@@ -429,18 +430,16 @@ export default function Security() {
             {passwordMessage && <p className="text-sm mb-3 text-green-700">{passwordMessage}</p>}
 
             <form onSubmit={changePassword} className="space-y-3">
-              <input
+              <PasswordInput
                 className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                type="password"
                 placeholder="Current password"
                 autoComplete="current-password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 required
               />
-              <input
+              <PasswordInput
                 className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                type="password"
                 placeholder="New password (min. 8 characters)"
                 autoComplete="new-password"
                 value={newPassword}
@@ -448,9 +447,8 @@ export default function Security() {
                 minLength={8}
                 required
               />
-              <input
+              <PasswordInput
                 className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                type="password"
                 placeholder="Confirm new password"
                 autoComplete="new-password"
                 value={newPasswordConfirm}
@@ -534,9 +532,8 @@ export default function Security() {
         {user?.mfa_enabled && (
           <form onSubmit={disable} className="border-t border-slate-100 pt-4 space-y-3">
             <p className="text-xs text-slate-500">Enter your password to disable two-factor authentication.</p>
-            <input
+            <PasswordInput
               className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-              type="password"
               placeholder="Password"
               value={disablePassword}
               onChange={(e) => setDisablePassword(e.target.value)}
@@ -591,9 +588,8 @@ export default function Security() {
         {showPinSetup && (
           <form onSubmit={setPin} className="border-t border-slate-100 pt-4 space-y-3">
             <p className="text-xs text-slate-500">Enter your account password to confirm, then choose a 4-8 digit PIN.</p>
-            <input
+            <PasswordInput
               className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-              type="password"
               placeholder="Account password"
               value={pinPassword}
               onChange={(e) => setPinPassword(e.target.value)}
@@ -665,9 +661,8 @@ export default function Security() {
             ) : (
               <form onSubmit={disablePin} className="space-y-3">
                 <p className="text-xs text-slate-500">Enter your password to remove the PIN and turn off enforcement.</p>
-                <input
+                <PasswordInput
                   className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                  type="password"
                   placeholder="Password"
                   value={disablePinPassword}
                   onChange={(e) => setDisablePinPassword(e.target.value)}
