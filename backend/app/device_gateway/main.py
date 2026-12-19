@@ -185,7 +185,10 @@ async def _handle_terminal_open(msg, terminal_semaphore: asyncio.Semaphore, nc) 
 
     async with terminal_semaphore:
         try:
-            await terminal_executor.run_session(nc, req.session_id, device, username, requested_by)
+            await terminal_executor.run_session(
+                nc, req.session_id, device, username, requested_by,
+                jit_elevation_id=req.jit_elevation_id,
+            )
         finally:
             audit_db = SessionLocal()
             try:

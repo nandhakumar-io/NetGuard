@@ -63,6 +63,13 @@ class DeviceOperation(str, Enum):
     GET_OSPF_NEIGHBORS = "get_ospf_neighbors"
     GET_VPN_STATUS = "get_vpn_status"
 
+    # Safe-commit & dry-run operations
+    CONFIRM_COMMIT = "confirm_commit"
+    VALIDATE_CANDIDATE = "validate_candidate"
+
+    # Day-2 NOC & firmware operations
+    POE_CYCLE_PORT = "poe_cycle_port"
+
     # SNMP health poll (app.services.metrics_service.poll_device). Added
     # alongside the DEVICE_CREDENTIAL_ENCRYPTION_KEY re-scoping: SNMP
     # community/v3 auth/priv credentials moved to the Gateway-only key,
@@ -79,6 +86,7 @@ class DeviceOperation(str, Enum):
 MUTATING_OPERATIONS = {
     DeviceOperation.DEPLOY_CONFIG,
     DeviceOperation.ROLLBACK_CONFIG,
+    DeviceOperation.CONFIRM_COMMIT,
     DeviceOperation.REBOOT,
 }
 

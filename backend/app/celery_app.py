@@ -333,6 +333,12 @@ celery_app.conf.update(
             "task": "app.tasks.run_telemetry_retention_cleanup_task",
             "schedule": crontab(hour=3, minute=0),
         },
+        # Day-2 NOC sweep: persisted FHRP split-brain correlation, PoE budget,
+        # optical DOM light levels, and MAC/ARP switchport table sync.
+        "fhrp-poe-optics-sweep": {
+            "task": "app.tasks.run_fhrp_poe_optics_sweep_task",
+            "schedule": 300.0,
+        },
     },
 )
 

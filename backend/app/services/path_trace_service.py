@@ -321,6 +321,99 @@ def _topology_trace(db: Session, source_device: Device, target_device: Device | 
     return hops
 
 
+def _longest_prefix_next_hop(routes: list[dict], target_ip: str) -> str | None:
+    """Finds the best longest-prefix-match next hop for `target_ip` from a list
+    of SNMP routing table dicts (dest, mask, next_hop)."""
+    try:
+        target_addr = ipaddress.ip_address(target_ip)
+    except ValueError:
+        return None
+    best_len = -1
+    best_nh: str | None = None
+    for r in routes:
+        dest = r.get("dest") or r.get("network")
+        mask = r.get("mask") or r.get("prefix")
+        nh = r.get("next_hop")
+        if not dest or not nh:
+            continue
+        try:
+            net = ipaddress.ip_network(f"{dest}/{mask}" if mask else str(dest), strict=False)
+        except ValueError:
+            continue
+        if target_addr in net and net.prefixlen > best_len:
+            best_len = net.prefixlen
+            best_nh = str(nh)
+    return best_nh
+
+
+def _l3_routing_trace(db: Session, source_device: Device, target_ip: str, device_by_ip: dict[str, Device]) -> list[dict] | None:
+    """Walks live L3 routing tables via SNMP (_discover_routing_table) across
+    managed routers using longest-prefix-match until reaching target_ip or
+    leaving managed L3 hops."""
+    if not getattr(source_device, "supports_snmp", False):
+        return None
+    from app.services import snmp_service
+    from app.services.wireless_service import build_snmp_auth
+
+    hops: list[dict] = []
+    visited: set[uuid.UUID] = set()
+    current: Device | None = source_device
+    hop_idx = 1
+
+    while current is not None and current.id not in visited and hop_idx <= _MAX_HOPS:
+        visited.add(current.id)
+        rtt, loss = _icmp_rtt_ms(current.ip_address)
+        hops.append({
+            "hop_index": hop_idx,
+            "ip_address": current.ip_address,
+            "hostname": current.hostname,
+            "device_id": current.id,
+            "rtt_ms": rtt,
+            "loss_pct": loss,
+        })
+        if current.ip_address == target_ip:
+            return hops
+
+        auth = build_snmp_auth(db, current)
+        if auth is None:
+            break
+        try:
+            routes = snmp_service._discover_routing_table(current.ip_address, auth, timeout=2.0)
+        except Exception:  # noqa: BLE001
+            break
+        if not routes:
+            break
+        nh_ip = _longest_prefix_next_hop(routes, target_ip)
+        if not nh_ip or nh_ip == "0.0.0.0":
+            break
+        hop_idx += 1
+        next_dev = device_by_ip.get(nh_ip)
+        if next_dev is None:
+            nh_rtt, nh_loss = _icmp_rtt_ms(nh_ip)
+            hops.append({
+                "hop_index": hop_idx,
+                "ip_address": nh_ip,
+                "hostname": None,
+                "device_id": None,
+                "rtt_ms": nh_rtt,
+                "loss_pct": nh_loss,
+            })
+            if nh_ip != target_ip:
+                t_rtt, t_loss = _icmp_rtt_ms(target_ip)
+                hops.append({
+                    "hop_index": hop_idx + 1,
+                    "ip_address": target_ip,
+                    "hostname": None,
+                    "device_id": None,
+                    "rtt_ms": t_rtt,
+                    "loss_pct": t_loss,
+                })
+            return hops
+        current = next_dev
+
+    return hops if len(hops) > 1 else None
+
+
 # --- Entry point -----------------------------------------------------------
 
 
@@ -365,10 +458,15 @@ def run_trace(
     hop_source = "mtr"
     device_by_ip = {d.ip_address: d for d in db.query(Device).all()}
 
+    if raw_hops is None and source_device is not None:
+        l3_hops = _l3_routing_trace(db, source_device, target_ip, device_by_ip)
+        if l3_hops is not None:
+            raw_hops = l3_hops
+            hop_source = "l3_routing"
+
     if raw_hops is None:
-        # mtr is unavailable or failed -- skip the plain traceroute
-        # fallback entirely (it hangs for the full timeout in locked-down
-        # containers) and jump straight to the topology-graph method.
+        # mtr & L3 routing table unavailable -- skip plain traceroute
+        # and jump straight to the topology-graph method.
         hop_source = "topology"
         if source_device is None:
             # No managed source device to anchor the graph walk from and

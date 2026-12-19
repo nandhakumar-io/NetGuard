@@ -48,10 +48,17 @@ export default function FirmwareUpgradesPage() {
   // trying to fold N reboots into one combined graph mutation.
   const [preview, setPreview] = useState<ImpactSimulationPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [upgradePlan, setUpgradePlan] = useState<{
+    netmiko_device_type: string;
+    pre_check_commands: string[];
+    install_commands: string[];
+    reboot_command: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!showForm || form.device_ids.length !== 1) {
       setPreview(null);
+      setUpgradePlan(null);
       return;
     }
     const deviceId = form.device_ids[0];
@@ -62,9 +69,22 @@ export default function FirmwareUpgradesPage() {
         .then((res) => setPreview(res.data))
         .catch(() => setPreview(null))
         .finally(() => setPreviewLoading(false));
+      if (form.image_filename.trim() && form.target_version.trim()) {
+        api
+          .get(`/firmware-upgrades/plan/${deviceId}`, {
+            params: {
+              image_filename: form.image_filename.trim(),
+              target_version: form.target_version.trim(),
+            },
+          })
+          .then((res) => setUpgradePlan(res.data))
+          .catch(() => setUpgradePlan(null));
+      } else {
+        setUpgradePlan(null);
+      }
     }, 250);
     return () => clearTimeout(t);
-  }, [showForm, form.device_ids]);
+  }, [showForm, form.device_ids, form.image_filename, form.target_version]);
 
   const load = () => {
     api
@@ -330,6 +350,21 @@ export default function FirmwareUpgradesPage() {
             </div>
 
             {saveError && <div className="text-sm text-red-600 dark:text-red-400">{saveError}</div>}
+
+            {upgradePlan && (
+              <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md p-3 text-xs space-y-1">
+                <p className="font-semibold text-slate-600 dark:text-slate-300">
+                  Planned CLI Sequence ({upgradePlan.netmiko_device_type})
+                </p>
+                <pre className="font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-pre-wrap">
+                  {[
+                    ...upgradePlan.pre_check_commands.map((c) => `# pre: ${c}`),
+                    ...upgradePlan.install_commands,
+                    upgradePlan.reboot_command,
+                  ].join("\n")}
+                </pre>
+              </div>
+            )}
 
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowForm(false)} className="px-4 py-2 text-sm text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">

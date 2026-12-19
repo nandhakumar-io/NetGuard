@@ -417,6 +417,108 @@ def check_traffic_impact(
 
 
 # ---------------------------------------------------------------------
+# operational state pre/post diff (BGP prefix & OSPF neighbor counts)
+# ---------------------------------------------------------------------
+def summarize_operational_state(bgp_raw: dict | None, ospf_raw: dict | None) -> dict:
+    """Extracts comparable routing state counts from NAPALM BGP & OSPF outputs."""
+    bgp_total = 0
+    bgp_up = 0
+    bgp_prefixes = 0
+    if isinstance(bgp_raw, dict):
+        for vrf_data in bgp_raw.values():
+            if not isinstance(vrf_data, dict):
+                continue
+            for peer in (vrf_data.get("peers") or {}).values():
+                bgp_total += 1
+                if peer.get("is_up"):
+                    bgp_up += 1
+                for af_stats in (peer.get("address_family") or {}).values():
+                    if isinstance(af_stats, dict):
+                        bgp_prefixes += int(
+                            af_stats.get("accepted_prefixes")
+                            or af_stats.get("received_prefixes")
+                            or 0
+                        )
+
+    ospf_total = 0
+    ospf_full = 0
+    if isinstance(ospf_raw, dict):
+        if isinstance(ospf_raw.get("snmp_neighbors"), list):
+            for n in ospf_raw["snmp_neighbors"]:
+                ospf_total += 1
+                if str(n.get("state", "")).lower().startswith("full"):
+                    ospf_full += 1
+        else:
+            for vrf_data in ospf_raw.values():
+                if not isinstance(vrf_data, dict):
+                    continue
+                for nbrs in (vrf_data.get("neighbors") or {}).values():
+                    if isinstance(nbrs, list):
+                        for n in nbrs:
+                            ospf_total += 1
+                            if str(n.get("state", "")).lower().startswith("full"):
+                                ospf_full += 1
+
+    return {
+        "bgp_peers_total": bgp_total,
+        "bgp_peers_up": bgp_up,
+        "bgp_prefixes": bgp_prefixes,
+        "ospf_neighbors_total": ospf_total,
+        "ospf_neighbors_full": ospf_full,
+    }
+
+
+def compare_operational_state(
+    before: dict,
+    after: dict,
+    *,
+    max_prefix_drop_pct: float = 50.0,
+) -> tuple[CheckOutcome, dict]:
+    """Compares pre- and post-deploy routing state counts.
+
+    Detects subtle regressions where sessions stay Established/FULL yet
+    accepted prefixes or neighbor counts drop significantly.
+    """
+    diff_report = {
+        "before": before,
+        "after": after,
+        "deltas": {
+            "bgp_peers_up": after.get("bgp_peers_up", 0) - before.get("bgp_peers_up", 0),
+            "bgp_prefixes": after.get("bgp_prefixes", 0) - before.get("bgp_prefixes", 0),
+            "ospf_neighbors_full": after.get("ospf_neighbors_full", 0) - before.get("ospf_neighbors_full", 0),
+        },
+    }
+    regressions: list[str] = []
+
+    b_up = int(before.get("bgp_peers_up", 0))
+    a_up = int(after.get("bgp_peers_up", 0))
+    if b_up > 0 and a_up < b_up:
+        regressions.append(f"BGP peers up dropped {b_up} -> {a_up}")
+
+    b_pfx = int(before.get("bgp_prefixes", 0))
+    a_pfx = int(after.get("bgp_prefixes", 0))
+    if b_pfx > 0:
+        drop_pct = 100.0 * (b_pfx - a_pfx) / b_pfx
+        if drop_pct >= max_prefix_drop_pct:
+            regressions.append(f"BGP prefixes dropped {drop_pct:.0f}% ({b_pfx} -> {a_pfx})")
+
+    b_ospf = int(before.get("ospf_neighbors_full", 0))
+    a_ospf = int(after.get("ospf_neighbors_full", 0))
+    if b_ospf > 0 and a_ospf < b_ospf:
+        regressions.append(f"OSPF FULL neighbors dropped {b_ospf} -> {a_ospf}")
+
+    diff_report["regressions"] = regressions
+    if regressions:
+        return CheckOutcome("routing", "op_state_diff", False, "; ".join(regressions)), diff_report
+
+    summary = (
+        f"BGP up={a_up}/{after.get('bgp_peers_total', 0)} "
+        f"(prefixes {b_pfx}->{a_pfx}), OSPF FULL={a_ospf}"
+    )
+    return CheckOutcome("routing", "op_state_diff", True, summary), diff_report
+
+
+# ---------------------------------------------------------------------
 # suite orchestration
 # ---------------------------------------------------------------------
 # Registry of every check the suite can run, keyed by the same
@@ -429,6 +531,7 @@ ALL_CHECKS: dict[str, dict] = {
     "packet_loss_latency": {"category": "infrastructure", "label": "Packet loss & latency"},
     "bgp_neighbor": {"category": "routing", "label": "BGP neighbor adjacency"},
     "ospf_neighbor": {"category": "routing", "label": "OSPF neighbor adjacency"},
+    "op_state_diff": {"category": "routing", "label": "Pre/post operational state diff"},
     "dns": {"category": "services", "label": "DNS resolution"},
     "dhcp": {"category": "services", "label": "DHCP lease"},
     "http": {"category": "services", "label": "HTTP(S) reachability"},
@@ -446,51 +549,8 @@ def run_health_suite(
     enabled_checks: set[str] | None = None,
     traffic_impact_fn=None,
     remote_check_overrides: dict[str, callable] | None = None,
+    op_state_fn=None,
 ) -> list[CheckOutcome]:
-    """Runs the post-deployment health suite described in SRS 6.9:
-
-      infrastructure - ping, packet loss %, latency
-      routing        - BGP neighbor adjacency, OSPF neighbor adjacency
-      services       - DNS, DHCP, HTTP(S), VPN tunnel state
-      traffic        - data-plane traffic-impact vs. pre-deploy baseline
-                        (only run when `traffic_impact_fn` is supplied --
-                        see check_traffic_impact's module docstring for
-                        why this one needs a caller-supplied closure
-                        instead of connection params like every other
-                        check here)
-
-    Each check is isolated (wrapped in try/except at the individual-check
-    level) so one check erroring doesn't prevent the rest of the suite
-    from running and being recorded.
-
-    `enabled_checks` restricts the suite to a subset of ALL_CHECKS'
-    keys (e.g. {"ping", "http"}) -- checks that don't apply to a given
-    device/lab (no BGP/OSPF configured, no telnetlib/NAPALM driver
-    installed, etc.) can be turned off instead of failing verification,
-    and triggering a rollback, over something that was never going to
-    pass. None/empty means "run everything", the historical behavior.
-
-    `traffic_impact_fn`, when given, is a zero-arg callable returning a
-    CheckOutcome (typically a closure over a pre-captured
-    flow_service.TrafficBaseline -- see app.services.pipeline_service)
-    -- included in the suite as the "traffic_impact" check. Omitted by
-    default (None) since, unlike every other check, it needs a DB
-    session and a baseline captured before the deploy started, which
-    this network-only module deliberately doesn't own itself.
-
-    `remote_check_overrides`, when given, replaces one or more of the
-    four credentialed checks (bgp_neighbor / ospf_neighbor / dhcp / vpn)
-    with a caller-supplied zero-arg closure, instead of building the
-    default closure that calls check_bgp_neighbors() etc. directly with
-    `username`/`password`. This is how a Gateway-backed caller (see
-    app.services.pipeline_service) avoids ever holding the device's SSH
-    credential in-worker for these checks: it builds closures that call
-    device_job_service.submit_job_sync(...) and interpret the result via
-    check_bgp_neighbors_from_raw() / check_ospf_neighbors_from_raw() /
-    check_dhcp_from_raw() / check_vpn_from_raw() instead, and passes
-    username="" / password="" here since those defaults are never used
-    for an overridden check name.
-    """
     all_checks: dict[str, callable] = {
         "ping": lambda: check_ping(ip_address),
         "packet_loss_latency": lambda: check_packet_loss_and_latency(ip_address),
@@ -505,6 +565,8 @@ def run_health_suite(
         all_checks.update(remote_check_overrides)
     if traffic_impact_fn is not None:
         all_checks["traffic_impact"] = traffic_impact_fn
+    if op_state_fn is not None:
+        all_checks["op_state_diff"] = op_state_fn
 
     selection = set(enabled_checks) if enabled_checks else set(all_checks.keys())
     return [fn() for name, fn in all_checks.items() if name in selection]
@@ -561,33 +623,8 @@ def run_monitoring_window(
     enabled_checks: set[str] | None = None,
     traffic_impact_fn=None,
     remote_check_overrides: dict[str, callable] | None = None,
+    op_state_fn=None,
 ) -> MonitoringResult:
-    """Real-Time Health Monitoring (FR-9 / SRS 6.7).
-
-    Previously the pipeline called `run_health_suite` exactly once,
-    immediately after the config push returned, and treated that single
-    snapshot as "monitored". That isn't real monitoring -- it's a single
-    post-deploy check -- and it misses the failure modes SRS 6.7 actually
-    cares about: BGP/OSPF adjacencies that take tens of seconds to
-    reconverge, an interface that flaps up then back down, or a
-    routing-dependent service (DNS/HTTP) that only times out once the
-    initial ARP/neighbor cache entries expire. A one-shot check taken
-    milliseconds after `send_config_set` returns can look perfectly
-    healthy and still miss all of that.
-
-    This instead actually polls: it re-runs the full suite every
-    `poll_interval_seconds` for up to `window_seconds` ("Monitoring window
-    is configurable" -- SRS 6.7; defaults come from
-    settings.HEALTH_MONITOR_WINDOW_SECONDS / ..._POLL_INTERVAL_SECONDS).
-    The moment any round fails, polling stops immediately (fail-fast) and
-    rollback can be triggered right away rather than waiting out the rest
-    of the window -- consistent with the SRS NFR target of rollback
-    initiation in under 30 seconds. Only if every round in the window
-    passes is the deployment considered healthy.
-
-    `sleep_fn` is injectable so tests can run a multi-round window without
-    actually waiting (pass `lambda s: None`).
-    """
     from app.core.config import settings
 
     window = settings.HEALTH_MONITOR_WINDOW_SECONDS if window_seconds is None else window_seconds
@@ -606,7 +643,7 @@ def run_monitoring_window(
         outcomes = run_health_suite(
             ip_address, netmiko_type=netmiko_type, username=username, password=password, hostname=hostname,
             enabled_checks=enabled_checks, traffic_impact_fn=traffic_impact_fn,
-            remote_check_overrides=remote_check_overrides,
+            remote_check_overrides=remote_check_overrides, op_state_fn=op_state_fn,
         )
         passed = suite_passed(outcomes)
         rounds.append(PollRound(round_number, elapsed, outcomes, passed))

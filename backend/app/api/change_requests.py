@@ -25,6 +25,7 @@ from app.schemas.change_request import (
     BatfishFindingReport,
     BatfishValidationReport,
     BlastRadiusPreview,
+    CandidateDryRunResponse,
     ChangeRequestCreate,
     ChangeRequestRead,
     CombinedValidationReport,
@@ -38,15 +39,19 @@ from app.schemas.change_request import (
     RiskAnalysisResult,
     ThreeWayDiffResponse,
 )
+from app.schemas.device_job import DeviceOperation
 from app.services import (
     approval_chain_service,
     audit_service,
     change_validation_service,
+    deployment_engine,
+    device_job_service,
     diff_engine,
     event_bus,
     fabric_service,
     impact_simulation_service,
     maintenance_window_service,
+    platform_drivers,
     protocol_manager,
     risk_engine,
     snapshot_service,
@@ -511,6 +516,7 @@ def create_change_request(
         requires_dual_approval=requires_dual_approval,
         dual_approval_reason=dual_approval_reason,
         canary_enabled=payload.canary_enabled,
+        confirm_timer_minutes=payload.confirm_timer_minutes,
         triggering_alert_id=payload.alert_id,
         status=ChangeStatus.PENDING_APPROVAL if validation.passed else ChangeStatus.DRAFT,
     )
@@ -836,6 +842,60 @@ def rescore_change_request(
     event_bus.publish_event("change_request_status_changed", status=cr.status.value, change_request_id=str(cr.id))
 
     return _hydrate(db, [cr])[0]
+
+
+@router.post("/{cr_id}/dry-run", response_model=CandidateDryRunResponse)
+def dry_run_change_request(
+    cr_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Non-committing candidate validation (`commit check` + `show | compare` on
+    Junos, `show commit changes diff` on IOS-XR) against the live device."""
+    cr = _get_scoped_change_request(db, cr_id, tenant_id)
+    device = db.get(Device, cr.device_id)
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor)
+    netmiko_type = platform_drivers.resolve_platform_profile(
+        vendor, getattr(device, "platform", None), getattr(device, "model", None)
+    ).netmiko_device_type
+    native_confirm = deployment_engine.supports_native_commit_confirm(netmiko_type)
+
+    if settings.DEVICE_GATEWAY_ENABLED:
+        try:
+            res = device_job_service.submit_job_sync(
+                tenant_id=str(device.tenant_id),
+                device_id=str(device.id),
+                operation=DeviceOperation.VALIDATE_CANDIDATE,
+                params={"config_text": cr.proposed_config},
+                requested_by=str(current_user.id),
+                timeout_seconds=45.0,
+            )
+            passed, output, error = res.success, res.output, res.error
+        except (device_job_service.DeviceJobFailedError, device_job_service.DeviceJobTimeoutError) as exc:
+            passed, output, error = False, "", str(exc)
+    else:
+        pm = protocol_manager.ProtocolManager(db, device, operator=current_user.email)
+        res = pm.validate_candidate(cr.proposed_config)
+        passed, output, error = res.success, res.output, res.error
+
+    audit_service.record_event(
+        db, actor=current_user.email, tenant_id=current_user.tenant_id,
+        action="Candidate Dry-Run", result="Success" if passed else "Failed",
+        device_hostname=device.hostname, change_request_id=cr.id,
+    )
+    return CandidateDryRunResponse(
+        change_request_id=cr.id,
+        device_id=device.id,
+        hostname=device.hostname,
+        passed=passed,
+        native_commit_confirm_supported=native_confirm,
+        output=output or "",
+        error=error,
+    )
 
 
 @router.get("/{cr_id}/approval-chain", response_model=ApprovalChainRead)

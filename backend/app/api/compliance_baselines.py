@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -150,3 +152,78 @@ def delete_compliance_baseline(
         db, actor=current_user.email, tenant_id=current_user.tenant_id, action="Compliance Baseline Deleted", result="Success",
         detail=f"device_role={device_role}",
     )
+
+
+@router.post("/{device_role}/remediate/{device_id}", response_model=dict, status_code=202)
+def remediate_compliance_baseline(
+    device_role: str,
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(BASELINE_WRITE_ROLES),
+):
+    """Generates and submits a Change Request to bring `device_id` back into
+    compliance with the approved baseline for `device_role`."""
+    import json
+
+    from app.models.change_request import ChangePriority, ChangeRequest, ChangeStatus
+    from app.models.snapshot import ConfigSnapshot
+    from app.services import diff_engine, risk_engine, validation_engine
+
+    baseline = db.query(ComplianceBaseline).filter(ComplianceBaseline.device_role == device_role).first()
+    if not baseline:
+        raise HTTPException(status_code=404, detail=f"No compliance baseline set for role '{device_role}'")
+
+    device = db.get(Device, device_id)
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    baseline_config = snapshot_service.decrypt_config(baseline.config_encrypted)
+    latest_snap = (
+        db.query(ConfigSnapshot)
+        .filter(ConfigSnapshot.device_id == device.id)
+        .order_by(ConfigSnapshot.created_at.desc())
+        .first()
+    )
+    current_config = snapshot_service.decrypt_config(latest_snap.running_config_encrypted) if latest_snap else None
+    diff_text = diff_engine.generate_diff(current_config or "", baseline_config)
+
+    vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor)
+    validation = validation_engine.validate_syntax(baseline_config, vendor=vendor, current_config=current_config)
+    risk = risk_engine.analyze(baseline_config, current_config)
+
+    cr = ChangeRequest(
+        device_id=device.id,
+        submitted_by=current_user.id,
+        priority=ChangePriority.MEDIUM,
+        description=f"Compliance baseline remediation ({device_role}) for {device.hostname}",
+        business_justification=f"Restore approved compliance baseline (checksum {baseline.checksum[:12]}).",
+        current_config=current_config,
+        config_source="snapshot" if latest_snap else "none",
+        proposed_config=baseline_config,
+        config_diff=diff_text,
+        validation_passed="true" if validation.passed else "false",
+        validation_errors=json.dumps(validation.errors) if validation.errors else None,
+        validation_warnings=json.dumps(validation.warnings) if validation.warnings else None,
+        risk_score=risk.risk_score,
+        risk_findings="; ".join(risk.findings),
+        risk_classification=risk.classification,
+        requires_dual_approval=(risk.classification == "Critical Risk"),
+        dual_approval_reason="Critical Risk" if risk.classification == "Critical Risk" else None,
+        status=ChangeStatus.PENDING_APPROVAL if validation.passed else ChangeStatus.DRAFT,
+    )
+    db.add(cr)
+    db.commit()
+    db.refresh(cr)
+
+    audit_service.record_event(
+        db, actor=current_user.email, tenant_id=current_user.tenant_id,
+        action="Compliance Remediation CR Submitted", result="Pending Approval",
+        device_hostname=device.hostname, change_request_id=cr.id,
+        detail=f"device_role={device_role}",
+    )
+    return {
+        "change_request_id": str(cr.id),
+        "device_id": str(device.id),
+        "device_role": device_role,
+        "status": cr.status.value,
+    }

@@ -127,6 +127,7 @@ const emptyForm = {
   proposed_config: "",
   additional_device_ids: [] as string[],
   canary_enabled: false,
+  confirm_timer_minutes: null as number | null,
   maintenance_window_start: "" as string,
   maintenance_window_end: "" as string,
   // Auto-link (postmortem traceability): set when this form was opened
@@ -151,6 +152,13 @@ export default function ChangeRequests() {
   const [digestDownloading, setDigestDownloading] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
   const [selected, setSelected] = useState<ChangeRequest | null>(null);
+  const [dryRunBusy, setDryRunBusy] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState<{
+    passed: boolean;
+    native_commit_confirm_supported: boolean;
+    output: string;
+    error?: string | null;
+  } | null>(null);
 
   // Multi-stage approval chain (Peer Review -> Manager Sign-off -> Admin
   // Approval) for the currently selected change request, if it has one.
@@ -538,6 +546,7 @@ export default function ChangeRequests() {
   useEffect(() => {
     setChainNotes("");
     setChainActionError(null);
+    setDryRunResult(null);
     if (!selected) {
       setApprovalChain(null);
       return;
@@ -548,6 +557,24 @@ export default function ChangeRequests() {
     return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.status]);
+
+  const runDryRun = async (id: string) => {
+    setDryRunBusy(true);
+    setDryRunResult(null);
+    try {
+      const res = await api.post(`/change-requests/${id}/dry-run`);
+      setDryRunResult(res.data);
+    } catch (err: any) {
+      setDryRunResult({
+        passed: false,
+        native_commit_confirm_supported: false,
+        output: "",
+        error: err?.response?.data?.detail || "Candidate dry-run failed.",
+      });
+    } finally {
+      setDryRunBusy(false);
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -826,6 +853,32 @@ export default function ChangeRequests() {
               )}
             </div>
           )}
+
+          <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3 bg-slate-50 dark:bg-slate-900 text-xs flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <p className="font-semibold text-slate-700 dark:text-slate-200">
+                Hardware Auto-Revert Timer (commit confirmed)
+              </p>
+              <p className="text-slate-500 dark:text-slate-400">
+                On Junos / IOS-XR, arms an on-device rollback timer and confirms only after health checks pass.
+              </p>
+            </div>
+            <select
+              value={form.confirm_timer_minutes ?? ""}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  confirm_timer_minutes: e.target.value ? Number(e.target.value) : null,
+                })
+              }
+              className="border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-md px-2.5 py-1.5 text-xs"
+            >
+              <option value="">Off (immediate commit)</option>
+              <option value="5">5 minutes</option>
+              <option value="10">10 minutes</option>
+              <option value="15">15 minutes</option>
+            </select>
+          </div>
 
           {/* Blast-radius preview (re-deployment safety): shows how many
               devices this change touches directly and how many more
@@ -1356,6 +1409,37 @@ export default function ChangeRequests() {
                 onRerun={rerunValidation}
                 rerunning={validationRerunning}
               />
+              {["draft", "pending_approval"].includes(selected.status) && (
+                <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold uppercase tracking-wider text-slate-500">
+                      Live Candidate Dry-Run (commit check)
+                      {selected.confirm_timer_minutes ? ` · Auto-revert ${selected.confirm_timer_minutes}m` : ""}
+                    </span>
+                    <button
+                      onClick={() => runDryRun(selected.id)}
+                      disabled={dryRunBusy}
+                      className="text-[11px] font-semibold px-2.5 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      {dryRunBusy ? "Checking…" : "Run Candidate Dry-Run"}
+                    </button>
+                  </div>
+                  {dryRunResult && (
+                    <div className="space-y-1">
+                      <p className={dryRunResult.passed ? "text-risklow font-semibold" : "text-riskcrit font-semibold"}>
+                        {dryRunResult.passed ? "✓ Candidate check passed" : "✕ Candidate check failed"}
+                        {dryRunResult.native_commit_confirm_supported ? " (native commit-confirmed supported)" : ""}
+                      </p>
+                      {dryRunResult.error && <p className="text-riskcrit font-mono">{dryRunResult.error}</p>}
+                      {dryRunResult.output && (
+                        <pre className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded p-2 text-[11px] font-mono overflow-x-auto whitespace-pre-wrap">
+                          {dryRunResult.output}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               <ImpactSimulationPanel sim={selectedImpactSim} loading={selectedImpactSimLoading} />
               <ThreeWayDiffPanel diff={selectedThreeWayDiff} loading={selectedThreeWayDiffLoading} />
               <EvidencePanel changeRequestId={selected.id} />

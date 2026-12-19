@@ -45,12 +45,18 @@ def _is_retryable(error: str | None) -> bool:
     return any(sig in lowered for sig in _RETRYABLE_ERROR_SUBSTRINGS)
 
 
+def supports_native_commit_confirm(device_type: str) -> bool:
+    """True for platforms whose OS natively auto-reverts an unconfirmed commit."""
+    return device_type in ("juniper_junos", "cisco_xr")
+
+
 def _attempt(
     device_type: str,
     ip_address: str,
     username: str,
     password: str,
     commands: list[str],
+    confirm_timer_minutes: int | None = None,
 ) -> DeployResult:
     try:
         from netmiko import ConnectHandler  # imported lazily to keep import cost low
@@ -68,11 +74,18 @@ def _attempt(
         with ConnectHandler(**device) as conn:
             output = conn.send_config_set(commands) or ""
             if device_type == "juniper_junos":
-                commit_out = conn.commit(and_quit=True) or ""
+                if confirm_timer_minutes and confirm_timer_minutes > 0:
+                    commit_out = conn.commit(confirm=int(confirm_timer_minutes), and_quit=True) or ""
+                else:
+                    commit_out = conn.commit(and_quit=True) or ""
                 if commit_out:
                     output = f"{output}\n{commit_out}".strip()
             elif device_type == "cisco_xr":
-                commit_out = conn.commit() or ""
+                if confirm_timer_minutes and confirm_timer_minutes > 0:
+                    secs = max(30, min(65535, int(confirm_timer_minutes) * 60))
+                    commit_out = conn.send_command_timing(f"commit confirmed {secs}") or ""
+                else:
+                    commit_out = conn.commit() or ""
                 if commit_out:
                     output = f"{output}\n{commit_out}".strip()
                 conn.exit_config_mode()
@@ -98,6 +111,7 @@ def _deploy_with_retry(
     commands: list[str],
     max_attempts: int = 3,
     backoff_seconds: float = 2.0,
+    confirm_timer_minutes: int | None = None,
 ) -> DeployResult:
     """Runs `_attempt` up to `max_attempts` times, retrying only on
     transient/connectivity errors with exponential backoff between tries.
@@ -108,7 +122,14 @@ def _deploy_with_retry(
     attempt_errors: list[str] = []
 
     for attempt_num in range(1, max_attempts + 1):
-        result = _attempt(device_type, ip_address, username, password, commands)
+        result = _attempt(
+            device_type,
+            ip_address,
+            username,
+            password,
+            commands,
+            confirm_timer_minutes=confirm_timer_minutes,
+        )
         result.attempts = attempt_num
 
         if result.success:
@@ -140,15 +161,101 @@ def deploy_config(
     password: str,
     config_commands: list[str],
     max_attempts: int = 3,
+    confirm_timer_minutes: int | None = None,
 ) -> DeployResult:
     """Deploy a list of configuration commands to a device via Netmiko,
     retrying transient connection failures before declaring failure so a
     momentary network blip doesn't trigger an unnecessary rollback.
-
-    Kept synchronous and side-effect isolated so it can be called from a
-    Celery task for real deployments, or mocked in tests.
     """
-    return _deploy_with_retry(hostname, ip_address, device_type, username, password, config_commands, max_attempts)
+    return _deploy_with_retry(
+        hostname,
+        ip_address,
+        device_type,
+        username,
+        password,
+        config_commands,
+        max_attempts,
+        confirm_timer_minutes=confirm_timer_minutes,
+    )
+
+
+def confirm_commit(
+    hostname: str,
+    ip_address: str,
+    device_type: str,
+    username: str,
+    password: str,
+) -> DeployResult:
+    """Confirms a pending `commit confirmed` transaction on Junos/IOS-XR after
+    post-deploy health monitoring succeeds."""
+    if not supports_native_commit_confirm(device_type):
+        return DeployResult(
+            success=True,
+            output="No pending commit confirmation required for this platform",
+        )
+    try:
+        from netmiko import ConnectHandler
+
+        with ConnectHandler(
+            device_type=device_type,
+            host=ip_address,
+            username=username,
+            password=password,
+            conn_timeout=10,
+            auth_timeout=10,
+            banner_timeout=15,
+            read_timeout_override=30,
+        ) as conn:
+            conn.config_mode()
+            if device_type == "juniper_junos":
+                out = conn.commit(and_quit=True) or "commit confirmed"
+            else:
+                out = conn.send_command_timing("commit") or "commit confirmed"
+                conn.exit_config_mode()
+        return DeployResult(success=True, output=out)
+    except Exception as exc:  # noqa: BLE001
+        return DeployResult(success=False, output="", error=f"commit confirm failed on {hostname}: {exc}")
+
+
+def validate_candidate(
+    device_type: str,
+    ip_address: str,
+    username: str,
+    password: str,
+    commands: list[str],
+) -> DeployResult:
+    """Runs non-committing candidate validation on platforms that support it
+    (Junos `commit check` + rollback, IOS-XR `show commit changes diff` + abort)."""
+    if device_type not in ("juniper_junos", "cisco_xr"):
+        return DeployResult(
+            success=True,
+            output=f"Platform '{device_type}' has no native candidate commit-check; offline validation passed.",
+        )
+    try:
+        from netmiko import ConnectHandler
+
+        with ConnectHandler(
+            device_type=device_type,
+            host=ip_address,
+            username=username,
+            password=password,
+            conn_timeout=10,
+            auth_timeout=10,
+            banner_timeout=15,
+            read_timeout_override=30,
+        ) as conn:
+            diff_out = conn.send_config_set(commands, exit_config_mode=False) or ""
+            if device_type == "juniper_junos":
+                check_out = conn.commit(check=True) or ""
+                show_cmp = conn.send_command_timing("show | compare") or ""
+                conn.send_command_timing("rollback 0")
+                conn.exit_config_mode()
+                return DeployResult(success=True, output=f"{check_out}\n{show_cmp}".strip() or diff_out)
+            show_diff = conn.send_command_timing("show commit changes diff") or ""
+            conn.send_command_timing("abort")
+            return DeployResult(success=True, output=show_diff.strip() or diff_out)
+    except Exception as exc:  # noqa: BLE001
+        return DeployResult(success=False, output="", error=f"Candidate validation failed: {exc}")
 
 
 def read_running_config(

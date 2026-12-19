@@ -2164,6 +2164,34 @@ export default function Devices() {
   const [query, setQuery] = useState(searchParams.get("q") || "");
   const [vendorFilter, setVendorFilter] = useState<string>("all");
   const [deviceTypeFilter, setDeviceTypeFilter] = useState<string>("all");
+  const [endpointQuery, setEndpointQuery] = useState("");
+  const [endpointBusy, setEndpointBusy] = useState(false);
+  const [endpointResults, setEndpointResults] = useState<Array<{
+    device_id: string;
+    switch_hostname: string;
+    switch_ip: string;
+    mac_address: string;
+    ip_address?: string | null;
+    vlan_id?: number | null;
+    interface_name?: string | null;
+    is_trunk: boolean;
+  }> | null>(null);
+
+  const runEndpointLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (endpointQuery.trim().length < 2) return;
+    setEndpointBusy(true);
+    try {
+      const res = await api.get("/devices/locate-endpoint", {
+        params: { query: endpointQuery.trim() },
+      });
+      setEndpointResults(res.data);
+    } catch (err) {
+      toast.error(errorMessage(err, "Endpoint lookup failed"));
+    } finally {
+      setEndpointBusy(false);
+    }
+  };
   // Classification block strip above the toolbar (see CLASSIFICATION_BLOCKS
   // below): clicking a block either narrows the existing device list to
   // that device_type (setting deviceTypeFilter + this) or, for "ap",
@@ -3063,6 +3091,74 @@ export default function Devices() {
             </button>
             )}
         </div>
+      </div>
+
+      {/* End-Host Switchport Tracker (MAC / IP -> Switch + Port + VLAN) */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm space-y-2">
+        <form onSubmit={runEndpointLookup} className="flex items-center gap-2 flex-wrap">
+          <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+            End-Host Locator
+          </span>
+          <input
+            value={endpointQuery}
+            onChange={(e) => setEndpointQuery(e.target.value)}
+            placeholder="Locate IP or MAC (e.g. 10.0.10.42 or aa:bb:cc:11:22:33)…"
+            className="border border-slate-300 dark:border-slate-600 dark:bg-slate-800 rounded-full px-3 py-1 text-xs flex-1 min-w-[240px]"
+          />
+          <button
+            type="submit"
+            disabled={endpointBusy || endpointQuery.trim().length < 2}
+            className="text-xs font-semibold px-3 py-1 rounded-full bg-brandblue text-white hover:bg-navy disabled:opacity-50"
+          >
+            {endpointBusy ? "Searching…" : "Locate Port"}
+          </button>
+          {endpointResults !== null && (
+            <button
+              type="button"
+              onClick={() => {
+                setEndpointResults(null);
+                setEndpointQuery("");
+              }}
+              className="text-xs text-slate-400 hover:text-slate-600"
+            >
+              Clear
+            </button>
+          )}
+        </form>
+        {endpointResults !== null && (
+          endpointResults.length === 0 ? (
+            <p className="text-xs text-slate-400">No matching access-port MAC/IP entries found.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                    <th className="py-1 pr-3">Switch</th>
+                    <th className="py-1 pr-3">Port</th>
+                    <th className="py-1 pr-3">VLAN</th>
+                    <th className="py-1 pr-3">MAC</th>
+                    <th className="py-1">IP</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                  {endpointResults.map((r, i) => (
+                    <tr key={`${r.device_id}-${r.mac_address}-${i}`}>
+                      <td className="py-1 pr-3 font-sans font-semibold text-brandblue">
+                        <a href={`/devices/${r.device_id}`} className="hover:underline">
+                          {r.switch_hostname}
+                        </a>
+                      </td>
+                      <td className="py-1 pr-3 font-semibold">{r.interface_name || "—"}</td>
+                      <td className="py-1 pr-3">{r.vlan_id ?? "—"}</td>
+                      <td className="py-1 pr-3">{r.mac_address}</td>
+                      <td className="py-1">{r.ip_address || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        )}
       </div>
 
       {csvImportResult && (

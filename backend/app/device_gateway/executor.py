@@ -77,7 +77,20 @@ def execute(job: DeviceJobRequest, device: Device, db: Session) -> DeviceJobResu
             result = pm.backup_config() if hasattr(pm, "backup_config") else pm.get_running_config()
         elif job.operation == DeviceOperation.DEPLOY_CONFIG:
             config_text = job.params.get("config_text", "")
-            result = pm.deploy_config(config_text) if hasattr(pm, "deploy_config") else None
+            confirm_mins = job.params.get("confirm_timer_minutes")
+            result = (
+                pm.deploy_config(config_text, confirm_timer_minutes=confirm_mins)
+                if hasattr(pm, "deploy_config")
+                else None
+            )
+        elif job.operation == DeviceOperation.CONFIRM_COMMIT:
+            result = pm.confirm_commit() if hasattr(pm, "confirm_commit") else None
+        elif job.operation == DeviceOperation.VALIDATE_CANDIDATE:
+            config_text = job.params.get("config_text", "")
+            result = pm.validate_candidate(config_text) if hasattr(pm, "validate_candidate") else None
+        elif job.operation == DeviceOperation.POE_CYCLE_PORT:
+            iface = job.params.get("interface_name", "")
+            result = pm.poe_cycle_port(iface) if hasattr(pm, "poe_cycle_port") else None
         elif job.operation == DeviceOperation.ROLLBACK_CONFIG:
             config_text = job.params.get("config_text", "")
             result = pm.restore_config(config_text) if hasattr(pm, "restore_config") else None

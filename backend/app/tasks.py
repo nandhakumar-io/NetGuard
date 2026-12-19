@@ -1540,3 +1540,63 @@ def run_telemetry_retention_cleanup_task(self) -> dict[str, int]:
         db.close()
 
 
+@celery_app.task(
+    name="app.tasks.run_fhrp_poe_optics_sweep_task",
+    bind=True,
+    soft_time_limit=240,
+    time_limit=300,
+)
+def run_fhrp_poe_optics_sweep_task(self) -> dict[str, int]:
+    """Periodic sweep of FHRP (HSRP/VRRP/GLBP), PoE budgets, optical DOM
+    transceivers, and MAC address tables across SNMP-enabled active devices,
+    followed by fleet-wide FHRP split-brain correlation."""
+    from app.models.device import DeviceLifecycleState
+    from app.services import (
+        fhrp_poe_service,
+        mac_tracker_service,
+        optics_service,
+        redis_cache,
+    )
+    from app.services.wireless_service import build_snmp_auth
+
+    if not redis_cache.acquire_inflight_lock("fhrp_poe_optics:sweep", ttl_seconds=280):
+        return {"skipped_overlap": 1}
+
+    db = SessionLocal()
+    polled = 0
+    try:
+        devices = (
+            db.query(Device)
+            .filter(
+                Device.supports_snmp.is_(True),
+                Device.lifecycle_state != DeviceLifecycleState.DECOMMISSIONED,
+            )
+            .all()
+        )
+        for device in devices:
+            auth = build_snmp_auth(db, device)
+            if auth is None:
+                continue
+            try:
+                fp_data = fhrp_poe_service.poll_fhrp_and_poe(device.ip_address, auth)
+                fhrp_poe_service.persist_fhrp_and_poe(db, device, fp_data)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                optics_service.sync_device_optics(db, device, auth)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                mac_tracker_service.sync_device_mac_table(db, device, auth)
+            except Exception:  # noqa: BLE001
+                pass
+            polled += 1
+
+        issues = fhrp_poe_service.detect_fleet_fhrp_anomalies(db, raise_alerts=True)
+        return {"devices_polled": polled, "fhrp_issues": len(issues)}
+    finally:
+        redis_cache.release_inflight_lock("fhrp_poe_optics:sweep")
+        db.close()
+
+
+

@@ -162,6 +162,39 @@ def _gateway_check_overrides(device: Device, actor_email: str) -> dict[str, call
     }
 
 
+def _fetch_raw_op_state(device: Device, actor_email: str) -> dict:
+    """Fetches current BGP & OSPF summary counts via the Device Gateway."""
+    import json as _json
+
+    def _get(op: DeviceOperation) -> dict | None:
+        try:
+            res = device_job_service.submit_job_sync(
+                tenant_id=str(device.tenant_id),
+                device_id=str(device.id),
+                operation=op,
+                params={},
+                requested_by=actor_email,
+            )
+            return _json.loads(res.output) if res.output else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    return health_monitor.summarize_operational_state(
+        _get(DeviceOperation.GET_BGP_NEIGHBORS),
+        _get(DeviceOperation.GET_OSPF_NEIGHBORS),
+    )
+
+
+def _make_op_state_diff_fn(device: Device, actor_email: str, before_state: dict, diff_holder: dict):
+    def _fn() -> health_monitor.CheckOutcome:
+        after_state = _fetch_raw_op_state(device, actor_email)
+        outcome, report = health_monitor.compare_operational_state(before_state, after_state)
+        diff_holder["report"] = report
+        return outcome
+
+    return _fn
+
+
 def target_device_ids(cr: ChangeRequest) -> list[uuid.UUID]:
     """The full set of devices a change request targets: the primary
     `device_id` plus any `additional_device_ids` (SRS 6.6 multi-device
@@ -667,12 +700,40 @@ def run_deployment_for_device(db: Session, cr: ChangeRequest, device_id: uuid.UU
         except Exception:  # noqa: BLE001 -- integrity check is additive; a service error here must not itself block deployment
             logger.exception("Fabric configuration-integrity check raised unexpectedly for CR %s", cr.id)
 
+    enabled_checks = None
+    if device.enabled_health_checks:
+        try:
+            import json as _json
+            parsed = _json.loads(device.enabled_health_checks)
+            if isinstance(parsed, list) and parsed:
+                enabled_checks = set(parsed)
+        except (ValueError, TypeError):
+            enabled_checks = None
+
+    pre_op_state = None
+    op_state_holder: dict = {}
+    if enabled_checks and "op_state_diff" in enabled_checks:
+        try:
+            pre_op_state = _fetch_raw_op_state(device, actor_email)
+        except Exception:  # noqa: BLE001
+            pre_op_state = None
+
     _log_deployment(db, deployment.id, "DEPLOY", "Deploying requested configuration lines...")
+
+    deploy_params: dict = {"config_text": cr.proposed_config}
+    if getattr(cr, "confirm_timer_minutes", None):
+        deploy_params["confirm_timer_minutes"] = cr.confirm_timer_minutes
+        _log_deployment(
+            db,
+            deployment.id,
+            "DEPLOY",
+            f"Hardware auto-revert timer armed ({cr.confirm_timer_minutes}m commit-confirmed if supported).",
+        )
 
     try:
         deploy_job_result = device_job_service.submit_job_sync(
             tenant_id=str(device.tenant_id), device_id=str(device.id),
-            operation=DeviceOperation.DEPLOY_CONFIG, params={"config_text": cr.proposed_config},
+            operation=DeviceOperation.DEPLOY_CONFIG, params=deploy_params,
             requested_by=actor_email, change_request_id=str(cr.id),
             timeout_seconds=120.0,  # config pushes can run longer than the 30s default
         )
@@ -720,16 +781,6 @@ def run_deployment_for_device(db: Session, cr: ChangeRequest, device_id: uuid.UU
     # after deploy isn't enough. Stops early on the first failing round.
     _log_deployment(db, deployment.id, "VERIFY", "Initiating health monitoring sweeps across all vectors...")
 
-    enabled_checks = None
-    if device.enabled_health_checks:
-        try:
-            import json as _json
-            parsed = _json.loads(device.enabled_health_checks)
-            if isinstance(parsed, list) and parsed:
-                enabled_checks = set(parsed)
-        except (ValueError, TypeError):
-            enabled_checks = None
-
     if enabled_checks:
         skipped = sorted(set(health_monitor.ALL_CHECKS.keys()) - enabled_checks)
         if skipped:
@@ -747,7 +798,15 @@ def run_deployment_for_device(db: Session, cr: ChangeRequest, device_id: uuid.UU
         enabled_checks=enabled_checks,
         traffic_impact_fn=_make_traffic_impact_fn(db, traffic_baseline) if traffic_baseline else None,
         remote_check_overrides=_gateway_check_overrides(device, actor_email) if settings.DEVICE_GATEWAY_ENABLED else None,
+        op_state_fn=(
+            _make_op_state_diff_fn(device, actor_email, pre_op_state, op_state_holder)
+            if pre_op_state is not None
+            else None
+        ),
     )
+    if "report" in op_state_holder:
+        deployment.op_state_diff = op_state_holder["report"]
+
     for round_ in monitoring.rounds:
         _log_deployment(db, deployment.id, "VERIFY", f"Completed verification round {round_.round_number} (t+{round_.elapsed_seconds}s). Passed: {len([o for o in round_.outcomes if o.passed])}/{len(round_.outcomes)}")
         for outcome in round_.outcomes:
@@ -766,6 +825,20 @@ def run_deployment_for_device(db: Session, cr: ChangeRequest, device_id: uuid.UU
     outcomes = monitoring.rounds[-1].outcomes  # most recent round, for failure detail below
 
     if healthy:
+        if getattr(cr, "confirm_timer_minutes", None) and deployment_engine.supports_native_commit_confirm(netmiko_type):
+            try:
+                device_job_service.submit_job_sync(
+                    tenant_id=str(device.tenant_id),
+                    device_id=str(device.id),
+                    operation=DeviceOperation.CONFIRM_COMMIT,
+                    params={},
+                    requested_by=actor_email,
+                    change_request_id=str(cr.id),
+                )
+                _log_deployment(db, deployment.id, "VERIFY", "Confirmed pending commit-confirmed transaction on device.")
+            except (device_job_service.DeviceJobFailedError, device_job_service.DeviceJobTimeoutError) as exc:
+                _log_deployment(db, deployment.id, "VERIFY", f"Commit confirmation warning: {exc}", "WARN")
+
         deployment.status = DeploymentStatus.SUCCEEDED
         db.commit()
 

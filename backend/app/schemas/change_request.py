@@ -2,7 +2,7 @@ import datetime
 import json
 import uuid
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.change_request import ChangePriority, ChangeStatus
 
@@ -26,6 +26,8 @@ class ChangeRequestCreate(ChangeRequestBase):
     # wait out its health-monitoring window, and only then fan the rest of
     # the devices out. No-op when the CR targets a single device.
     canary_enabled: bool = False
+    # Hardware dead-man's switch (commit confirmed N minutes)
+    confirm_timer_minutes: int | None = Field(default=None, ge=1, le=60)
     # Auto-link (postmortem traceability): set when this CR is being
     # submitted directly from an Alert Center alert as its remediation.
     # See app.models.change_request.ChangeRequest.triggering_alert_id.
@@ -143,6 +145,7 @@ class ChangeRequestRead(ChangeRequestBase):
     dual_approval_reason: str | None = None
     first_approved_by: uuid.UUID | None = None
     canary_enabled: bool = False
+    confirm_timer_minutes: int | None = None
     # Parsed from the model's JSON-encoded Text column (see
     # app.models.change_request.ChangeRequest.additional_device_ids) --
     # the extra devices this CR fans out to alongside device_id (SRS 6.6
@@ -305,4 +308,14 @@ class CombinedValidationReport(BaseModel):
     risk_classification: str | None = None
     blast_radius_devices: int | None = None
     reasons: list[str]
+
+
+class CandidateDryRunResponse(BaseModel):
+    change_request_id: uuid.UUID
+    device_id: uuid.UUID
+    hostname: str
+    passed: bool
+    native_commit_confirm_supported: bool
+    output: str
+    error: str | None = None
 

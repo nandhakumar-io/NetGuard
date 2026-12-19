@@ -304,7 +304,7 @@ class ProtocolManager:
 
         return self._get_running_config_ssh(username, password)
 
-    def deploy_config(self, config_text: str) -> ProtocolResult:
+    def deploy_config(self, config_text: str, confirm_timer_minutes: int | None = None) -> ProtocolResult:
         protocol = select_protocol(self.device)
         if protocol == "cloud_api":
             token = credential_service.get_api_token(self.device)
@@ -353,11 +353,77 @@ class ProtocolManager:
         device_type = _netmiko_device_type(self.device)
         commands = [line for line in config_text.splitlines() if line.strip()]
         result = deployment_engine.deploy_config(
-            self.device.hostname, self.device.ip_address, device_type, username, password, commands
+            self.device.hostname,
+            self.device.ip_address,
+            device_type,
+            username,
+            password,
+            commands,
+            confirm_timer_minutes=confirm_timer_minutes,
         )
         return self._record(
             protocol="ssh", operation="deploy_config", success=result.success,
             request="\n".join(commands), response=result.output, http_status=None,
+            error=result.error, execution_time_ms=0.0,
+        )
+
+    def confirm_commit(self) -> ProtocolResult:
+        creds = self._safe_credentials(protocol="ssh", operation="confirm_commit")
+        if isinstance(creds, ProtocolResult):
+            return creds
+        username, password = creds
+        device_type = _netmiko_device_type(self.device)
+        result = deployment_engine.confirm_commit(
+            self.device.hostname, self.device.ip_address, device_type, username, password
+        )
+        return self._record(
+            protocol="ssh", operation="confirm_commit", success=result.success,
+            request="commit", response=result.output, http_status=None,
+            error=result.error, execution_time_ms=0.0,
+        )
+
+    def validate_candidate(self, config_text: str) -> ProtocolResult:
+        creds = self._safe_credentials(protocol="ssh", operation="validate_candidate")
+        if isinstance(creds, ProtocolResult):
+            return creds
+        username, password = creds
+        device_type = _netmiko_device_type(self.device)
+        commands = [line for line in config_text.splitlines() if line.strip()]
+        result = deployment_engine.validate_candidate(
+            device_type, self.device.ip_address, username, password, commands
+        )
+        return self._record(
+            protocol="ssh", operation="validate_candidate", success=result.success,
+            request="\n".join(commands), response=result.output, http_status=None,
+            error=result.error, execution_time_ms=0.0,
+        )
+
+    def poe_cycle_port(self, interface_name: str) -> ProtocolResult:
+        """Bouncing PoE inline power on an access port (power inline never -> auto)."""
+        import re as _re
+
+        clean_if = (interface_name or "").strip()
+        if not clean_if or not _re.match(r"^[A-Za-z0-9/._:-]+$", clean_if):
+            return self._record(
+                protocol="ssh", operation="poe_cycle_port", success=False,
+                request=clean_if, response=None, http_status=None,
+                error="Invalid interface name", execution_time_ms=0.0,
+            )
+        creds = self._safe_credentials(protocol="ssh", operation="poe_cycle_port")
+        if isinstance(creds, ProtocolResult):
+            return creds
+        username, password = creds
+        device_type = _netmiko_device_type(self.device)
+        if "juniper" in device_type:
+            cmds = [f"set poe interface {clean_if} disable", f"delete poe interface {clean_if} disable"]
+        else:
+            cmds = [f"interface {clean_if}", "power inline never", "power inline auto"]
+        result = deployment_engine.deploy_config(
+            self.device.hostname, self.device.ip_address, device_type, username, password, cmds, max_attempts=1
+        )
+        return self._record(
+            protocol="ssh", operation="poe_cycle_port", success=result.success,
+            request="\n".join(cmds), response=result.output, http_status=None,
             error=result.error, execution_time_ms=0.0,
         )
 

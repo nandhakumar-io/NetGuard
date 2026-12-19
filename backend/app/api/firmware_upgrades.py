@@ -104,6 +104,31 @@ def preview_reboot_impact(
     )
 
 
+@router.get("/plan/{device_id}", response_model=dict)
+def preview_upgrade_plan(
+    device_id: uuid.UUID,
+    image_filename: str = Query(..., min_length=1),
+    target_version: str = Query(..., min_length=1),
+    image_sha256: str | None = Query(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """Returns the vendor-specific CLI commands (pre-check, verify, install, reload)
+    for upgrading the specified device."""
+    device = db.get(Device, device_id)
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        return firmware_upgrade_service.build_vendor_upgrade_plan(
+            device,
+            image_filename=image_filename,
+            target_version=target_version,
+            image_sha256=image_sha256,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.get("", response_model=list[FirmwareUpgradeRead])
 def list_jobs(
     device_id: uuid.UUID | None = None,

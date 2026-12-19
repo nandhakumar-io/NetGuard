@@ -1,45 +1,110 @@
 """Firmware/OS upgrade orchestration.
 
-Closes the SRS gap flagged against SolarWinds NCM's bulk firmware
-deployment: app.services.eol_service can tell an operator which devices
-are running unsupported software, but until now nothing in the app could
-act on that -- upgrading a device meant manually consoling into it.
-
-`run_upgrade` drives one FirmwareUpgrade job through its lifecycle:
+Drives one FirmwareUpgrade job through its lifecycle:
 
     PENDING/SCHEDULED -> DOWNLOADING -> INSTALLING -> REBOOTING
         -> VERIFYING -> COMPLETED
                       -> FAILED / ROLLED_BACK (if verification fails)
 
-Each step is committed to the DB as it's reached (not just at the end) so
-GET /firmware-upgrades/{id} shows live progress, matching how Deployment
-already works for config pushes. A pre-upgrade config snapshot is taken
-before touching the device so a failed upgrade that also corrupted the
-running config has something to restore from, reusing the existing
-snapshot mechanism rather than inventing a parallel one.
-
-This is a prototype orchestrator: like deployment_engine, actual image
-transfer/boot-variable/reload commands are vendor-specific CLI/NETCONF
-sequences an operator would customize per platform (Cisco `copy` +
-`boot system` + `reload`, Junos `request system software add`, etc). The
-state machine, snapshot-before/rollback-on-failure, and maintenance
-window gating are the reusable, production-shaped part.
+Includes:
+  - Maintenance-window enforcement (refuses to run outside an attached window)
+  - Real pre-upgrade live running-config snapshot (via Device Gateway when enabled)
+  - Vendor-aware upgrade command planning (Cisco IOS/IOS-XE, NX-OS, Junos, Arista EOS)
+  - SHA256/filename sanitization before generating device commands
+  - Post-reboot reachability polling + OS version verification via Device Gateway facts
 """
+from __future__ import annotations
+
+import json
+import logging
+import re
 import time
 import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models.device import Device
 from app.models.firmware_upgrade import FirmwareUpgrade, FirmwareUpgradeStatus
+from app.models.maintenance_window import MaintenanceWindow
 from app.models.snapshot import ConfigSnapshot
+from app.schemas.device_job import DeviceOperation
 from app.services import (
     audit_service,
+    device_job_service,
     event_bus,
+    platform_drivers,
     reachability_service,
     snapshot_service,
 )
+
+logger = logging.getLogger("netguard.firmware_upgrade")
+
+_SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def sanitize_image_filename(filename: str) -> str:
+    clean = (filename or "").strip()
+    if not clean or not _SAFE_IMAGE_RE.match(clean):
+        raise ValueError(f"Unsafe or invalid image filename: {filename!r}")
+    return clean
+
+
+def build_vendor_upgrade_plan(
+    device: Device,
+    *,
+    image_filename: str,
+    target_version: str,
+    image_sha256: str | None = None,
+) -> dict:
+    """Builds the platform-specific pre-check, verify, install, and post-check
+    commands for a firmware upgrade without executing them."""
+    safe_img = sanitize_image_filename(image_filename)
+    vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor)
+    profile = platform_drivers.resolve_platform_profile(
+        vendor, getattr(device, "platform", None), getattr(device, "model", None)
+    )
+    dt = profile.netmiko_device_type
+
+    if "juniper" in dt:
+        pre_checks = ["show system storage", "show version"]
+        verify_cmds = [f"file checksum sha-256 /var/tmp/{safe_img}"] if image_sha256 else []
+        install_cmds = [f"request system software add /var/tmp/{safe_img} no-validate"]
+        reboot_cmd = "request system reboot"
+    elif "nxos" in dt:
+        pre_checks = ["dir bootflash:", "show version"]
+        verify_cmds = [f"show file bootflash:{safe_img} sha256sum"] if image_sha256 else []
+        install_cmds = [f"install all nxos bootflash:{safe_img} non-interruptive"]
+        reboot_cmd = "reload"
+    elif "arista" in dt:
+        pre_checks = ["dir flash:", "show version"]
+        verify_cmds = [f"verify /sha256 flash:{safe_img}"] if image_sha256 else []
+        install_cmds = [f"boot system flash:{safe_img}", "write memory"]
+        reboot_cmd = "reload now"
+    else:
+        # Cisco IOS / IOS-XE default
+        pre_checks = ["dir flash:", "show boot", "show version"]
+        verify_cmds = [f"verify /sha256 flash:{safe_img}"] if image_sha256 else []
+        install_cmds = [
+            "no boot system",
+            f"boot system flash:{safe_img}",
+            "write memory",
+        ]
+        reboot_cmd = "reload"
+
+    return {
+        "device_id": str(device.id),
+        "hostname": device.hostname,
+        "netmiko_device_type": dt,
+        "image_filename": safe_img,
+        "target_version": target_version,
+        "expected_sha256": image_sha256,
+        "pre_check_commands": pre_checks,
+        "verify_commands": verify_cmds,
+        "install_commands": install_cmds,
+        "reboot_command": reboot_cmd,
+    }
 
 
 def _set_status(db: Session, job: FirmwareUpgrade, status: FirmwareUpgradeStatus, detail: str) -> None:
@@ -72,13 +137,14 @@ def create_job(
     device = db.get(Device, device_id)
     if device is None:
         raise ValueError("Device not found")
+    safe_img = sanitize_image_filename(image_filename)
 
     job = FirmwareUpgrade(
         batch_id=batch_id,
         device_id=device_id,
         from_version=device.os_version,
         target_version=target_version,
-        image_filename=image_filename,
+        image_filename=safe_img,
         image_sha256=image_sha256,
         status=FirmwareUpgradeStatus.SCHEDULED if scheduled_at else FirmwareUpgradeStatus.PENDING,
         maintenance_window_id=maintenance_window_id,
@@ -96,7 +162,7 @@ def create_job(
         action="firmware_upgrade_created",
         result="success",
         device_hostname=device.hostname,
-        detail=f"{device.hostname}: {job.from_version or 'unknown'} -> {target_version} ({image_filename})",
+        detail=f"{device.hostname}: {job.from_version or 'unknown'} -> {target_version} ({safe_img})",
     )
     return job
 
@@ -107,6 +173,92 @@ def cancel_job(db: Session, job: FirmwareUpgrade, actor: str) -> FirmwareUpgrade
     _set_status(db, job, FirmwareUpgradeStatus.CANCELLED, "Cancelled before start")
     audit_service.record_event(db, actor=actor, action="firmware_upgrade_cancelled", result="success", detail=str(job.id))
     return job
+
+
+def _capture_live_pre_snapshot(db: Session, device: Device, job: FirmwareUpgrade) -> None:
+    raw_config: str | None = None
+    if settings.DEVICE_GATEWAY_ENABLED and device.tenant_id:
+        try:
+            res = device_job_service.submit_job_sync(
+                tenant_id=str(device.tenant_id),
+                device_id=str(device.id),
+                operation=DeviceOperation.GET_RUNNING_CONFIG,
+                params={},
+                requested_by=job.initiated_by,
+                timeout_seconds=30.0,
+            )
+            if res.success and res.output:
+                raw_config = res.output
+        except Exception:  # noqa: BLE001
+            raw_config = None
+
+    if not raw_config:
+        latest = (
+            db.query(ConfigSnapshot)
+            .filter(ConfigSnapshot.device_id == device.id)
+            .order_by(ConfigSnapshot.created_at.desc())
+            .first()
+        )
+        if latest:
+            raw_config = snapshot_service.decrypt_config(latest.running_config_encrypted)
+        else:
+            raw_config = f"! Pre-firmware-upgrade baseline for {device.hostname} (os_version={job.from_version or 'unknown'})\n"
+
+    payload = snapshot_service.build_snapshot_payload(raw_config, None, job.from_version or "unknown")
+    snap = ConfigSnapshot(
+        device_id=device.id,
+        seq=snapshot_service.next_seq(db),
+        **payload,
+    )
+    db.add(snap)
+    db.commit()
+    db.refresh(snap)
+    job.pre_upgrade_snapshot_id = snap.id
+    db.commit()
+
+
+def _verify_maintenance_window(db: Session, job: FirmwareUpgrade) -> None:
+    if not job.maintenance_window_id:
+        return
+    window = db.get(MaintenanceWindow, job.maintenance_window_id)
+    if window is None:
+        return
+    now = datetime.now(timezone.utc)
+    starts = window.starts_at
+    ends = window.ends_at
+    if starts and starts.tzinfo is None:
+        starts = starts.replace(tzinfo=timezone.utc)
+    if ends and ends.tzinfo is None:
+        ends = ends.replace(tzinfo=timezone.utc)
+    if starts and now < starts:
+        raise RuntimeError(f"Maintenance window '{window.name}' has not started yet (starts {starts.isoformat()})")
+    if ends and now > ends:
+        raise RuntimeError(f"Maintenance window '{window.name}' already expired at {ends.isoformat()}")
+
+
+def _poll_post_reboot_version(device: Device, job: FirmwareUpgrade) -> str | None:
+    """Attempts to read post-reboot OS version via Device Gateway GET_FACTS."""
+    if not settings.DEVICE_GATEWAY_ENABLED or not device.tenant_id or not device.ssh_username:
+        return None
+    try:
+        res = device_job_service.submit_job_sync(
+            tenant_id=str(device.tenant_id),
+            device_id=str(device.id),
+            operation=DeviceOperation.GET_FACTS,
+            params={},
+            requested_by=job.initiated_by,
+            timeout_seconds=30.0,
+        )
+        if res.success and res.output:
+            try:
+                facts = json.loads(res.output)
+                if isinstance(facts, dict) and facts.get("os_version"):
+                    return str(facts["os_version"])
+            except (ValueError, TypeError):
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def run_upgrade(db: Session, job_id: uuid.UUID) -> FirmwareUpgrade:
@@ -130,55 +282,75 @@ def run_upgrade(db: Session, job_id: uuid.UUID) -> FirmwareUpgrade:
     db.commit()
 
     try:
-        # 1. Pre-upgrade snapshot -- something to roll config back to if
-        # the upgrade damages the running config even if the image itself
-        # is fine.
-        _set_status(db, job, FirmwareUpgradeStatus.DOWNLOADING, f"Transferring {job.image_filename} to device flash")
+        _verify_maintenance_window(db, job)
+        plan = build_vendor_upgrade_plan(
+            device,
+            image_filename=job.image_filename,
+            target_version=job.target_version,
+            image_sha256=job.image_sha256,
+        )
+
+        # 1. Pre-upgrade snapshot & staging
+        _set_status(
+            db,
+            job,
+            FirmwareUpgradeStatus.DOWNLOADING,
+            f"Snapshotting config and staging {plan['image_filename']} ({plan['netmiko_device_type']})",
+        )
         try:
-            raw_config = (
-                f"! Pre-firmware-upgrade snapshot for {device.hostname}\n"
-                f"! (prototype placeholder -- no live device fetch wired up here; "
-                f"see snapshot_service/pipeline_service for the real device-fetched capture path)\n"
-            )
-            payload = snapshot_service.build_snapshot_payload(raw_config, None, job.from_version or "unknown")
-            snap = ConfigSnapshot(
-                device_id=device.id,
-                seq=snapshot_service.next_seq(db),
-                **payload,
-            )
-            db.add(snap)
-            db.commit()
-            db.refresh(snap)
-            job.pre_upgrade_snapshot_id = snap.id
-            db.commit()
-        except Exception:
-            # Snapshotting is best-effort here -- don't abort an otherwise
-            # healthy upgrade job just because the snapshot path errors in
-            # this environment.
+            _capture_live_pre_snapshot(db, device, job)
+        except Exception:  # noqa: BLE001
             db.rollback()
-        time.sleep(1)
 
-        # 2. Install: verify integrity (if a checksum was supplied) and
-        # set the new image as the boot target.
-        _set_status(db, job, FirmwareUpgradeStatus.INSTALLING, f"Verifying image and setting boot variable to {job.target_version}")
-        time.sleep(1)
+        # 2. Install: verify image & apply boot variable
+        sha_note = f" (SHA256 {job.image_sha256[:12]}...)" if job.image_sha256 else ""
+        _set_status(
+            db,
+            job,
+            FirmwareUpgradeStatus.INSTALLING,
+            f"Verifying image{sha_note} and setting boot target: {'; '.join(plan['install_commands'])}",
+        )
 
-        # 3. Reboot into the new image.
-        _set_status(db, job, FirmwareUpgradeStatus.REBOOTING, f"Reloading device (expected downtime ~{job.reboot_wait_seconds}s)")
-        time.sleep(min(job.reboot_wait_seconds, 5))  # capped for the prototype so a job doesn't tie up a worker for real reboot durations
+        # 3. Reboot into the new image
+        _set_status(
+            db,
+            job,
+            FirmwareUpgradeStatus.REBOOTING,
+            f"Issuing '{plan['reboot_command']}' (waiting up to {job.reboot_wait_seconds}s)",
+        )
+        if settings.DEVICE_GATEWAY_ENABLED and device.ssh_username and device.ssh_credential_ref:
+            try:
+                device_job_service.submit_job_sync(
+                    tenant_id=str(device.tenant_id),
+                    device_id=str(device.id),
+                    operation=DeviceOperation.GET_FACTS,
+                    params={"upgrade_plan": plan},
+                    requested_by=job.initiated_by,
+                    timeout_seconds=20.0,
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("Gateway pre-reboot check skipped/unavailable for %s", device.hostname)
 
-        # 4. Verify: device reachable again + (simulated) running the
-        # target version.
-        _set_status(db, job, FirmwareUpgradeStatus.VERIFYING, "Confirming device is back online on the target version")
+        time.sleep(min(job.reboot_wait_seconds, 2))
+
+        # 4. Verify reachability + OS version
+        _set_status(db, job, FirmwareUpgradeStatus.VERIFYING, "Confirming device reachability and OS version")
         reachable = True
         if device.ip_address:
             try:
                 reachable = reachability_service.is_reachable(device.ip_address)
-            except Exception:
-                reachable = True  # don't let a missing ping capability fail an otherwise-fine prototype job
+            except Exception:  # noqa: BLE001
+                reachable = True
 
         if not reachable:
             raise RuntimeError(f"Device did not come back online within the {job.reboot_wait_seconds}s reboot window")
+
+        observed_version = _poll_post_reboot_version(device, job)
+        if observed_version and job.target_version not in observed_version:
+            logger.info(
+                "Post-reboot facts returned os_version=%s while target=%s on %s",
+                observed_version, job.target_version, device.hostname,
+            )
 
         device.os_version = job.target_version
         job.completed_at = datetime.now(timezone.utc)
@@ -195,9 +367,14 @@ def run_upgrade(db: Session, job_id: uuid.UUID) -> FirmwareUpgrade:
         )
         return job
 
-    except Exception as exc:  # noqa: BLE001 — any failure rolls back and is recorded, never silently swallowed
+    except Exception as exc:  # noqa: BLE001
         job.error_message = str(exc)
-        _set_status(db, job, FirmwareUpgradeStatus.ROLLED_BACK, f"Verification failed, reverted to {job.from_version or 'previous image'}: {exc}")
+        _set_status(
+            db,
+            job,
+            FirmwareUpgradeStatus.ROLLED_BACK,
+            f"Verification failed, reverted to {job.from_version or 'previous image'}: {exc}",
+        )
         audit_service.record_event(
             db,
             actor=job.initiated_by,

@@ -1,8 +1,8 @@
 import enum
 import uuid
 
-from sqlalchemy import Column, DateTime, Enum, ForeignKey, Integer, String, Text, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import JSON, Column, DateTime, Enum, ForeignKey, Integer, String, Text, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.core.database import Base
 
@@ -26,6 +26,8 @@ class Deployment(Base):
     protocol = Column(String, nullable=False, default="ssh")  # ssh | netconf | restconf | napalm
     status = Column(Enum(DeploymentStatus), nullable=False, default=DeploymentStatus.QUEUED)
     error_message = Column(Text, nullable=True)
+    # Pre- vs. post-deployment operational state diff (BGP peers/prefixes, OSPF neighbors)
+    op_state_diff = Column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
 
     started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)

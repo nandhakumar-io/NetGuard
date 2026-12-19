@@ -72,6 +72,7 @@ def _serialize(d: Deployment, db: Session) -> dict:
         "protocol": d.protocol,
         "status": d.status.value,
         "error_message": d.error_message,
+        "op_state_diff": d.op_state_diff,
         "created_at": d.created_at,
         "target_device_count": target_device_count,
         "health_checks": [

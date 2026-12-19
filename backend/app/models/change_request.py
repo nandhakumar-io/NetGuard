@@ -118,6 +118,11 @@ class ChangeRequest(Base):
     # all. See app.tasks.run_deployment_pipeline_task / canary_gate_task.
     canary_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
 
+    # Hardware dead-man's switch (commit confirmed N minutes / configure revert
+    # timer): when set, deployment_engine arms an on-device auto-rollback timer
+    # and only confirms the commit once post-deploy health checks pass.
+    confirm_timer_minutes = Column(Integer, nullable=True)
+
     # Automated Validation Engine (SRS 6.4 / FR-5): result of the last
     # validation_engine.validate_syntax() run against this CR's
     # proposed_config. Re-checked (and refreshed) at both submission and

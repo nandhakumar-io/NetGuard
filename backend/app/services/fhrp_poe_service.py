@@ -108,6 +108,7 @@ def _walk_fhrp_protocol(
                 "protocol": protocol,
                 "if_index": if_index,
                 "group": group,
+                "group_id": group,
                 "state": state_names.get(state_code, f"unknown({state_code})"),
                 "virtual_ip": raw_vip.get(index),
                 "is_active": state_code == active_value,
@@ -120,13 +121,7 @@ def _walk_fhrp_protocol(
 
 def walk_hsrp_vrrp_state(ip_address: str, auth: "SnmpAuthConfig", timeout: float = 3.0) -> list[dict]:
     """Walks all three FHRP protocols (HSRP, VRRP, GLBP) on a device and
-    returns the combined, normalized group list. A device only ever
-    implements at most one of these MIBs in practice (HSRP/GLBP are
-    Cisco proprietary and mutually exclusive on the same interface;
-    VRRP is what non-Cisco gear speaks instead), so this is safe to call
-    unconditionally per-device without pre-checking vendor -- exactly
-    the same "best-effort, empty walk = not applicable" convention as
-    walk_switchport_vlans/walk_stp_edge_ports.
+    returns the combined, normalized group list.
     """
     rows: list[dict] = []
     rows += _walk_fhrp_protocol(ip_address, auth, timeout, "hsrp", _OID_HSRP_STATE, _OID_HSRP_VIP, _HSRP_STATE_NAMES, active_value="6")
@@ -136,27 +131,10 @@ def walk_hsrp_vrrp_state(ip_address: str, auth: "SnmpAuthConfig", timeout: float
 
 
 def find_fhrp_issues(fhrp_rows: list[dict]) -> list[dict]:
-    """Groups the flat row list from walk_hsrp_vrrp_state by
-    (protocol, if_index, group) -- the actual failover-group identity --
-    and flags the two scenarios that matter operationally:
-
-      * "no_active": every member of the group is in a non-active state
-        (standby/listen/backup/etc, or the group has exactly one row and
-        it isn't active). This is only meaningful once you can see *all*
-        routers in the group, so this function is meant to be called
-        against rows aggregated across every device in the group's
-        subnet, not a single device's rows in isolation -- see
-        poll_fhrp_and_poe's docstring for why persisting rows (rather
-        than just alerting inline per-device) is the real fix.
-      * "split_brain": more than one member of the group is active at
-        the same time -- both think they own the virtual IP.
-
-    Returns a list of {"protocol", "group", "virtual_ip", "issue",
-    "member_count", "active_count"} dicts, one per problem group.
-    """
     by_group: dict[tuple, list[dict]] = {}
     for row in fhrp_rows:
-        key = (row["protocol"], row["group"], row.get("virtual_ip"))
+        grp = row.get("group") or row.get("group_id")
+        key = (row["protocol"], grp, row.get("virtual_ip"))
         by_group.setdefault(key, []).append(row)
 
     issues = []
@@ -164,13 +142,25 @@ def find_fhrp_issues(fhrp_rows: list[dict]) -> list[dict]:
         active_count = sum(1 for m in members if m["is_active"])
         if active_count == 0:
             issues.append({
-                "protocol": protocol, "group": group, "virtual_ip": vip,
-                "issue": "no_active", "member_count": len(members), "active_count": 0,
+                "protocol": protocol,
+                "group": group,
+                "group_id": group,
+                "virtual_ip": vip,
+                "issue": "no_active",
+                "member_count": len(members),
+                "active_count": 0,
+                "detail": f"{protocol.upper()} group {group} ({vip or 'no VIP'}): no active member across {len(members)} peer(s)",
             })
         elif active_count > 1:
             issues.append({
-                "protocol": protocol, "group": group, "virtual_ip": vip,
-                "issue": "split_brain", "member_count": len(members), "active_count": active_count,
+                "protocol": protocol,
+                "group": group,
+                "group_id": group,
+                "virtual_ip": vip,
+                "issue": "split_brain",
+                "member_count": len(members),
+                "active_count": active_count,
+                "detail": f"{protocol.upper()} group {group} ({vip or 'no VIP'}): SPLIT-BRAIN ({active_count} active members)",
             })
     return issues
 
@@ -275,4 +265,149 @@ def poll_fhrp_and_poe(ip_address: str, auth: "SnmpAuthConfig", timeout: float = 
         "fhrp_groups": fhrp_rows,
         "fhrp_issues": find_fhrp_issues(fhrp_rows),
         "poe": poe,
+    }
+
+
+def persist_fhrp_and_poe(db, device, data: dict) -> None:
+    """Replaces the current-state FHRP & PoE rows for `device` in the DB so
+    fleet-wide split-brain correlation and historical PoE tracking work across
+    devices."""
+    from datetime import datetime, timezone
+
+    from app.models.network_ops import FhrpGroupState, PoeSwitchStatus
+
+    now = datetime.now(timezone.utc)
+    db.query(FhrpGroupState).filter(FhrpGroupState.device_id == device.id).delete()
+    for row in data.get("fhrp_groups") or []:
+        db.add(
+            FhrpGroupState(
+                tenant_id=device.tenant_id,
+                device_id=device.id,
+                protocol=row["protocol"],
+                if_index=str(row["if_index"]),
+                group_id=str(row.get("group_id") or row["group"]),
+                state=row["state"],
+                virtual_ip=row.get("virtual_ip"),
+                is_active=bool(row.get("is_active")),
+                polled_at=now,
+            )
+        )
+
+    poe = data.get("poe")
+    db.query(PoeSwitchStatus).filter(PoeSwitchStatus.device_id == device.id).delete()
+    if poe and isinstance(poe.get("pses"), list):
+        powered_ports = int(poe.get("powered_port_count") or 0)
+        for pse in poe["pses"]:
+            db.add(
+                PoeSwitchStatus(
+                    tenant_id=device.tenant_id,
+                    device_id=device.id,
+                    pse_index=str(pse["pse_index"]),
+                    consumption_mw=int(pse.get("consumption_mw") or 0),
+                    usage_threshold_percent=pse.get("usage_threshold_percent"),
+                    powered_port_count=powered_ports,
+                    polled_at=now,
+                )
+            )
+    db.commit()
+
+
+def detect_fleet_fhrp_anomalies(db, *, tenant_id=None, raise_alerts: bool = True) -> list[dict]:
+    """Aggregates persisted FhrpGroupState rows across all devices in the fleet
+    (grouped by protocol, group_id, virtual_ip) to detect cross-device
+    split-brain (2+ active routers) and no-active failover groups."""
+    from app.models.alert import AlertSeverity, AlertSource
+    from app.models.device import Device
+    from app.models.network_ops import FhrpGroupState
+    from app.services import alert_service
+
+    q = db.query(FhrpGroupState, Device.hostname).join(Device, FhrpGroupState.device_id == Device.id)
+    if tenant_id is not None:
+        q = q.filter(FhrpGroupState.tenant_id == tenant_id)
+    rows = q.all()
+
+    flat_rows = [
+        {
+            "protocol": g.protocol,
+            "group": g.group_id,
+            "group_id": g.group_id,
+            "if_index": g.if_index,
+            "virtual_ip": g.virtual_ip,
+            "is_active": g.is_active,
+            "state": g.state,
+            "device_id": str(g.device_id),
+            "hostname": hostname,
+            "_raw_device_id": g.device_id,
+        }
+        for g, hostname in rows
+    ]
+    issues = find_fhrp_issues(flat_rows)
+
+    if raise_alerts:
+        by_key: dict[tuple, list[dict]] = {}
+        for r in flat_rows:
+            by_key.setdefault((r["protocol"], r["group"], r["virtual_ip"]), []).append(r)
+
+        for iss in issues:
+            members = by_key.get((iss["protocol"], iss["group"], iss["virtual_ip"]), [])
+            peers = ", ".join(f"{m['hostname']}({m['state']})" for m in members)
+            sev = AlertSeverity.CRITICAL if iss["issue"] == "split_brain" else AlertSeverity.WARNING
+            cat = "FHRP Split-Brain" if iss["issue"] == "split_brain" else "FHRP No Active Member"
+            primary_device_id = members[0]["_raw_device_id"] if members else None
+            if primary_device_id is not None:
+                alert_service.raise_alert(
+                    db,
+                    device_id=primary_device_id,
+                    severity=sev,
+                    source=AlertSource.HEALTH_POLL,
+                    category=cat,
+                    message=f"{iss['detail']} — peers: {peers}",
+                )
+
+    return issues
+
+
+def get_fleet_fhrp_summary(db, *, tenant_id=None) -> dict:
+    """Returns fleet-wide FHRP group peers, cross-device issues, and PoE switch budgets."""
+    from app.models.device import Device
+    from app.models.network_ops import FhrpGroupState, PoeSwitchStatus
+
+    gq = db.query(FhrpGroupState, Device.hostname).join(Device, FhrpGroupState.device_id == Device.id)
+    pq = db.query(PoeSwitchStatus, Device.hostname).join(Device, PoeSwitchStatus.device_id == Device.id)
+    if tenant_id is not None:
+        gq = gq.filter(FhrpGroupState.tenant_id == tenant_id)
+        pq = pq.filter(PoeSwitchStatus.tenant_id == tenant_id)
+
+    groups = [
+        {
+            "device_id": str(g.device_id),
+            "hostname": hostname,
+            "protocol": g.protocol,
+            "if_index": g.if_index,
+            "group_id": g.group_id,
+            "state": g.state,
+            "virtual_ip": g.virtual_ip,
+            "is_active": g.is_active,
+            "polled_at": g.polled_at,
+        }
+        for g, hostname in gq.all()
+    ]
+    poe_switches = [
+        {
+            "device_id": str(p.device_id),
+            "hostname": hostname,
+            "pse_index": p.pse_index,
+            "consumption_mw": p.consumption_mw,
+            "consumption_watts": round(p.consumption_mw / 1000.0, 2),
+            "usage_threshold_percent": p.usage_threshold_percent,
+            "powered_port_count": p.powered_port_count,
+            "polled_at": p.polled_at,
+        }
+        for p, hostname in pq.all()
+    ]
+    issues = detect_fleet_fhrp_anomalies(db, tenant_id=tenant_id, raise_alerts=False)
+    return {
+        "groups": groups,
+        "issues": issues,
+        "poe_switches": poe_switches,
     }

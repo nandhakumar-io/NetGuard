@@ -353,6 +353,51 @@ def get_health_checks_catalog(_=Depends(get_current_user)):
     ]
 
 
+@router.get("/fhrp-fleet")
+def get_fleet_fhrp_and_poe(
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Persisted fleet-wide HSRP/VRRP/GLBP failover pairs, cross-device
+    split-brain anomalies, and PoE switch PSE power budgets."""
+    from app.services import fhrp_poe_service
+
+    return fhrp_poe_service.get_fleet_fhrp_summary(db, tenant_id=tenant_id)
+
+
+@router.get("/locate-endpoint")
+def locate_endpoint(
+    query: str = Query(..., min_length=2),
+    include_trunks: bool = False,
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """End-host switchport tracker: search by IP, MAC (any format), or port
+    name to pinpoint which switch and port an endpoint is attached to."""
+    from app.services import mac_tracker_service
+
+    return mac_tracker_service.locate_endpoint(
+        db, query, tenant_id=tenant_id, include_trunks=include_trunks
+    )
+
+
+@router.get("/advisories/fleet")
+def get_fleet_advisories(
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Matches all managed devices against curated vendor PSIRT / CVE advisories."""
+    from app.services import advisory_service
+
+    q = db.query(Device)
+    if tenant_id is not None:
+        q = q.filter(Device.tenant_id == tenant_id)
+    return advisory_service.evaluate_fleet_advisories(q.all())
+
+
 @router.get("/eol-summary")
 def get_eol_summary(db: Session = Depends(get_db), _=Depends(get_current_user)):
     """Fleet-wide firmware/hardware EOL rollup for the dashboard badge and
@@ -1403,11 +1448,12 @@ def get_device_fhrp_poe(
     current_user: User = Depends(INVENTORY_MANAGER_ROLES),
 ):
     """On-demand HSRP/VRRP/GLBP failover-group state + PoE PSE budget for
-    a single device (see app.services.fhrp_poe_service). Live SNMP read,
-    same convention as poll_device_metrics above -- not yet persisted to
-    a history table (see fhrp_poe_service.poll_fhrp_and_poe's docstring
-    for the follow-up scope that would add one)."""
-    from app.services.fhrp_poe_service import poll_fhrp_and_poe
+    a single device; persists state and runs cross-device split-brain detection."""
+    from app.services.fhrp_poe_service import (
+        detect_fleet_fhrp_anomalies,
+        persist_fhrp_and_poe,
+        poll_fhrp_and_poe,
+    )
     from app.services.wireless_service import build_snmp_auth
 
     device = db.get(Device, device_id)
@@ -1419,9 +1465,180 @@ def get_device_fhrp_poe(
         raise HTTPException(status_code=400, detail="SNMP monitoring is not enabled for this device")
 
     try:
-        return poll_fhrp_and_poe(device.ip_address, auth)
+        data = poll_fhrp_and_poe(device.ip_address, auth)
+        persist_fhrp_and_poe(db, device, data)
+        detect_fleet_fhrp_anomalies(db, tenant_id=device.tenant_id, raise_alerts=True)
+        return data
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"FHRP/PoE check failed: {exc}")
+
+
+@router.get("/{device_id}/optics")
+def get_device_optics(
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Returns persisted optical transceiver / DOM readings for a device."""
+    from app.services import optics_service
+
+    device = db.get(Device, device_id)
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
+        raise HTTPException(status_code=404, detail="Device not found")
+    rows = optics_service.list_device_optics(db, device.id)
+    return [
+        {
+            "id": str(r.id),
+            "sensor_index": r.sensor_index,
+            "interface_name": r.interface_name,
+            "tx_power_dbm": r.tx_power_dbm,
+            "rx_power_dbm": r.rx_power_dbm,
+            "temperature_c": r.temperature_c,
+            "bias_ma": r.bias_ma,
+            "voltage_v": r.voltage_v,
+            "status": r.status,
+            "polled_at": r.polled_at,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/{device_id}/optics/poll")
+def poll_device_optics(
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Runs a live SNMP walk of optical transceiver / DOM sensors and persists them."""
+    from app.services import optics_service
+    from app.services.wireless_service import build_snmp_auth
+
+    device = db.get(Device, device_id)
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
+        raise HTTPException(status_code=404, detail="Device not found")
+    auth = build_snmp_auth(db, device)
+    if auth is None:
+        raise HTTPException(status_code=400, detail="SNMP monitoring is not enabled for this device")
+    return optics_service.sync_device_optics(db, device, auth)
+
+
+@router.get("/{device_id}/mac-table")
+def get_device_mac_table(
+    device_id: uuid.UUID,
+    include_trunks: bool = True,
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Returns persisted MAC address table entries for this switch."""
+    from app.services import mac_tracker_service
+
+    device = db.get(Device, device_id)
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
+        raise HTTPException(status_code=404, detail="Device not found")
+    rows = mac_tracker_service.list_device_mac_table(db, device.id, include_trunks=include_trunks)
+    return [
+        {
+            "id": str(r.id),
+            "mac_address": r.mac_address,
+            "ip_address": r.ip_address,
+            "vlan_id": r.vlan_id,
+            "if_index": r.if_index,
+            "interface_name": r.interface_name,
+            "is_trunk": r.is_trunk,
+            "last_seen_at": r.last_seen_at,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/{device_id}/mac-table/sync")
+def sync_device_mac_table(
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Runs a live BRIDGE/Q-BRIDGE-MIB + ARP + LLDP correlation sync for this device."""
+    from app.services import mac_tracker_service
+    from app.services.wireless_service import build_snmp_auth
+
+    device = db.get(Device, device_id)
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
+        raise HTTPException(status_code=404, detail="Device not found")
+    auth = build_snmp_auth(db, device)
+    if auth is None:
+        raise HTTPException(status_code=400, detail="SNMP monitoring is not enabled for this device")
+    return mac_tracker_service.sync_device_mac_table(db, device, auth)
+
+
+@router.get("/{device_id}/advisories")
+def get_device_advisories(
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Returns matched vendor PSIRT / CVE security advisories for this device."""
+    from app.services import advisory_service
+
+    device = db.get(Device, device_id)
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
+        raise HTTPException(status_code=404, detail="Device not found")
+    return {
+        "device_id": str(device.id),
+        "hostname": device.hostname,
+        "os_version": device.os_version,
+        "advisories": advisory_service.evaluate_device_advisories(device),
+    }
+
+
+@router.post("/{device_id}/ports/{interface_name:path}/poe-cycle")
+def poe_cycle_device_port(
+    device_id: uuid.UUID,
+    interface_name: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.NETWORK_ADMIN, UserRole.NETWORK_ENGINEER, UserRole.NOC_ENGINEER)),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Bounces inline PoE power on an access switchport (e.g. to power-cycle a stuck AP or camera)."""
+    from app.core.config import settings
+    from app.schemas.device_job import DeviceOperation
+    from app.services import device_job_service
+
+    device = db.get(Device, device_id)
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    if settings.DEVICE_GATEWAY_ENABLED:
+        try:
+            res = device_job_service.submit_job_sync(
+                tenant_id=str(device.tenant_id),
+                device_id=str(device.id),
+                operation=DeviceOperation.POE_CYCLE_PORT,
+                params={"interface_name": interface_name},
+                requested_by=str(current_user.id),
+                timeout_seconds=30.0,
+            )
+            ok, out, err = res.success, res.output, res.error
+        except (device_job_service.DeviceJobFailedError, device_job_service.DeviceJobTimeoutError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    else:
+        pm = protocol_manager.ProtocolManager(db, device, operator=current_user.email)
+        res = pm.poe_cycle_port(interface_name)
+        ok, out, err = res.success, res.output, res.error
+
+    audit_service.record_event(
+        db, actor=current_user.email, tenant_id=current_user.tenant_id,
+        action="PoE Port Cycle", result="Success" if ok else "Failed",
+        device_hostname=device.hostname,
+        detail=f"interface={interface_name}" + (f" error={err}" if err else ""),
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=err or "PoE cycle failed")
+    return {"device_id": str(device.id), "interface": interface_name, "success": True, "output": out}
 
 
 @router.post("/{device_id}/snmp-credentials/test", response_model=SnmpTestResult)

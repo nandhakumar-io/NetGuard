@@ -177,6 +177,7 @@ export interface ChangeRequest {
   is_rollback: "true" | "false";
   rollback_snapshot_id?: string | null;
   canary_enabled?: boolean;
+  confirm_timer_minutes?: number | null;
   additional_device_ids?: string[];
   target_device_count?: number;
   config_diff_cli?: string | null;
@@ -944,6 +945,12 @@ export interface DeploymentRecord {
   protocol: string;
   status: "queued" | "in_progress" | "succeeded" | "failed" | "rolled_back";
   error_message: string | null;
+  op_state_diff?: {
+    before: { bgp_peers_up: number; bgp_prefixes: number; ospf_neighbors_full: number };
+    after: { bgp_peers_up: number; bgp_prefixes: number; ospf_neighbors_full: number };
+    deltas: { bgp_peers_up: number; bgp_prefixes: number; ospf_neighbors_full: number };
+    regressions?: string[];
+  } | null;
   created_at: string;
   target_device_count: number;
   health_checks: HealthCheck[];

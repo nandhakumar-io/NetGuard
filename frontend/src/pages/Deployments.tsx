@@ -161,6 +161,22 @@ function DeploymentDetails({ deployment }: { deployment: DeploymentRecord }) {
           ) : (
             <p className="text-xs text-slate-400 italic">No health check results yet.</p>
           )}
+          {deployment.op_state_diff && (
+            <div className="mt-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded p-2.5 text-xs space-y-1">
+              <p className="font-bold uppercase tracking-wider text-slate-500 text-[10px]">
+                Operational State Pre/Post Diff
+              </p>
+              <p className="font-mono text-slate-700 dark:text-slate-200">
+                BGP Peers Up: {deployment.op_state_diff.before.bgp_peers_up} → {deployment.op_state_diff.after.bgp_peers_up}
+              </p>
+              <p className="font-mono text-slate-700 dark:text-slate-200">
+                BGP Prefixes: {deployment.op_state_diff.before.bgp_prefixes} → {deployment.op_state_diff.after.bgp_prefixes}
+              </p>
+              <p className="font-mono text-slate-700 dark:text-slate-200">
+                OSPF FULL: {deployment.op_state_diff.before.ospf_neighbors_full} → {deployment.op_state_diff.after.ospf_neighbors_full}
+              </p>
+            </div>
+          )}
         </div>
       </div>
 

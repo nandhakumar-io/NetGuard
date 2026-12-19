@@ -32,6 +32,37 @@ interface ConnectionDiagResult {
   fix_detail?: string | null;
 }
 
+interface OpticalReading {
+  id?: string;
+  sensor_index: string;
+  interface_name: string;
+  tx_power_dbm?: number | null;
+  rx_power_dbm?: number | null;
+  temperature_c?: number | null;
+  bias_ma?: number | null;
+  status: string;
+}
+
+interface MacEntry {
+  id?: string;
+  mac_address: string;
+  ip_address?: string | null;
+  vlan_id?: number | null;
+  if_index?: string | null;
+  interface_name?: string | null;
+  is_trunk: boolean;
+  last_seen_at?: string;
+}
+
+interface DeviceAdvisory {
+  cve_id: string;
+  severity: string;
+  cvss: number;
+  title: string;
+  fixed_version: string;
+  mitigation: string;
+}
+
 interface FhrpPoeResult {
   fhrp_groups: Array<{
     protocol: string;
@@ -103,6 +134,7 @@ export default function DeviceDetail() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const admin = isAdmin(user);
+  const canOperate = admin || user?.role === "network_engineer" || user?.role === "noc_engineer";
   const toast = useToast();
 
   const [overview, setOverview] = useState<DeviceOverview | null>(null);
@@ -116,6 +148,13 @@ export default function DeviceDetail() {
   const [pollBusy, setPollBusy] = useState(false);
   const [fhrpBusy, setFhrpBusy] = useState(false);
   const [fhrpResult, setFhrpResult] = useState<FhrpPoeResult | null>(null);
+  const [optics, setOptics] = useState<OpticalReading[]>([]);
+  const [opticsBusy, setOpticsBusy] = useState(false);
+  const [macEntries, setMacEntries] = useState<MacEntry[]>([]);
+  const [macBusy, setMacBusy] = useState(false);
+  const [hideTrunks, setHideTrunks] = useState(true);
+  const [advisories, setAdvisories] = useState<DeviceAdvisory[]>([]);
+  const [cyclingPort, setCyclingPort] = useState<string | null>(null);
 
   const loadOverview = useCallback(() => {
     if (!deviceId) return;
@@ -129,7 +168,19 @@ export default function DeviceDetail() {
       .get<DeviceChokeSummary>(`/choke-points/devices/${deviceId}`, { params: { lookback_hours: Math.min(168, hours) } })
       .then((res) => setChoke(res.data))
       .catch(() => setChoke(null));
-  }, [deviceId, hours, toast]);
+    api
+      .get<OpticalReading[]>(`/devices/${deviceId}/optics`)
+      .then((res) => setOptics(res.data))
+      .catch(() => setOptics([]));
+    api
+      .get<MacEntry[]>(`/devices/${deviceId}/mac-table`, { params: { include_trunks: !hideTrunks } })
+      .then((res) => setMacEntries(res.data))
+      .catch(() => setMacEntries([]));
+    api
+      .get<{ advisories: DeviceAdvisory[] }>(`/devices/${deviceId}/advisories`)
+      .then((res) => setAdvisories(res.data.advisories || []))
+      .catch(() => setAdvisories([]));
+  }, [deviceId, hours, hideTrunks, toast]);
 
   useEffect(() => {
     loadOverview();
@@ -178,6 +229,50 @@ export default function DeviceDetail() {
       toast.error(errorMessage(err, "FHRP/PoE check failed"));
     } finally {
       setFhrpBusy(false);
+    }
+  };
+
+  const runOpticsPoll = async () => {
+    if (!deviceId) return;
+    setOpticsBusy(true);
+    try {
+      const res = await api.post<OpticalReading[]>(`/devices/${deviceId}/optics/poll`);
+      setOptics(res.data);
+      toast.success(`Polled ${res.data.length} optical transceiver(s).`);
+    } catch (err) {
+      toast.error(errorMessage(err, "Optical DOM poll failed"));
+    } finally {
+      setOpticsBusy(false);
+    }
+  };
+
+  const runMacSync = async () => {
+    if (!deviceId) return;
+    setMacBusy(true);
+    try {
+      await api.post(`/devices/${deviceId}/mac-table/sync`);
+      const res = await api.get<MacEntry[]>(`/devices/${deviceId}/mac-table`, {
+        params: { include_trunks: !hideTrunks },
+      });
+      setMacEntries(res.data);
+      toast.success(`Synced ${res.data.length} MAC entry(s).`);
+    } catch (err) {
+      toast.error(errorMessage(err, "MAC table sync failed"));
+    } finally {
+      setMacBusy(false);
+    }
+  };
+
+  const cyclePoePort = async (iface: string) => {
+    if (!deviceId) return;
+    setCyclingPort(iface);
+    try {
+      await api.post(`/devices/${deviceId}/ports/${encodeURIComponent(iface)}/poe-cycle`);
+      toast.success(`PoE cycled on ${iface}.`);
+    } catch (err) {
+      toast.error(errorMessage(err, `Failed to cycle PoE on ${iface}`));
+    } finally {
+      setCyclingPort(null);
     }
   };
 
@@ -391,6 +486,160 @@ export default function DeviceDetail() {
           </Link>
         </div>
       )}
+
+      {advisories.length > 0 && (
+        <div className="bg-red-50 dark:bg-red-950/20 rounded-xl border border-red-200 dark:border-red-800 p-4 shadow-sm space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-riskcrit">
+              Security Advisories Matched ({advisories.length})
+            </span>
+            <Link to="/firmware-upgrades" className="text-xs font-semibold text-brandblue hover:underline">
+              Schedule Firmware Upgrade →
+            </Link>
+          </div>
+          <div className="space-y-1.5 text-xs">
+            {advisories.map((adv) => (
+              <div key={adv.cve_id} className="bg-white/80 dark:bg-slate-900/70 rounded-lg border border-red-200/70 dark:border-red-900 px-3 py-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono font-bold text-riskcrit">{adv.cve_id}</span>
+                  <span className="uppercase text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300">
+                    {adv.severity} · CVSS {adv.cvss}
+                  </span>
+                  <span className="font-semibold text-navy dark:text-white">{adv.title}</span>
+                  <span className="text-slate-500 ml-auto font-mono">Fixed in {adv.fixed_version}</span>
+                </div>
+                <p className="text-slate-600 dark:text-slate-300 mt-1">{adv.mitigation}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Optical Transceivers (DOM) & End-Host MAC / Switchport Tracker */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-semibold text-navy dark:text-white text-sm">
+              Optical Transceivers (DOM) ({optics.length})
+            </h2>
+            <button
+              onClick={runOpticsPoll}
+              disabled={opticsBusy}
+              className="text-xs font-semibold px-2.5 py-1 rounded border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              {opticsBusy ? "Polling…" : "Poll Optics"}
+            </button>
+          </div>
+          {optics.length === 0 ? (
+            <p className="text-xs text-slate-400">No optical DOM readings recorded yet.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                    <th className="py-1.5 pr-2">Port</th>
+                    <th className="py-1.5 pr-2">Rx dBm</th>
+                    <th className="py-1.5 pr-2">Tx dBm</th>
+                    <th className="py-1.5 pr-2">Temp</th>
+                    <th className="py-1.5">State</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                  {optics.map((o, idx) => (
+                    <tr key={o.id || `${o.sensor_index}-${idx}`}>
+                      <td className="py-1.5 pr-2 font-semibold text-navy dark:text-white">{o.interface_name}</td>
+                      <td className="py-1.5 pr-2">{o.rx_power_dbm ?? "—"}</td>
+                      <td className="py-1.5 pr-2">{o.tx_power_dbm ?? "—"}</td>
+                      <td className="py-1.5 pr-2">{o.temperature_c != null ? `${o.temperature_c}°C` : "—"}</td>
+                      <td className="py-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            o.status === "critical"
+                              ? "bg-red-100 text-red-700"
+                              : o.status === "warning"
+                                ? "bg-amber-100 text-amber-700"
+                                : "bg-green-100 text-green-700"
+                          }`}
+                        >
+                          {o.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h2 className="font-semibold text-navy dark:text-white text-sm">
+              End-Host MAC / Port Table ({macEntries.length})
+            </h2>
+            <div className="flex items-center gap-2">
+              <label className="text-[11px] text-slate-500 flex items-center gap-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hideTrunks}
+                  onChange={(e) => setHideTrunks(e.target.checked)}
+                />
+                Access ports only
+              </label>
+              <button
+                onClick={runMacSync}
+                disabled={macBusy}
+                className="text-xs font-semibold px-2.5 py-1 rounded border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                {macBusy ? "Syncing…" : "Sync MACs"}
+              </button>
+            </div>
+          </div>
+          {macEntries.length === 0 ? (
+            <p className="text-xs text-slate-400">No MAC entries synced yet.</p>
+          ) : (
+            <div className="overflow-x-auto max-h-60 overflow-y-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                    <th className="py-1.5 pr-2">Port</th>
+                    <th className="py-1.5 pr-2">MAC</th>
+                    <th className="py-1.5 pr-2">IP</th>
+                    <th className="py-1.5 pr-2">VLAN</th>
+                    {canOperate && <th className="py-1.5 text-right">PoE</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                  {macEntries.slice(0, 50).map((m, idx) => (
+                    <tr key={m.id || `${m.mac_address}-${idx}`}>
+                      <td className="py-1.5 pr-2 font-semibold text-navy dark:text-white">
+                        {m.interface_name || m.if_index || "—"}
+                        {m.is_trunk && <span className="ml-1 text-[10px] text-slate-400">(trunk)</span>}
+                      </td>
+                      <td className="py-1.5 pr-2">{m.mac_address}</td>
+                      <td className="py-1.5 pr-2">{m.ip_address || "—"}</td>
+                      <td className="py-1.5 pr-2">{m.vlan_id ?? "—"}</td>
+                      {canOperate && (
+                        <td className="py-1.5 text-right">
+                          {m.interface_name && !m.is_trunk && (
+                            <button
+                              onClick={() => cyclePoePort(m.interface_name!)}
+                              disabled={cyclingPort === m.interface_name}
+                              className="text-[10px] font-sans font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 disabled:opacity-50"
+                            >
+                              {cyclingPort === m.interface_name ? "Cycling…" : "Cycle PoE"}
+                            </button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
 
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex-wrap gap-3">

@@ -147,6 +147,15 @@ def validate(job: DeviceJobRequest, db: Session, signing_key: str) -> Device:
                 f"(requester == approver); refusing to execute"
             )
 
+    if job.operation.value == "poe_cycle_port":
+        try:
+            user_uuid = uuid_module.UUID(job.requested_by)
+        except ValueError:
+            raise JobRejected(f"requested_by {job.requested_by} is not a valid UUID")
+        req_user = db.get(User, user_uuid)
+        if req_user is None or req_user.role not in TERMINAL_ALLOWED_ROLES:
+            raise JobRejected("user is not permitted to cycle PoE port power")
+
     if job.jit_elevation_id:
         try:
             elevation_uuid = uuid_module.UUID(job.jit_elevation_id)

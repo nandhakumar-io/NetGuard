@@ -86,6 +86,12 @@ from app.models.network_discovery import (  # noqa: F401
     DiscoveryScanStatus,
     DiscoverySchedule,
 )
+from app.models.network_ops import (  # noqa: F401
+    FhrpGroupState,
+    MacAddressEntry,
+    OpticalTransceiverReading,
+    PoeSwitchStatus,
+)
 from app.models.notification import (  # noqa: F401
     Notification,
     NotificationEventType,

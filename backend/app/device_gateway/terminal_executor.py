@@ -90,12 +90,41 @@ async def _publish_ctl(nc, session_id: str, event: str, detail: str = "") -> Non
     )
 
 
-async def run_session(nc, session_id: str, device: Device, username: str, requested_by: str) -> None:
+def _is_jit_still_valid(db: Session, jit_elevation_id: str | None) -> bool:
+    """Re-checks an active terminal session's JIT elevation against the DB so
+    an elevation that expires or is revoked mid-session immediately terminates
+    device command execution."""
+    if not jit_elevation_id:
+        return True
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from app.models.jit_elevation import JitElevation, JitElevationStatus
+
+    try:
+        elev = db.get(JitElevation, _uuid.UUID(jit_elevation_id))
+    except (ValueError, TypeError):
+        return False
+    if elev is None or elev.status != JitElevationStatus.ACTIVE or elev.expires_at is None:
+        return False
+    exp = elev.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    return exp > datetime.now(timezone.utc)
+
+
+async def run_session(
+    nc,
+    session_id: str,
+    device: Device,
+    username: str,
+    requested_by: str,
+    *,
+    jit_elevation_id: str | None = None,
+) -> None:
     """Resolves credentials, connects (SSH, falling back to Telnet for
-    lab devices exactly as the old API code did), and pumps bytes to/from
-    NATS until the session ends. Never raises -- all failures are
-    reported over `.ctl`/`.out` so the API side (and therefore the
-    browser) always gets a clear reason.
+    lab devices), and pumps bytes to/from NATS until the session ends or
+    any attached JIT elevation expires/is revoked.
     """
     guard_state = command_guard.LineGuardState(device_id=str(device.id), username=username)
 
@@ -119,10 +148,17 @@ async def run_session(nc, session_id: str, device: Device, username: str, reques
 
     db = SessionLocal()
     try:
-        ssh_ran = await _try_ssh(nc, session_id, device, username, db, password=password, client_keys=client_keys, guard_state=guard_state)
+        ssh_ran = await _try_ssh(
+            nc, session_id, device, username, db,
+            password=password, client_keys=client_keys, guard_state=guard_state,
+            jit_elevation_id=jit_elevation_id,
+        )
         if not ssh_ran:
             if device.lab_provider:
-                await _try_telnet(nc, session_id, device, username, password or "", guard_state=guard_state)
+                await _try_telnet(
+                    nc, session_id, device, username, password or "",
+                    guard_state=guard_state, db=db, jit_elevation_id=jit_elevation_id,
+                )
             else:
                 await _publish_ctl(
                     nc, session_id, "error",
@@ -145,13 +181,39 @@ async def _pump_device_to_nats(stream, nc, session_id: str) -> None:
         pass
 
 
-async def _pump_nats_to_device(sub, write_fn, guard_state, nc, session_id: str) -> None:
+async def _pump_nats_to_device(
+    sub,
+    write_fn,
+    guard_state,
+    nc,
+    session_id: str,
+    *,
+    db: Session | None = None,
+    jit_elevation_id: str | None = None,
+) -> None:
+    import time
+
+    last_jit_check = 0.0
     try:
         async for msg in sub.messages:
             try:
                 incoming = TerminalSessionMessage.model_validate_json(msg.data)
             except Exception:  # noqa: BLE001 - malformed input, drop it
                 continue
+            if jit_elevation_id and db is not None:
+                now_mono = time.monotonic()
+                if "\r" in incoming.data or "\n" in incoming.data or (now_mono - last_jit_check) >= 5.0:
+                    last_jit_check = now_mono
+                    db.expire_all()
+                    if not _is_jit_still_valid(db, jit_elevation_id):
+                        await _publish_ctl(
+                            nc,
+                            session_id,
+                            "error",
+                            "JIT elevation expired or revoked; terminating terminal session.",
+                        )
+                        await _publish_ctl(nc, session_id, "closed", "jit_expired")
+                        break
             local_echo, to_forward, blocked_rule = command_guard.feed_keystroke(guard_state, incoming.data)
             if local_echo:
                 await _publish_out(nc, session_id, local_echo)
@@ -163,7 +225,9 @@ async def _pump_nats_to_device(sub, write_fn, guard_state, nc, session_id: str) 
         pass
 
 
-async def _try_ssh(nc, session_id, device, username, db, *, password, client_keys, guard_state) -> bool:
+async def _try_ssh(
+    nc, session_id, device, username, db, *, password, client_keys, guard_state, jit_elevation_id: str | None = None
+) -> bool:
     try:
         async with asyncssh.connect(
             host=device.ip_address,
@@ -182,7 +246,10 @@ async def _try_ssh(nc, session_id, device, username, db, *, password, client_key
                 await asyncio.wait_for(
                     asyncio.gather(
                         _pump_device_to_nats(process.stdout, nc, session_id),
-                        _pump_nats_to_device(sub, process.stdin.write, guard_state, nc, session_id),
+                        _pump_nats_to_device(
+                            sub, process.stdin.write, guard_state, nc, session_id,
+                            db=db, jit_elevation_id=jit_elevation_id,
+                        ),
                     ),
                     timeout=IDLE_TIMEOUT_SECONDS,
                 )
@@ -204,7 +271,9 @@ async def _try_ssh(nc, session_id, device, username, db, *, password, client_key
         return False
 
 
-async def _try_telnet(nc, session_id, device, username, password, *, guard_state) -> None:
+async def _try_telnet(
+    nc, session_id, device, username, password, *, guard_state, db: Session | None = None, jit_elevation_id: str | None = None
+) -> None:
     if device.console_host and device.console_port:
         host, port = device.console_host, device.console_port
     else:
@@ -225,7 +294,10 @@ async def _try_telnet(nc, session_id, device, username, password, *, guard_state
         await asyncio.wait_for(
             asyncio.gather(
                 _pump_device_to_nats(reader, nc, session_id),
-                _pump_nats_to_device(sub, writer.write, guard_state, nc, session_id),
+                _pump_nats_to_device(
+                    sub, writer.write, guard_state, nc, session_id,
+                    db=db, jit_elevation_id=jit_elevation_id,
+                ),
             ),
             timeout=IDLE_TIMEOUT_SECONDS,
         )
