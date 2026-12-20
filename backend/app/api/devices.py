@@ -999,6 +999,27 @@ def delete_device(
         db.query(InterfaceAlertConfig).filter(InterfaceAlertConfig.device_id == device_id).delete(synchronize_session=False)
         db.query(SyslogMessage).filter(SyslogMessage.device_id == device_id).delete(synchronize_session=False)
         db.query(FlowRecord).filter(FlowRecord.device_id == device_id).delete(synchronize_session=False)
+        # Network-ops telemetry tables (DOM optical readings, PoE status,
+        # FHRP group state, MAC tracker table) all have FKs to devices.id.
+        from app.models.blockchain_evidence import BlockchainEvidence
+        from app.models.jit_elevation import JitElevation
+        from app.models.network_ops import (
+            FhrpGroupState,
+            MacAddressEntry,
+            OpticalTransceiverReading,
+            PoeSwitchStatus,
+        )
+        from app.models.wireless import WirelessAP, WirelessClientSession, WirelessSSID
+
+        db.query(OpticalTransceiverReading).filter(OpticalTransceiverReading.device_id == device_id).delete(synchronize_session=False)
+        db.query(PoeSwitchStatus).filter(PoeSwitchStatus.device_id == device_id).delete(synchronize_session=False)
+        db.query(FhrpGroupState).filter(FhrpGroupState.device_id == device_id).delete(synchronize_session=False)
+        db.query(MacAddressEntry).filter(MacAddressEntry.device_id == device_id).delete(synchronize_session=False)
+        db.query(JitElevation).filter(JitElevation.device_id == device_id).delete(synchronize_session=False)
+        db.query(BlockchainEvidence).filter(BlockchainEvidence.device_id == device_id).delete(synchronize_session=False)
+        db.query(WirelessClientSession).filter(WirelessClientSession.controller_device_id == device_id).delete(synchronize_session=False)
+        db.query(WirelessSSID).filter(WirelessSSID.controller_device_id == device_id).delete(synchronize_session=False)
+        db.query(WirelessAP).filter(WirelessAP.controller_device_id == device_id).delete(synchronize_session=False)
         # gNMI streaming telemetry samples (app.services.gnmi_service) --
         # relational rows with a NOT NULL FK to devices.id, distinct from
         # the vm_client time-series purge above. Previously not purged
