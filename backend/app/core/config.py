@@ -398,6 +398,17 @@ class Settings(BaseSettings):
     OLLAMA_TIMEOUT_SECONDS: float = 30.0
     OLLAMA_NUM_CTX: int = 8192
 
+    # --- Infrastructure RAG Chat (read-only Q&A over live DB/configs/logs) ---
+    RAG_CHAT_ENABLED: bool = True
+    # None = reuse RISK_ENGINE_LLM_PROVIDER ("anthropic" | "ollama" | "bedrock" | "openai" | "none")
+    RAG_LLM_PROVIDER: str | None = None
+    OPENAI_API_KEY: str | None = None
+    OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+    OPENAI_MODEL: str = "gpt-4o-mini"
+    OPENAI_TIMEOUT_SECONDS: float = 30.0
+    RAG_MAX_SOURCES: int = 12
+    RAG_MAX_CONTEXT_CHARS: int = 12000
+
     # Multi-stage approval chain (Peer Review -> Manager Sign-off -> Admin
     # Approval) for Critical Risk / high blast-radius changes.
     APPROVAL_CHAIN_ENABLED: bool = True

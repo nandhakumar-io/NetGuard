@@ -5,6 +5,7 @@ import type { CurrentUser } from "../lib/auth";
 import { useTheme } from "../lib/theme";
 import NotificationBell from "./NotificationBell";
 import CommandPalette from "./CommandPalette";
+import InfraRagChat from "./InfraRagChat";
 
 type NavItem = { to: string; label: string; end?: boolean; icon: JSX.Element };
 type NavGroup = { label: string; icon: JSX.Element; items: NavItem[] };
@@ -24,7 +25,6 @@ const RESTRICTED_PAGE_PERMISSIONS: Record<string, string> = {
   "/terminal-recordings": "page:terminal-recordings",
   "/audit-log": "page:audit-log",
   "/auditor-export": "page:auditor-export",
-  "/rbac-audit": "page:rbac-audit",
 };
 
 // Auditors and Security already have a legitimate standing reason to see
@@ -32,24 +32,12 @@ const RESTRICTED_PAGE_PERMISSIONS: Record<string, string> = {
 const ROLE_DEFAULT_ACCESS: Record<string, string[]> = {
   "/audit-log": ["auditor", "security"],
   "/auditor-export": ["auditor", "security"],
-  "/rbac-audit": ["auditor"],
 };
 
-// /tenant-board is cross-tenant NOC data -- MSP staff only (they need
-// is_msp_staff, not just network_admin). /tenants (CRUD) is now open
-// to network_admin too, since they're the operators who manage customer
-// environments. Kept as a separate Set so the comment stays clear.
-const MSP_STAFF_ONLY_PAGES = new Set(["/tenant-board"]);
-// Pages that network_admin can see via isAdmin(), without a named permission.
-const ADMIN_ONLY_PAGES = new Set(["/tenants"]);
-
 function canSeePage(user: CurrentUser | null, to: string): boolean {
-  if (MSP_STAFF_ONLY_PAGES.has(to)) return !!user?.is_msp_staff;
-  if (ADMIN_ONLY_PAGES.has(to)) return isAdmin(user) || !!user?.is_msp_staff;
   // MSP staff can now also view/delete terminal session recordings
   // (any functional role -- see backend app.api.terminal_recordings.
-  // _reviewer_only/_deleter_only), same as the ADMIN_ONLY_PAGES bypass
-  // above, without needing a per-page permission grant.
+  // _reviewer_only/_deleter_only), without needing a per-page permission grant.
   if (to === "/terminal-recordings" && user?.is_msp_staff) return true;
   const permKey = RESTRICTED_PAGE_PERMISSIONS[to];
   if (!permKey) return true; // not a restricted page -- unchanged, open to every authenticated role
@@ -87,14 +75,6 @@ const groups: NavGroup[] = [
       {
         to: "/insights", label: "Insights",
         icon: <svg {...iconProps}><path d="M3 3v18h18" /><path d="M7 15l4-5 3 3 5-7" /></svg>,
-      },
-      {
-        to: "/tenant-board", label: "Tenant Board",
-        icon: <svg {...iconProps}><rect x="3" y="4" width="7" height="16" rx="1" /><rect x="14" y="4" width="7" height="16" rx="1" /><path d="M6.5 9h0M17.5 9h0" /></svg>,
-      },
-      {
-        to: "/tenants", label: "Tenants",
-        icon: <svg {...iconProps}><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 00-3-3.87" /><path d="M16 3.13a4 4 0 010 7.75" /></svg>,
       },
       {
         to: "/reports", label: "Reports",
@@ -139,10 +119,6 @@ const groups: NavGroup[] = [
       {
         to: "/discovery", label: "Discovery",
         icon: <svg {...iconProps}><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /><path d="M11 8v3l2 2" /></svg>,
-      },
-      {
-        to: "/wireless", label: "Wireless & APs",
-        icon: <svg {...iconProps}><path d="M12 20h.01M8.5 16.43a5 5 0 017 0M5 12.86a10 10 0 0114 0M1.5 9.29a15 15 0 0121 0" /></svg>,
       },
       ...(import.meta.env.VITE_CLOUD_ENABLED === "true"
         ? [{
@@ -203,10 +179,6 @@ const groups: NavGroup[] = [
         icon: <svg {...iconProps}><path d="M18 8a6 6 0 00-12 0c0 7-3 9-3 9h18s-3-2-3-9" /><path d="M13.73 21a2 2 0 01-3.46 0" /></svg>,
       },
       {
-        to: "/alert-runbooks", label: "Alert Runbooks",
-        icon: <svg {...iconProps}><path d="M4 19.5A2.5 2.5 0 016.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z" /></svg>,
-      },
-      {
         to: "/escalation-policies", label: "Escalation Policies",
         icon: <svg {...iconProps}><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8" /><circle cx="12" cy="12" r="3" /></svg>,
       },
@@ -215,20 +187,12 @@ const groups: NavGroup[] = [
         icon: <svg {...iconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /><path d="M8 2l-2 2M18 2l2 2" /></svg>,
       },
       {
-        to: "/noc", label: "NOC Mode (mobile)",
-        icon: <svg {...iconProps}><rect x="6" y="2" width="12" height="20" rx="2" /><path d="M11 18h2" /></svg>,
-      },
-      {
         to: "/wallboard", label: "Wall Board (TV)",
         icon: <svg {...iconProps}><rect x="2" y="4" width="20" height="14" rx="2" /><path d="M8 21h8M12 18v3" /></svg>,
       },
       {
         to: "/incidents", label: "Incidents",
         icon: <svg {...iconProps}><path d="M12 9v4M12 17h.01" /><path d="M10.3 3.9L1.8 18a1.5 1.5 0 001.3 2.3h17.8a1.5 1.5 0 001.3-2.3L13.7 3.9a1.5 1.5 0 00-2.6 0z" /></svg>,
-      },
-      {
-        to: "/war-room", label: "War Room",
-        icon: <svg {...iconProps}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="M12 8v4M12 16h.01" /></svg>,
       },
     ],
   },
@@ -257,26 +221,12 @@ const groups: NavGroup[] = [
         icon: <svg {...iconProps}><rect x="2" y="4" width="20" height="16" rx="2" /><path d="M6 9l4 3-4 3M12 15h6" /></svg>,
       },
       {
-        to: "/rbac-audit", label: "RBAC Audit",
-        icon: <svg {...iconProps}><circle cx="9" cy="8" r="3" /><path d="M2 20a7 7 0 0114 0" /><circle cx="18" cy="8" r="2.2" /><path d="M16.5 4.5a2.2 2.2 0 013 2 2.2 2.2 0 01-1.5 2.1" /><path d="M17 13.5a6.3 6.3 0 015 6.5h-3" /></svg>,
-      },
-      {
         to: "/integrations", label: "Integrations",
         icon: <svg {...iconProps}><path d="M9 3H5a2 2 0 00-2 2v4" /><path d="M15 3h4a2 2 0 012 2v4" /><path d="M9 21H5a2 2 0 01-2-2v-4" /><path d="M15 21h4a2 2 0 002-2v-4" /><rect x="9" y="9" width="6" height="6" rx="1" /></svg>,
       },
       {
         to: "/users", label: "Users",
         icon: <svg {...iconProps}><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75" /></svg>,
-      },
-    ],
-  },
-  {
-    label: "Lab",
-    icon: <svg {...iconProps}><path d="M9 2v6L4 20a1 1 0 001 1h14a1 1 0 001-1L15 8V2" /><path d="M9 2h6" /></svg>,
-    items: [
-      {
-        to: "/lab", label: "GNS3 Lab",
-        icon: <svg {...iconProps}><path d="M9 2v6L4 20a1 1 0 001 1h14a1 1 0 001-1L15 8V2" /><path d="M9 2h6" /></svg>,
       },
     ],
   },
@@ -441,6 +391,7 @@ export default function Layout() {
   // predictable, persistent expand/collapse instead of a hover-only state.
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("ng6-sidebar-collapsed") === "1");
   const [isHovered, setIsHovered] = useState(false);
+  const [ragOpen, setRagOpen] = useState(false);
   const effectivelyCollapsed = collapsed && !isHovered;
 
   useEffect(() => {
@@ -604,6 +555,15 @@ export default function Layout() {
             <span className="hidden sm:inline font-mono text-[10px] bg-slate-100 dark:bg-noc-panel2 dark:border dark:border-noc-border px-1.5 py-0.5 rounded">⌘K</span>
           </button>
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setRagOpen(true)}
+              className="flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-brandblue/30 bg-brandblue/10 text-brandblue hover:bg-brandblue hover:text-white dark:border-noc-cyan/40 dark:bg-noc-cyan/10 dark:text-noc-cyan dark:hover:bg-noc-cyan dark:hover:text-noc-bg transition-colors"
+              title="Ask Infra AI about devices, alerts, topology, configs, or logs"
+            >
+              <span>✨</span>
+              <span className="hidden sm:inline">Ask Infra AI</span>
+            </button>
             <ThemeToggle />
             <NotificationBell />
           </div>
@@ -613,6 +573,7 @@ export default function Layout() {
         </div>
       </main>
       <CommandPalette />
+      <InfraRagChat open={ragOpen} onClose={() => setRagOpen(false)} />
     </div>
   );
 }

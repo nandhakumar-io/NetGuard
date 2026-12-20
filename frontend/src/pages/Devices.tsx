@@ -2,7 +2,6 @@ import React, { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import SavedViews from "../components/SavedViews";
-import WirelessPage from "./Wireless";
 import {
   Device,
   Snapshot,
@@ -60,47 +59,9 @@ const ALERT_SEVERITY_STYLES: Record<string, { text: string; bg: string; icon: st
   info: { text: "text-brandblue", bg: "bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800", icon: "ℹ️" },
 };
 
-// Device classification -- the coarse "what kind of box is this" bucket
-// shown as a badge in the Devices table/filters, distinct from
-// device_role (e.g. "core switch" vs "access switch") and vendor.
-// Keyed by the free-text `device_type` value stored on the device;
-// anything not in this map (or unset) falls back to DEVICE_TYPE_OTHER.
-const DEVICE_TYPE_OPTIONS: { value: string; label: string }[] = [
-  { value: "", label: "Unclassified" },
-  { value: "router", label: "Router" },
-  { value: "switch", label: "Switch" },
-  { value: "ap", label: "Wireless AP" },
-  { value: "nvr", label: "NVR" },
-  { value: "firewall", label: "Firewall" },
-  { value: "server", label: "Server" },
-  { value: "other", label: "Other" },
-];
-
-const DEVICE_TYPE_STYLES: Record<string, { label: string; icon: string; bg: string; text: string }> = {
-  router: { label: "Router", icon: "🌐", bg: "bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800", text: "text-indigo-600 dark:text-indigo-400" },
-  switch: { label: "Switch", icon: "🔀", bg: "bg-teal-50 dark:bg-teal-950/40 border-teal-200 dark:border-teal-800", text: "text-teal-600 dark:text-teal-400" },
-  ap: { label: "Wireless AP", icon: "📶", bg: "bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800", text: "text-sky-600 dark:text-sky-400" },
-  nvr: { label: "NVR", icon: "🎥", bg: "bg-purple-50 dark:bg-purple-950/40 border-purple-200 dark:border-purple-800", text: "text-purple-600 dark:text-purple-400" },
-  firewall: { label: "Firewall", icon: "🛡️", bg: "bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800", text: "text-red-600 dark:text-red-400" },
-  server: { label: "Server", icon: "🖥️", bg: "bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600", text: "text-slate-600 dark:text-slate-300" },
-  other: { label: "Other", icon: "❔", bg: "bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600", text: "text-slate-500 dark:text-slate-400" },
-};
-
-function DeviceTypeBadge({ deviceType }: { deviceType?: string | null }) {
-  const key = (deviceType || "").toLowerCase().trim();
-  if (!key) {
-    return <span className="text-slate-400 dark:text-slate-500 text-xs italic">Unclassified</span>;
-  }
-  const style = DEVICE_TYPE_STYLES[key] || { ...DEVICE_TYPE_STYLES.other, label: deviceType || "Other" };
-  return (
-    <span
-      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-xs font-semibold whitespace-nowrap ${style.bg} ${style.text}`}
-      title={style.label}
-    >
-      <span aria-hidden="true">{style.icon}</span>
-      {style.label}
-    </span>
-  );
+function isSwitchDevice(d: Device): boolean {
+  const t = (d.device_type || "").toLowerCase().trim();
+  return t === "" || t === "switch";
 }
 
 // Vendor cell -- was plain capitalized text with no visual weight, easy
@@ -172,14 +133,14 @@ function formatUptime(seconds: number | null): string {
 // kept as one small function (rather than inlining the switch at every
 // call site) so the sort key in `filtered` and the rollup key in
 // `groupRollups` are guaranteed to agree.
-function groupKeyLabel(d: Device, groupBy: "none" | "site" | "data_center" | "device_type" | "vendor"): string {
+function groupKeyLabel(d: Device, groupBy: "none" | "site" | "data_center" | "device_role" | "vendor"): string {
   switch (groupBy) {
     case "site":
       return d.site || "Unassigned Site";
     case "data_center":
       return d.data_center || "Unassigned Data Center";
-    case "device_type":
-      return DEVICE_TYPE_STYLES[(d.device_type || "").toLowerCase()]?.label || "Unclassified";
+    case "device_role":
+      return d.device_role ? d.device_role.charAt(0).toUpperCase() + d.device_role.slice(1) : "Unassigned Role";
     case "vendor":
       return d.vendor ? (VENDOR_DISPLAY_LABELS[d.vendor.toLowerCase()] || d.vendor.charAt(0).toUpperCase() + d.vendor.slice(1)) : "Unknown Vendor";
     default:
@@ -1028,7 +989,6 @@ function DeviceInlineDetails({
                     <option value="core" />
                     <option value="distribution" />
                     <option value="access" />
-                    <option value="edge-firewall" />
                     <option value="wan-edge" />
                   </datalist>
                   <button
@@ -2206,7 +2166,6 @@ export default function Devices() {
   const [searchParams] = useSearchParams();
   const [query, setQuery] = useState(searchParams.get("q") || "");
   const [vendorFilter, setVendorFilter] = useState<string>("all");
-  const [deviceTypeFilter, setDeviceTypeFilter] = useState<string>("all");
   const [endpointQuery, setEndpointQuery] = useState("");
   const [endpointBusy, setEndpointBusy] = useState(false);
   const [endpointResults, setEndpointResults] = useState<Array<{
@@ -2235,47 +2194,12 @@ export default function Devices() {
       setEndpointBusy(false);
     }
   };
-  // Classification block strip above the toolbar (see CLASSIFICATION_BLOCKS
-  // below): clicking a block either narrows the existing device list to
-  // that device_type (setting deviceTypeFilter + this) or, for "ap",
-  // swaps the whole list out for the embedded Wireless AP panel -- APs
-  // have enough vendor-specific fields (SSIDs, client counts, controller
-  // polling) that they don't fit the generic device table/form at all.
-  // null means "showing every device type", same as deviceTypeFilter="all".
-  const [classificationView, setClassificationView] = useState<string | null>(null);
-  // "ap" used to unconditionally swap the whole page out for the legacy
-  // WirelessPage panel (WLC-polled / manually-added APs, no SNMP/NETCONF
-  // of their own). That hid Device-table entries with device_type="ap"
-  // from ever getting the same Health/Interfaces/Backups/Configuration
-  // tabs a switch or router gets, even though nothing about an AP Device
-  // row is actually SNMP/NETCONF-incapable -- it's just a device_type
-  // string. Default view is now the normal inventory table (full tabs),
-  // with the old WLC/standalone panel one click away for the APs that
-  // genuinely aren't inventoried Devices.
-  const [apSubView, setApSubView] = useState<"inventory" | "wireless">("inventory");
-  const [showWirelessAdd, setShowWirelessAdd] = useState(false);
-  // "Assign existing device" quick-picker shown in the classification
-  // banner -- lets you move an already-inventoried device into the
-  // classification you're viewing (e.g. pick a device out of
-  // Unclassified and drop it straight into Switches) without opening the
-  // full edit form. Single-device PATCH, same endpoint the edit form uses.
-  const [assignDeviceId, setAssignDeviceId] = useState<string>("");
-  const [assigningDevice, setAssigningDevice] = useState(false);
   const [dcFilter, setDcFilter] = useState<string>("all");
   const [rackFilter, setRackFilter] = useState<string>("all");
-  // "core" | "distribution" | "access" | ... (free-text, org-defined) --
-  // same values Device.device_role/the Topology layered view use. Added
-  // alongside the other filters mainly so saved views like "My Core
-  // Switches" are actually expressible, not just vendor/DC/rack ones.
   const [roleFilter, setRoleFilter] = useState<string>("all");
-  // Groups the table by Site/Data Center/Type/Vendor with a sticky
-  // section header per group, showing per-group device + alert counts
-  // right in the header row -- so scanning "how's Site B doing" no
-  // longer means clicking into each device one at a time to find out.
-  // "none" preserves the original flat list exactly as before.
-  const [groupBy, setGroupBy] = useState<"none" | "site" | "data_center" | "device_type" | "vendor">(() => {
+  const [groupBy, setGroupBy] = useState<"none" | "site" | "data_center" | "device_role" | "vendor">(() => {
     const saved = localStorage.getItem("netguard_devices_group_by");
-    return saved === "site" || saved === "data_center" || saved === "device_type" || saved === "vendor" ? saved : "none";
+    return saved === "site" || saved === "data_center" || saved === "device_role" || saved === "vendor" ? saved : "none";
   });
   useEffect(() => {
     localStorage.setItem("netguard_devices_group_by", groupBy);
@@ -2397,7 +2321,6 @@ export default function Devices() {
   const [bulkNotice, setBulkNotice] = useState<string | null>(null);
   const [bulkSiteValue, setBulkSiteValue] = useState("");
   const [bulkVendorValue, setBulkVendorValue] = useState("cisco");
-  const [bulkDeviceTypeValue, setBulkDeviceTypeValue] = useState("switch");
   const [bulkDcValue, setBulkDcValue] = useState("");
   const [bulkRackValue, setBulkRackValue] = useState("");
   const [bulkRoleValue, setBulkRoleValue] = useState("");
@@ -2469,12 +2392,6 @@ export default function Devices() {
     bulkPatch({ supports_snmp: enabled }, `SNMP monitoring ${enabled ? "enabled" : "disabled"}`);
 
   const bulkTagVendor = () => bulkPatch({ vendor: bulkVendorValue }, `Vendor "${bulkVendorValue}"`);
-
-  const bulkTagDeviceType = () =>
-    bulkPatch(
-      { device_type: bulkDeviceTypeValue },
-      `Type "${DEVICE_TYPE_STYLES[bulkDeviceTypeValue]?.label || bulkDeviceTypeValue}"`
-    );
 
   const bulkSetUplink = (enabled: boolean) =>
     bulkPatch({ is_uplink: enabled }, `WAN/uplink monitoring ${enabled ? "enabled" : "disabled"}`);
@@ -2695,24 +2612,6 @@ export default function Devices() {
       document.getElementById(`device-row-${deviceIdParam}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   }, [deviceIdParam, devices]);
-
-  // Wireless APs live in their own table (WirelessAP), not the Device
-  // table -- see wireless_service/models/wireless.py -- so they never
-  // show up in `devices` above and classificationCounts["ap"] (which
-  // only counts Device rows with device_type="ap") always read 0 even
-  // with real APs configured. This is just for the Classifications
-  // tile's displayed count; the tile's click-through already correctly
-  // opens the real <WirelessPage /> panel underneath, which fetches its
-  // own full AP list -- this is a lighter-weight count-only fetch so
-  // the fleet overview doesn't have to mount that whole page just to
-  // show a number.
-  const [wirelessApCount, setWirelessApCount] = useState<number | null>(null);
-  useEffect(() => {
-    api
-      .get<{ id: string }[]>("/wireless/aps")
-      .then((res) => setWirelessApCount(res.data.length))
-      .catch(() => setWirelessApCount(null));
-  }, []);
 
   // --- CSV bulk import/export (for orgs without NetBox) ---
   const [csvBusy, setCsvBusy] = useState(false);
@@ -2968,11 +2867,6 @@ export default function Devices() {
   const dataCenters = useMemo(() => Array.from(new Set(devices.map((d) => d.data_center).filter(Boolean))), [devices]);
   const racks = useMemo(() => Array.from(new Set(devices.map((d) => d.rack).filter(Boolean))), [devices]);
   const roles = useMemo(() => Array.from(new Set(devices.map((d) => d.device_role).filter(Boolean))), [devices]);
-  const deviceTypes = useMemo(() => Array.from(new Set(devices.map((d) => (d.device_type || "").toLowerCase()).filter(Boolean))), [devices]);
-  // Counts backing the classification block strip -- every DEVICE_TYPE_OPTIONS
-  // key (including "" for Unclassified) against the full unfiltered device
-  // list, so the blocks always reflect the whole fleet regardless of
-  // whatever filter/search is currently narrowing the table below.
   const coreRoles = ["core", "distribution", "firewall", "router"];
   // Quick-access shortlist so an admin doesn't have to scan/scroll the
   // whole fleet table to find the handful of devices that actually
@@ -3020,83 +2914,125 @@ export default function Devices() {
     }
   };
 
-  const classificationCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const d of devices) counts[(d.device_type || "").toLowerCase()] = (counts[(d.device_type || "").toLowerCase()] || 0) + 1;
-    return counts;
-  }, [devices]);
-  // Candidates for the "assign existing device" picker -- every device
-  // NOT already in the classification currently being viewed, sorted so
-  // the picker is actually usable on a fleet with hundreds of devices.
-  const assignableDevices = useMemo(() => {
-    if (classificationView === null) return [];
-    return devices
-      .filter((d) => (d.device_type || "").toLowerCase() !== classificationView)
-      .sort((a, b) => a.hostname.localeCompare(b.hostname));
-  }, [devices, classificationView]);
+  const [viewMode, setViewMode] = useState<"groups" | "list">("groups");
+  const [expandedSiteGroups, setExpandedSiteGroups] = useState<Set<string>>(new Set());
+  const [showEndpointLocator, setShowEndpointLocator] = useState(false);
 
-  const handleAssignToClassification = async () => {
-    if (!assignDeviceId || classificationView === null) return;
-    setAssigningDevice(true);
-    try {
-      const res = await api.patch<Device>(`/devices/${assignDeviceId}`, { device_type: classificationView || null });
-      setDevices((prev) => prev.map((d) => (d.id === assignDeviceId ? res.data : d)));
-      setAssignDeviceId("");
-    } catch {
-      /* best effort -- the row's own edit form remains the fallback */
-    } finally {
-      setAssigningDevice(false);
-    }
+  const toggleSiteGroup = (groupName: string) => {
+    setExpandedSiteGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupName)) next.delete(groupName);
+      else next.add(groupName);
+      return next;
+    });
   };
 
+  const switchStats = useMemo(() => {
+    const sw = devices.filter(isSwitchDevice);
+    let online = 0;
+    let degraded = 0;
+    let offline = 0;
+    let highLoad = 0;
+    let openAlerts = 0;
+    let criticalAlerts = 0;
+    for (const d of sw) {
+      if (d.status === "online") online += 1;
+      else if (d.status === "degraded") degraded += 1;
+      else if (d.status === "offline") offline += 1;
+      if ((d.cpu_utilization_pct ?? 0) >= 75 || (d.memory_utilization_pct ?? 0) >= 75) highLoad += 1;
+      openAlerts += d.open_alert_count || 0;
+      criticalAlerts += d.critical_alert_count || 0;
+    }
+    return { total: sw.length, online, degraded, offline, highLoad, openAlerts, criticalAlerts };
+  }, [devices]);
 
   // --- Row virtualization ---------------------------------------------
-  // NOC fleets can run into the thousands of devices; rendering every
-  // <tr> (each with badges, sparkline-adjacent status pills, and an
-  // expandable detail panel) gets sluggish well before that. Past
-  // VIRTUALIZE_THRESHOLD rows we switch the table body to a scrollable
-  // pane and only mount the rows currently in (or near) the viewport,
-  // padded out with spacer rows so scrollbar height/position stays
-  // correct. Below the threshold -- the common case -- this is a no-op
-  // and the table renders exactly as it always has.
-  const ROW_HEIGHT = 64; // approx rendered height of a collapsed row (py-4 + text)
+  const ROW_HEIGHT = 64;
   const VIRTUALIZE_THRESHOLD = 150;
   const OVERSCAN_ROWS = 12;
-  const ESTIMATED_VIEWPORT_PX = 900; // ~ generous max-h-[70vh] on common screens
+  const ESTIMATED_VIEWPORT_PX = 900;
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const rows = devices.filter((d) => {
+      if (!isSwitchDevice(d)) return false;
       if (vendorFilter !== "all" && d.vendor !== vendorFilter) return false;
       if (dcFilter !== "all" && d.data_center !== dcFilter) return false;
       if (rackFilter !== "all" && d.rack !== rackFilter) return false;
       if (roleFilter !== "all" && d.device_role !== roleFilter) return false;
-      if (deviceTypeFilter !== "all" && (d.device_type || "").toLowerCase() !== deviceTypeFilter) return false;
       if (!q) return true;
       return (
         (d.hostname || "").toLowerCase().includes(q) ||
         (d.ip_address || "").toLowerCase().includes(q) ||
         (d.site || "").toLowerCase().includes(q) ||
         (d.data_center || "").toLowerCase().includes(q) ||
-        (d.rack || "").toLowerCase().includes(q)
+        (d.rack || "").toLowerCase().includes(q) ||
+        (d.device_role || "").toLowerCase().includes(q)
       );
     });
     if (groupBy === "none") return rows;
-    // Stable sort by group key (then hostname) so every member of a
-    // group is contiguous -- lets the render pass detect group
-    // boundaries with a simple "did the key change since the last row"
-    // check instead of a separate grouping data structure, and keeps
-    // working correctly under virtualization since group boundaries
-    // fall at consistent positions in the sorted array.
     const keyOf = (d: Device) => groupKeyLabel(d, groupBy);
     return [...rows].sort((a, b) => {
       const ka = keyOf(a), kb = keyOf(b);
       if (ka !== kb) return ka.localeCompare(kb);
       return (a.hostname || "").localeCompare(b.hostname || "");
     });
-  }, [devices, query, vendorFilter, dcFilter, rackFilter, roleFilter, deviceTypeFilter, groupBy]);
+  }, [devices, query, vendorFilter, dcFilter, rackFilter, roleFilter, groupBy]);
+
+  const switchGroups = useMemo(() => {
+    const activeGroupKey = groupBy === "none" ? "site" : groupBy;
+    const buckets = new Map<string, Device[]>();
+    for (const d of filtered) {
+      const key = groupKeyLabel(d, activeGroupKey);
+      const list = buckets.get(key) || [];
+      list.push(d);
+      buckets.set(key, list);
+    }
+    return Array.from(buckets.entries())
+      .map(([name, items]) => {
+        let online = 0;
+        let offline = 0;
+        let degraded = 0;
+        let openAlerts = 0;
+        let criticalAlerts = 0;
+        let healthSum = 0;
+        let healthCount = 0;
+        const vendorsSet = new Set<string>();
+        const rolesSet = new Set<string>();
+        for (const d of items) {
+          if (d.status === "online") online += 1;
+          else if (d.status === "offline") offline += 1;
+          else if (d.status === "degraded") degraded += 1;
+          openAlerts += d.open_alert_count || 0;
+          criticalAlerts += d.critical_alert_count || 0;
+          if (d.health_score != null) {
+            healthSum += d.health_score;
+            healthCount += 1;
+          }
+          if (d.vendor) vendorsSet.add(VENDOR_DISPLAY_LABELS[d.vendor.toLowerCase()] || d.vendor);
+          if (d.device_role) rolesSet.add(d.device_role);
+        }
+        return {
+          name,
+          devices: items.sort((a, b) => (a.hostname || "").localeCompare(b.hostname || "")),
+          online,
+          offline,
+          degraded,
+          openAlerts,
+          criticalAlerts,
+          avgHealth: healthCount > 0 ? Math.round(healthSum / healthCount) : null,
+          vendors: Array.from(vendorsSet),
+          roles: Array.from(rolesSet),
+        };
+      })
+      .sort((a, b) => {
+        if (b.criticalAlerts !== a.criticalAlerts) return b.criticalAlerts - a.criticalAlerts;
+        if (b.offline !== a.offline) return b.offline - a.offline;
+        return a.name.localeCompare(b.name);
+      });
+  }, [filtered, groupBy]);
 
   // Per-group rollup (device count, open/critical alert totals) shown in
   // each group's sticky header -- computed over the full filtered set,
@@ -3151,23 +3087,17 @@ export default function Devices() {
     ? (filtered.length - virtualEndIndex) * ROW_HEIGHT + (expandedInWindow ? ESTIMATED_EXPANDED_PANEL_PX : 0)
     : 0;
 
-  const counts = useMemo(() => {
-    const c = { online: 0, offline: 0, degraded: 0, unknown: 0 };
-    devices.forEach((d) => (c[d.status] = (c[d.status] ?? 0) + 1));
-    return c;
-  }, [devices]);
-
   return (
     <div className="pb-16 flex flex-col gap-6 md:p-2">
-      <div className="flex items-start justify-between gap-4 flex-wrap pb-5 border-b border-slate-200 dark:border-slate-700">
+      <div className="flex items-start justify-between gap-4 flex-wrap pb-4 border-b border-slate-200 dark:border-slate-700">
         <div className="flex items-start gap-3">
           <span className="mt-1 w-1.5 h-9 rounded-full bg-gradient-to-b from-brandblue to-accent" />
           <div>
-            <h1 className="text-3xl font-bold text-navy dark:text-white tracking-tight">Device Inventory</h1>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">Centralized inventory of managed network devices.</p>
+            <h1 className="text-3xl font-bold text-navy dark:text-white tracking-tight">Switch Inventory</h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">Managed campus &amp; data-center switching infrastructure.</p>
           </div>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
             <button
             onClick={load}
             className="text-brandblue font-medium hover:text-navy dark:hover:text-white bg-white dark:bg-slate-800 border border-brandblue hover:bg-slate-50 dark:hover:bg-slate-700 px-3 py-1.5 rounded-full transition shadow-sm text-xs"
@@ -3204,79 +3134,80 @@ export default function Devices() {
                 onClick={() => (showForm ? cancelForm() : setShowForm(true))}
                 className="bg-brandblue text-white rounded-full px-4 py-1.5 text-xs font-semibold shadow-sm hover:bg-navy transition-colors scale-100 active:scale-95"
             >
-                {showForm ? "Cancel" : "+ Add Device"}
+                {showForm ? "Cancel" : "+ Add Switch"}
             </button>
             )}
         </div>
       </div>
 
-      {/* End-Host Switchport Tracker (MAC / IP -> Switch + Port + VLAN) */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm space-y-2">
-        <form onSubmit={runEndpointLookup} className="flex items-center gap-2 flex-wrap">
-          <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
-            End-Host Locator
-          </span>
-          <input
-            value={endpointQuery}
-            onChange={(e) => setEndpointQuery(e.target.value)}
-            placeholder="Locate IP or MAC (e.g. 10.0.10.42 or aa:bb:cc:11:22:33)…"
-            className="border border-slate-300 dark:border-slate-600 dark:bg-slate-800 rounded-full px-3 py-1 text-xs flex-1 min-w-[240px]"
-          />
-          <button
-            type="submit"
-            disabled={endpointBusy || endpointQuery.trim().length < 2}
-            className="text-xs font-semibold px-3 py-1 rounded-full bg-brandblue text-white hover:bg-navy disabled:opacity-50"
-          >
-            {endpointBusy ? "Searching…" : "Locate Port"}
-          </button>
-          {endpointResults !== null && (
+      {showEndpointLocator && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm space-y-2">
+          <form onSubmit={runEndpointLookup} className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              End-Host Locator
+            </span>
+            <input
+              value={endpointQuery}
+              onChange={(e) => setEndpointQuery(e.target.value)}
+              placeholder="Locate IP or MAC (e.g. 10.0.10.42 or aa:bb:cc:11:22:33)…"
+              className="border border-slate-300 dark:border-slate-600 dark:bg-slate-800 rounded-full px-3 py-1 text-xs flex-1 min-w-[240px]"
+            />
             <button
-              type="button"
-              onClick={() => {
-                setEndpointResults(null);
-                setEndpointQuery("");
-              }}
-              className="text-xs text-slate-400 hover:text-slate-600"
+              type="submit"
+              disabled={endpointBusy || endpointQuery.trim().length < 2}
+              className="text-xs font-semibold px-3 py-1 rounded-full bg-brandblue text-white hover:bg-navy disabled:opacity-50"
             >
-              Clear
+              {endpointBusy ? "Searching…" : "Locate Port"}
             </button>
-          )}
-        </form>
-        {endpointResults !== null && (
-          endpointResults.length === 0 ? (
-            <p className="text-xs text-slate-400">No matching access-port MAC/IP entries found.</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                    <th className="py-1 pr-3">Switch</th>
-                    <th className="py-1 pr-3">Port</th>
-                    <th className="py-1 pr-3">VLAN</th>
-                    <th className="py-1 pr-3">MAC</th>
-                    <th className="py-1">IP</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                  {endpointResults.map((r, i) => (
-                    <tr key={`${r.device_id}-${r.mac_address}-${i}`}>
-                      <td className="py-1 pr-3 font-sans font-semibold text-brandblue">
-                        <a href={`/devices/${r.device_id}`} className="hover:underline">
-                          {r.switch_hostname}
-                        </a>
-                      </td>
-                      <td className="py-1 pr-3 font-semibold">{r.interface_name || "—"}</td>
-                      <td className="py-1 pr-3">{r.vlan_id ?? "—"}</td>
-                      <td className="py-1 pr-3">{r.mac_address}</td>
-                      <td className="py-1">{r.ip_address || "—"}</td>
+            {endpointResults !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEndpointResults(null);
+                  setEndpointQuery("");
+                }}
+                className="text-xs text-slate-400 hover:text-slate-600"
+              >
+                Clear
+              </button>
+            )}
+          </form>
+          {endpointResults !== null && (
+            endpointResults.length === 0 ? (
+              <p className="text-xs text-slate-400">No matching access-port MAC/IP entries found.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                      <th className="py-1 pr-3">Switch</th>
+                      <th className="py-1 pr-3">Port</th>
+                      <th className="py-1 pr-3">VLAN</th>
+                      <th className="py-1 pr-3">MAC</th>
+                      <th className="py-1">IP</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )
-        )}
-      </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                    {endpointResults.map((r, i) => (
+                      <tr key={`${r.device_id}-${r.mac_address}-${i}`}>
+                        <td className="py-1 pr-3 font-sans font-semibold text-brandblue">
+                          <a href={`/devices/${r.device_id}`} className="hover:underline">
+                            {r.switch_hostname}
+                          </a>
+                        </td>
+                        <td className="py-1 pr-3 font-semibold">{r.interface_name || "—"}</td>
+                        <td className="py-1 pr-3">{r.vlan_id ?? "—"}</td>
+                        <td className="py-1 pr-3">{r.mac_address}</td>
+                        <td className="py-1">{r.ip_address || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          )}
+        </div>
+      )}
 
       {csvImportResult && (
         <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-xs flex flex-col gap-1 shadow-sm">
@@ -3302,37 +3233,6 @@ export default function Devices() {
         </div>
       )}
 
-      <div className="flex flex-wrap gap-3">
-        <div className="flex items-center gap-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm rounded-xl pl-4 pr-5 py-2.5 min-w-[110px]">
-          <span className="w-1 self-stretch rounded-full bg-navy/70 dark:bg-white/30" />
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Total</p>
-            <p className="text-xl font-extrabold text-navy dark:text-white leading-tight">{devices.length}</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm rounded-xl pl-4 pr-5 py-2.5 min-w-[110px]">
-          <span className="w-1 self-stretch rounded-full bg-risklow" />
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Online</p>
-            <p className="text-xl font-extrabold text-navy dark:text-white leading-tight">{counts.online}</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm rounded-xl pl-4 pr-5 py-2.5 min-w-[110px]">
-          <span className="w-1 self-stretch rounded-full bg-riskmed" />
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Degraded</p>
-            <p className="text-xl font-extrabold text-navy dark:text-white leading-tight">{counts.degraded}</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm rounded-xl pl-4 pr-5 py-2.5 min-w-[110px]">
-          <span className="w-1 self-stretch rounded-full bg-slate-300 dark:bg-slate-600" />
-          <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Offline</p>
-            <p className="text-xl font-extrabold text-navy dark:text-white leading-tight">{counts.offline}</p>
-          </div>
-        </div>
-      </div>
-
       {canManage && showForm && (
         <form onSubmit={submit} className="bg-white dark:bg-slate-800 border-2 border-brandblue/30 rounded-xl p-5 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -3342,7 +3242,6 @@ export default function Devices() {
               </h3>
               <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
                 {VENDOR_DISPLAY_LABELS[form.vendor] || form.vendor}
-                {form.device_type ? ` · ${DEVICE_TYPE_STYLES[form.device_type]?.label || form.device_type}` : ""}
                 {form.model ? ` · ${form.model}` : ""}
                 {form.platform ? ` (${form.platform})` : ""}
               </p>
@@ -3379,34 +3278,6 @@ export default function Devices() {
               {Object.entries(VENDOR_DISPLAY_LABELS).map(([val, lbl]) => (
                 <option key={val} value={val}>
                   {lbl}
-                </option>
-              ))}
-            </select>
-
-            <select
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brandblue"
-              value={form.device_type}
-              title="Classification shown as a badge in the device list and usable as a filter"
-              onChange={(e) => {
-                const val = e.target.value;
-                const hasApModels = !!(VENDOR_CATALOG[form.vendor]?.modelsByType?.ap?.length);
-                if (val === "ap" && !editingDeviceId && !hasApModels) {
-                  setShowWirelessAdd(true);
-                  cancelForm();
-                  setClassificationView("ap");
-                  setApSubView("wireless");
-                  return;
-                }
-                applyDevicePreset(form.vendor, val);
-              }}
-            >
-              {DEVICE_TYPE_OPTIONS.filter((opt) => {
-                if (showAllFormFields || opt.value === "" || opt.value === form.device_type) return true;
-                const allowed = VENDOR_CATALOG[form.vendor]?.supportedTypes;
-                return !allowed || allowed.includes(opt.value);
-              }).map((opt) => (
-                <option key={opt.value || "unclassified"} value={opt.value}>
-                  {opt.label}
                 </option>
               ))}
             </select>
@@ -3560,23 +3431,6 @@ export default function Devices() {
               </>
             )}
           </div>
-
-          {form.device_type === "ap" && (
-            <div className="mt-3 flex items-start gap-2 bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 rounded-lg px-3 py-2.5 text-xs text-sky-700 dark:text-sky-300">
-              <span className="text-base leading-none">📶</span>
-              <span>
-                For standalone AP SSID/channel/client polling, you can also use the{" "}
-                <button
-                  type="button"
-                  onClick={() => { setClassificationView("ap"); setApSubView("wireless"); }}
-                  className="font-semibold underline underline-offset-2 hover:text-sky-900 dark:hover:text-sky-100"
-                >
-                  Wireless AP page
-                </button>
-                .
-              </span>
-            </div>
-          )}
 
           {formCaps.showSsh && (
             <>
@@ -3857,133 +3711,80 @@ export default function Devices() {
       )}
 
 
-      {/* Classification blocks -- one per DEVICE_TYPE_OPTIONS bucket
-          (Router/Switch/AP/NVR/Firewall/Server/Other/Unclassified) with a
-          live count off the full fleet. Clicking a block narrows straight
-          into that classification: for "ap" the whole section below swaps
-          out for the dedicated Wireless AP panel (SSIDs, client counts,
-          WLC polling -- fields that don't belong in the generic device
-          table/form), for everything else it sets deviceTypeFilter and
-          shows a focused header with a way back to the full fleet. */}
-      {!classificationView && (
-        <div>
-          <p className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider mb-2">Classifications</p>
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
-            {DEVICE_TYPE_OPTIONS.filter((opt) => opt.value !== "").map((opt) => {
-              const style = DEVICE_TYPE_STYLES[opt.value] || DEVICE_TYPE_STYLES.other;
-              const count = opt.value === "ap" ? (wirelessApCount ?? (classificationCounts[opt.value] || 0)) : (classificationCounts[opt.value] || 0);
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => {
-                    setClassificationView(opt.value);
-                    setDeviceTypeFilter(opt.value);
-                    if (opt.value === "ap") setApSubView("inventory");
-                  }}
-                  className={`group relative flex flex-col items-center justify-center gap-1.5 rounded-2xl border p-5 text-center bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 shadow-sm transition-all hover:-translate-y-1 hover:shadow-lg hover:border-transparent overflow-hidden`}
-                >
-                  <span className={`absolute inset-x-0 top-0 h-1 ${style.bg}`} />
-                  <span className={`w-11 h-11 rounded-full flex items-center justify-center text-xl ${style.bg} ${style.text} border ${style.text.replace("text-", "border-")}/20`}>
-                    {style.icon}
-                  </span>
-                  <span className="text-2xl font-extrabold text-navy dark:text-white">{count}</span>
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{opt.label}</span>
-                  <span className="absolute bottom-1.5 text-[10px] font-medium text-brandblue opacity-0 group-hover:opacity-100 transition-opacity">Manage →</span>
-                </button>
-              );
-            })}
-            {classificationCounts[""] > 0 && (
-              <button
-                type="button"
-                onClick={() => { setClassificationView(""); setDeviceTypeFilter(""); }}
-                className="group relative flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-slate-300 dark:border-slate-600 p-5 text-center bg-slate-50 dark:bg-slate-800/60 shadow-sm transition-all hover:-translate-y-1 hover:shadow-lg"
-              >
-                <span className="w-11 h-11 rounded-full flex items-center justify-center text-xl bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400 border border-slate-300/40">❓</span>
-                <span className="text-2xl font-extrabold text-navy dark:text-white">{classificationCounts[""]}</span>
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Unclassified</span>
-                <span className="absolute bottom-1.5 text-[10px] font-medium text-brandblue opacity-0 group-hover:opacity-100 transition-opacity">Manage →</span>
-              </button>
-            )}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Switches</p>
+          <div className="flex items-baseline gap-2 mt-0.5">
+            <p className="text-xl font-extrabold text-navy dark:text-white tabular-nums">{switchStats.total}</p>
+            <span className="text-xs text-slate-400">{switchGroups.length} group{switchGroups.length === 1 ? "" : "s"}</span>
           </div>
         </div>
-      )}
+        <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Reachability</p>
+          <div className="flex items-center gap-2.5 mt-1 text-xs font-bold tabular-nums">
+            <span className="text-emerald-600">{switchStats.online} online</span>
+            {switchStats.degraded > 0 && <span className="text-amber-600">{switchStats.degraded} degraded</span>}
+            <span className={switchStats.offline > 0 ? "text-riskcrit" : "text-slate-400"}>{switchStats.offline} offline</span>
+          </div>
+        </div>
+        <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Fleet Health</p>
+          {fleetHealth && fleetHealth.devices_monitored > 0 ? (
+            <div className="flex items-baseline gap-2 mt-0.5">
+              <p className="text-xl font-extrabold text-navy dark:text-white tabular-nums">
+                {fleetHealth.average_health_score != null ? `${fleetHealth.average_health_score}/100` : "—"}
+              </p>
+              <span className="text-[11px] text-slate-400">
+                {fleetHealth.green}g · {fleetHealth.yellow}y · {fleetHealth.red}r
+              </span>
+            </div>
+          ) : (
+            <p className="text-sm text-slate-400 mt-1">{fleetHealthLoading ? "Loading…" : "—"}</p>
+          )}
+        </div>
+        <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">High CPU / Mem</p>
+          <p className={`text-xl font-extrabold mt-0.5 tabular-nums ${switchStats.highLoad > 0 ? "text-riskmed" : "text-slate-700 dark:text-slate-200"}`}>{switchStats.highLoad}</p>
+        </div>
+        <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 shadow-sm">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Open Alerts</p>
+          <p className={`text-xl font-extrabold mt-0.5 tabular-nums ${switchStats.criticalAlerts > 0 ? "text-riskcrit" : switchStats.openAlerts > 0 ? "text-riskmed" : "text-slate-700 dark:text-slate-200"}`}>
+            {switchStats.openAlerts}
+            {switchStats.criticalAlerts > 0 && <span className="text-xs font-bold ml-1.5">({switchStats.criticalAlerts} crit)</span>}
+          </p>
+        </div>
+      </div>
 
-      {classificationView === "ap" && apSubView === "wireless" ? (
-        <div>
-          <button
-            type="button"
-            onClick={() => setApSubView("inventory")}
-            className="mb-4 flex items-center gap-1.5 text-sm font-semibold text-brandblue hover:text-navy dark:hover:text-white"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} className="w-4 h-4"><path d="M15 18l-6-6 6-6" /></svg>
-            Back to AP classification
-          </button>
-          <WirelessPage initialShowForm={showWirelessAdd} />
-        </div>
-      ) : (
       <>
-      {classificationView === "ap" && (
-        <div className="flex items-center gap-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 text-sm">
-          <span className="text-slate-500 dark:text-slate-400">
-            Showing inventoried AP devices below (Health/Interfaces/Backups/Configuration tabs, same as switches) —
-            not the same list as the Wireless AP page, which covers WLC-polled and manually-added APs instead.
-          </span>
-          <div className="flex-1" />
-          <button
-            type="button"
-            onClick={() => setApSubView("wireless")}
-            className="text-brandblue hover:text-navy dark:hover:text-white font-semibold whitespace-nowrap"
-          >
-            View Wireless AP page →
-          </button>
-        </div>
-      )}
-      {classificationView !== null && (
-        <div className="flex flex-wrap items-center gap-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-3">
-          <button
-            type="button"
-            onClick={() => { setClassificationView(null); setDeviceTypeFilter("all"); setAssignDeviceId(""); }}
-            className="flex items-center gap-1.5 text-sm font-semibold text-brandblue hover:text-navy dark:hover:text-white shrink-0"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} className="w-4 h-4"><path d="M15 18l-6-6 6-6" /></svg>
-            All devices
-          </button>
-          <span className="text-sm text-slate-500 dark:text-slate-400 shrink-0">
-            Viewing <span className="font-semibold text-navy dark:text-white">
-              {classificationView === "" ? "Unclassified" : (DEVICE_TYPE_STYLES[classificationView]?.label || classificationView)}
-            </span> only
-          </span>
-          <div className="flex-1" />
-          <div className="flex items-center gap-2 flex-wrap">
-            <select
-              value={assignDeviceId}
-              onChange={(e) => setAssignDeviceId(e.target.value)}
-              className="border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-1.5 text-sm bg-white dark:bg-slate-900 focus:ring-2 focus:ring-brandblue outline-none max-w-[240px]"
-            >
-              <option value="">Assign existing device…</option>
-              {assignableDevices.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.hostname} — {d.ip_address}{d.device_type ? ` (${DEVICE_TYPE_STYLES[(d.device_type || "").toLowerCase()]?.label || d.device_type})` : " (Unclassified)"}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={handleAssignToClassification}
-              disabled={!assignDeviceId || assigningDevice}
-              className="bg-brandblue hover:bg-navy text-white text-sm font-semibold px-3 py-1.5 rounded-lg shadow-sm disabled:opacity-50 transition-colors shrink-0"
-            >
-              {assigningDevice ? "Adding…" : "+ Add to this block"}
-            </button>
-          </div>
-        </div>
-      )}
 
       <div className="flex flex-wrap gap-2 items-center">
+        <div className="inline-flex rounded-full bg-slate-100 dark:bg-slate-800 p-0.5 border border-slate-200 dark:border-slate-700">
+          <button
+            type="button"
+            onClick={() => setViewMode("groups")}
+            className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+              viewMode === "groups"
+                ? "bg-white dark:bg-slate-700 text-navy dark:text-white shadow-sm"
+                : "text-slate-500 dark:text-slate-400 hover:text-navy dark:hover:text-white"
+            }`}
+          >
+            Groups ({switchGroups.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode("list")}
+            className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+              viewMode === "list"
+                ? "bg-white dark:bg-slate-700 text-navy dark:text-white shadow-sm"
+                : "text-slate-500 dark:text-slate-400 hover:text-navy dark:hover:text-white"
+            }`}
+          >
+            All Switches ({filtered.length})
+          </button>
+        </div>
         <input
-          className="border border-slate-300 dark:border-slate-600 shadow-sm rounded-full px-4 py-1.5 text-sm w-full max-w-sm focus:ring-2 focus:ring-brandblue focus:border-transparent outline-none"
-          placeholder="Search hostname, IP, or site…"
+          className="border border-slate-300 dark:border-slate-600 shadow-sm rounded-full px-4 py-1.5 text-sm w-full max-w-xs focus:ring-2 focus:ring-brandblue focus:border-transparent outline-none"
+          placeholder="Search hostname, IP, site, or role…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -4035,99 +3836,49 @@ export default function Devices() {
             ))}
           </select>
         )}
-        {deviceTypes.length > 0 && (
-          <select
-            className="border border-slate-300 dark:border-slate-600 shadow-sm rounded-full px-4 py-1.5 text-sm text-slate-600 dark:text-slate-300 focus:ring-2 focus:ring-brandblue outline-none"
-            value={deviceTypeFilter}
-            onChange={(e) => setDeviceTypeFilter(e.target.value)}
-          >
-            <option value="all">All Types</option>
-            {deviceTypes.map((t) => (
-              <option key={t} value={t}>
-                {DEVICE_TYPE_STYLES[t]?.label || t}
-              </option>
-            ))}
-          </select>
-        )}
         <select
           className="border border-slate-300 dark:border-slate-600 shadow-sm rounded-full px-4 py-1.5 text-sm text-slate-600 dark:text-slate-300 focus:ring-2 focus:ring-brandblue outline-none"
           value={groupBy}
           onChange={(e) => setGroupBy(e.target.value as typeof groupBy)}
-          title="Group the table below by Site/Data Center/Type/Vendor with rollup counts per group -- no need to click into each device to see how a group is doing."
+          title="Group by Site, Data Center, Role, or Vendor."
         >
-          <option value="none">No Grouping</option>
+          <option value="none">Group by Site (Default)</option>
           <option value="site">Group by Site</option>
           <option value="data_center">Group by Data Center</option>
-          <option value="device_type">Group by Type</option>
+          <option value="device_role">Group by Role</option>
           <option value="vendor">Group by Vendor</option>
         </select>
         <SavedViews
           storageKey="netguard_saved_views_devices"
-          currentFilters={{ query, vendorFilter, dcFilter, rackFilter, roleFilter, deviceTypeFilter }}
-          isDefault={(f) => !f.query && f.vendorFilter === "all" && f.dcFilter === "all" && f.rackFilter === "all" && f.roleFilter === "all" && (f.deviceTypeFilter ?? "all") === "all"}
+          currentFilters={{ query, vendorFilter, dcFilter, rackFilter, roleFilter }}
+          isDefault={(f) => !f.query && f.vendorFilter === "all" && f.dcFilter === "all" && f.rackFilter === "all" && f.roleFilter === "all"}
           onApply={(f) => {
             setQuery(f.query);
             setVendorFilter(f.vendorFilter);
             setDcFilter(f.dcFilter);
             setRackFilter(f.rackFilter);
             setRoleFilter(f.roleFilter);
-            setDeviceTypeFilter(f.deviceTypeFilter ?? "all");
           }}
         />
+        <button
+          type="button"
+          onClick={() => setShowEndpointLocator((v) => !v)}
+          className={`ml-auto px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+            showEndpointLocator
+              ? "bg-brandblue text-white border-brandblue"
+              : "bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:border-brandblue"
+          }`}
+          title="Locate which switch port an IP or MAC address is connected to"
+        >
+          🔍 Locate IP / MAC
+        </button>
       </div>
 
-      {/* Fleet Health strip -- scoped to vendorFilter above, so switching
-          the dropdown to e.g. "juniper" turns this into a Juniper-only
-          fleet health rollup (GET /metrics/health-summary?vendor=juniper)
-          without a separate page. */}
-      {fleetHealth && fleetHealth.devices_monitored > 0 && (
-        <div className="flex flex-wrap items-center gap-4 text-xs font-medium bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2.5">
-          <span className="font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wide">
-            {vendorFilter === "all" ? "Fleet health" : `${vendorFilter} fleet health`}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-risklow" /> {fleetHealth.green} green
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-riskmed" /> {fleetHealth.yellow} yellow
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-riskcrit" /> {fleetHealth.red} red
-          </span>
-          <span className="flex items-center gap-1.5 text-slate-400 dark:text-slate-500">
-            <span className="w-2 h-2 rounded-full bg-slate-400" /> {fleetHealth.unknown} unknown
-          </span>
-          {fleetHealth.average_health_score != null && (
-            <span className="text-slate-500 dark:text-slate-400">
-              avg score {fleetHealth.average_health_score}/100
-            </span>
-          )}
-          {fleetHealth.devices_with_stale_metrics > 0 && (
-            <span className="ml-auto flex items-center gap-1.5 text-amber-600 dark:text-amber-400" title="These devices have at least one metric (CPU/memory/interface/temperature/fan/power) that hasn't successfully resolved in a while, even if their overall color is green.">
-              ⚠ {fleetHealth.devices_with_stale_metrics} device{fleetHealth.devices_with_stale_metrics === 1 ? "" : "s"} with stale metrics
-            </span>
-          )}
-        </div>
-      )}
-      {fleetHealthLoading && !fleetHealth && (
-        <p className="text-xs text-slate-400">Loading fleet health…</p>
-      )}
-
-      {/* Core & Critical Devices -- an explicitly curated shortlist
-          (Device.is_pinned_critical), not a role-keyword/uplink guess:
-          on a small fleet where most devices happen to be flagged
-          uplink or briefly degraded, that heuristic just became "every
-          device", which defeated the point of a shortlist. Pin/unpin
-          right from this row view -- anything currently red/critical
-          still surfaces here too even if unpinned, since an admin
-          needs fast access to whatever's actively broken regardless of
-          curation. Row view (not cards) so Terminal/Edit/Remove are the
-          same actions as the main table below, not a separate UI. */}
-      {!classificationView && (
+      {coreAndCriticalDevices.length > 0 && (
         <div>
           <div className="flex items-center justify-between mb-2">
             <p className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider">
-              My Critical Devices
+              Pinned Critical Switches
             </p>
             {canManage && (
               <div className="flex items-center gap-2">
@@ -4136,7 +3887,7 @@ export default function Devices() {
                   onChange={(e) => setPinPickerId(e.target.value)}
                   className="border border-slate-300 dark:border-slate-600 rounded-lg px-2 py-1 text-xs bg-white dark:bg-slate-900 focus:ring-2 focus:ring-brandblue outline-none max-w-[220px]"
                 >
-                  <option value="">Pin a device…</option>
+                  <option value="">Pin a switch…</option>
                   {pinnableDevices.map((d) => (
                     <option key={d.id} value={d.id}>
                       {d.hostname} — {d.ip_address}
@@ -4157,13 +3908,7 @@ export default function Devices() {
               </div>
             )}
           </div>
-
-          {coreAndCriticalDevices.length === 0 ? (
-            <p className="text-xs text-slate-400 dark:text-slate-500 italic bg-white dark:bg-slate-800 border border-dashed border-slate-200 dark:border-slate-700 rounded-lg px-4 py-3">
-              Nothing pinned yet — use "Pin a device" above to choose the devices you consider most critical.
-            </p>
-          ) : (
-            <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl divide-y divide-slate-100 dark:divide-slate-700 overflow-hidden">
+          <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl divide-y divide-slate-100 dark:divide-slate-700 overflow-hidden">
               {coreAndCriticalDevices.map((d) => {
                 const isCritical = d.health_color === "red" || (d.critical_alert_count || 0) > 0; // for the pulse/badge only, not for inclusion
                 return (
@@ -4182,8 +3927,8 @@ export default function Devices() {
                         </span>
                       )}
                     </button>
-                    <span className="hidden sm:inline text-xs text-slate-400 dark:text-slate-500 truncate">
-                      {d.device_role || DEVICE_TYPE_STYLES[(d.device_type || "").toLowerCase()]?.label || ""}
+                    <span className="hidden sm:inline text-xs text-slate-400 dark:text-slate-500 truncate capitalize">
+                      {d.device_role || "Switch"}
                     </span>
                     {(d.critical_alert_count || 0) > 0 && (
                       <span className="shrink-0 text-[11px] font-bold text-riskcrit bg-red-50 dark:bg-red-950/40 px-1.5 py-0.5 rounded-full">
@@ -4219,7 +3964,6 @@ export default function Devices() {
                 );
               })}
             </div>
-          )}
         </div>
       )}
 
@@ -4292,28 +4036,6 @@ export default function Devices() {
               className="text-xs font-semibold bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full disabled:opacity-40"
             >
               Tag vendor
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <select
-              className="border border-white/20 bg-white/10 rounded-full px-3 py-1.5 text-xs text-white focus:ring-2 focus:ring-accent outline-none"
-              value={bulkDeviceTypeValue}
-              onChange={(e) => setBulkDeviceTypeValue(e.target.value)}
-              disabled={bulkBusy}
-            >
-              {DEVICE_TYPE_OPTIONS.filter((o) => o.value).map((opt) => (
-                <option key={opt.value} value={opt.value} className="text-navy">
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <button
-              onClick={bulkTagDeviceType}
-              disabled={bulkBusy}
-              className="text-xs font-semibold bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full disabled:opacity-40 whitespace-nowrap"
-            >
-              Tag type
             </button>
           </div>
 
@@ -4390,7 +4112,6 @@ export default function Devices() {
               <option value="distribution" className="text-navy">Distribution</option>
               <option value="access" className="text-navy">Access</option>
               <option value="edge" className="text-navy">Edge</option>
-              <option value="firewall" className="text-navy">Firewall</option>
             </select>
             <button
               onClick={bulkAssignRole}
@@ -4476,6 +4197,232 @@ export default function Devices() {
         </div>
       )}
 
+      {viewMode === "groups" && !query.trim() ? (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
+            <span>
+              {switchGroups.length} group{switchGroups.length === 1 ? "" : "s"} · {filtered.length} switch{filtered.length === 1 ? "" : "es"} — click any group to inspect its switches
+            </span>
+            {switchGroups.length > 0 && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExpandedSiteGroups(new Set(switchGroups.map((g) => g.name)))}
+                  className="font-semibold text-brandblue hover:underline"
+                >
+                  Expand All
+                </button>
+                <span>·</span>
+                <button
+                  type="button"
+                  onClick={() => setExpandedSiteGroups(new Set())}
+                  className="font-semibold text-slate-500 hover:underline"
+                >
+                  Collapse All
+                </button>
+              </div>
+            )}
+          </div>
+
+          {initialLoading ? (
+            <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl py-12 text-center text-slate-500">
+              <div className="inline-block w-5 h-5 border-2 border-slate-200 dark:border-slate-700 border-t-brandblue rounded-full animate-spin mb-2" />
+              <p className="text-sm">Loading switch groups…</p>
+            </div>
+          ) : switchGroups.length === 0 ? (
+            <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl py-10 text-center text-slate-400 text-sm">
+              {devices.length === 0 ? "No switches yet. Add one above." : "No switches match your filters."}
+            </div>
+          ) : (
+            switchGroups.map((grp) => {
+              const isOpen = expandedSiteGroups.has(grp.name);
+              return (
+                <div
+                  key={grp.name}
+                  className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden shadow-sm"
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleSiteGroup(grp.name)}
+                    className="w-full px-5 py-4 flex items-center justify-between gap-4 flex-wrap text-left hover:bg-slate-50 dark:hover:bg-slate-700/40 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className={`text-xs text-slate-400 transition-transform ${isOpen ? "rotate-90" : ""}`}>▶</span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <span className="text-base font-bold text-navy dark:text-white">{grp.name}</span>
+                          <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
+                            {grp.devices.length} switch{grp.devices.length === 1 ? "" : "es"}
+                          </span>
+                          {grp.vendors.length > 0 && (
+                            <span className="text-xs text-slate-400 dark:text-slate-500">
+                              {grp.vendors.join(", ")}
+                              {grp.roles.length > 0 ? ` · ${grp.roles.join(", ")}` : ""}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-4 flex-wrap text-xs font-semibold">
+                      <span className="flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full ${grp.offline > 0 ? "bg-riskcrit" : grp.degraded > 0 ? "bg-riskmed" : "bg-risklow"}`} />
+                        <span className="text-slate-700 dark:text-slate-200 tabular-nums">
+                          {grp.online}/{grp.devices.length} online
+                        </span>
+                        {grp.offline > 0 && (
+                          <span className="text-riskcrit ml-1">({grp.offline} offline)</span>
+                        )}
+                      </span>
+                      {grp.avgHealth != null && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full tabular-nums ${
+                            grp.avgHealth >= 80
+                              ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400"
+                              : grp.avgHealth >= 60
+                              ? "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400"
+                              : "bg-red-50 dark:bg-red-950/40 text-riskcrit"
+                          }`}
+                        >
+                          Health {grp.avgHealth}/100
+                        </span>
+                      )}
+                      {grp.openAlerts > 0 ? (
+                        <span
+                          className={`px-2 py-0.5 rounded-full tabular-nums ${
+                            grp.criticalAlerts > 0
+                              ? "bg-red-50 dark:bg-red-950/40 text-riskcrit border border-red-200 dark:border-red-800"
+                              : "bg-amber-50 dark:bg-amber-950/40 text-riskmed border border-amber-200 dark:border-amber-800"
+                          }`}
+                        >
+                          {grp.openAlerts} alert{grp.openAlerts === 1 ? "" : "s"}
+                          {grp.criticalAlerts > 0 ? ` (${grp.criticalAlerts} crit)` : ""}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 font-normal">0 alerts</span>
+                      )}
+                    </div>
+                  </button>
+
+                  {isOpen && (
+                    <div className="border-t border-slate-200 dark:border-slate-700 overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-700">
+                          <tr>
+                            <th className="text-left px-5 py-2.5 font-bold text-slate-500 dark:text-slate-400 uppercase text-[11px] tracking-wider">Switch</th>
+                            <th className="text-left px-4 py-2.5 font-bold text-slate-500 dark:text-slate-400 uppercase text-[11px] tracking-wider">Vendor</th>
+                            <th className="text-left px-4 py-2.5 font-bold text-slate-500 dark:text-slate-400 uppercase text-[11px] tracking-wider">Role</th>
+                            <th className="text-left px-4 py-2.5 font-bold text-slate-500 dark:text-slate-400 uppercase text-[11px] tracking-wider">DC / Rack</th>
+                            <th className="text-left px-4 py-2.5 font-bold text-slate-500 dark:text-slate-400 uppercase text-[11px] tracking-wider">Status</th>
+                            <th className="text-left px-4 py-2.5 font-bold text-slate-500 dark:text-slate-400 uppercase text-[11px] tracking-wider">Health / Alerts</th>
+                            {canManage && <th className="text-right px-5 py-2.5 font-bold text-slate-500 dark:text-slate-400 uppercase text-[11px] tracking-wider">Actions</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {grp.devices.map((d) => (
+                            <Fragment key={d.id}>
+                              <tr
+                                onClick={() => setExpandedDeviceId(expandedDeviceId === d.id ? null : d.id)}
+                                className={`cursor-pointer transition-colors hover:bg-slate-50 dark:hover:bg-slate-700/40 ${
+                                  expandedDeviceId === d.id ? "bg-sky-50/60 dark:bg-slate-900" : ""
+                                }`}
+                              >
+                                <td className="px-5 py-3">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-bold text-navy dark:text-white">{d.hostname}</span>
+                                    <span className="text-xs font-mono text-slate-400">{d.ip_address}</span>
+                                    {d.is_uplink && (
+                                      <span className="text-[9px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-600 dark:text-amber-400 px-1.5 py-0.5 rounded-full">
+                                        Uplink
+                                      </span>
+                                    )}
+                                  </div>
+                                  {(d.cpu_utilization_pct != null || d.memory_utilization_pct != null || d.uptime_seconds != null) && (
+                                    <div className="flex items-center gap-1.5 mt-1 flex-wrap text-[10px] font-bold tabular-nums text-slate-400">
+                                      {d.cpu_utilization_pct != null && <span>CPU {Math.round(d.cpu_utilization_pct)}%</span>}
+                                      {d.memory_utilization_pct != null && <span>· MEM {Math.round(d.memory_utilization_pct)}%</span>}
+                                      {d.uptime_seconds != null && <span>· ↑ {formatUptime(d.uptime_seconds)}</span>}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3"><VendorBadge vendor={d.vendor} /></td>
+                                <td className="px-4 py-3 text-xs font-semibold capitalize text-slate-600 dark:text-slate-300">
+                                  {d.device_role || <span className="text-slate-400 font-normal">—</span>}
+                                </td>
+                                <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+                                  {d.data_center || "—"}{d.rack ? ` · ${d.rack}${d.rack_position ? ` U${d.rack_position}` : ""}` : ""}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <span className="inline-flex items-center gap-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2.5 py-0.5 rounded-full text-[11px] font-bold capitalize text-slate-600 dark:text-slate-300">
+                                    <span className={`w-2 h-2 rounded-full ${statusColor[d.status]}`} />
+                                    {d.status}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-3"><HealthAlertBadges device={d} /></td>
+                                {canManage && (
+                                  <td className="px-5 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <button
+                                        onClick={() => openTerminal(d.id, d.hostname)}
+                                        className="text-[11px] uppercase tracking-wider text-white bg-navy dark:bg-slate-950 px-2 py-1 rounded shadow-sm hover:opacity-90 font-bold"
+                                      >
+                                        Terminal
+                                      </button>
+                                      <button
+                                        onClick={() => startEdit(d)}
+                                        className="text-[11px] uppercase tracking-wider text-brandblue border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-2 py-1 rounded shadow-sm hover:bg-blue-100 font-bold"
+                                      >
+                                        Edit
+                                      </button>
+                                      <button
+                                        onClick={async () => {
+                                          if (!window.confirm(`Remove ${d.hostname}?`)) return;
+                                          setDeletingId(d.id);
+                                          try {
+                                            await api.delete(`/devices/${d.id}`);
+                                            setDevices((prev) => prev.filter((x) => x.id !== d.id));
+                                          } finally {
+                                            setDeletingId(null);
+                                          }
+                                        }}
+                                        disabled={deletingId === d.id}
+                                        className="text-[11px] uppercase tracking-wider text-riskcrit border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 px-2 py-1 rounded shadow-sm hover:bg-red-100 font-bold disabled:opacity-50"
+                                      >
+                                        {deletingId === d.id ? "Wait…" : "Remove"}
+                                      </button>
+                                    </div>
+                                  </td>
+                                )}
+                              </tr>
+                              {expandedDeviceId === d.id && (
+                                <tr>
+                                  <td colSpan={canManage ? 7 : 6} className="p-0 border-b-2 border-slate-200 dark:border-slate-700">
+                                    <DeviceInlineDetails
+                                      device={d}
+                                      canManage={canManage}
+                                      onQueueRollback={(snapshot, reason) => {
+                                        setRollbackTarget({ device: d, snapshot });
+                                        setRollbackReason(reason);
+                                      }}
+                                      onDeviceUpdated={(updated) =>
+                                        setDevices((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))
+                                      }
+                                    />
+                                  </td>
+                                </tr>
+                              )}
+                            </Fragment>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      ) : (
       <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden shadow-sm ring-1 ring-black/[0.02]">
         {shouldVirtualize && (
           <p className="px-5 py-1.5 text-[11px] text-slate-400 bg-slate-50 dark:bg-slate-900 border-b border-slate-100 dark:border-slate-800">
@@ -4519,7 +4466,7 @@ export default function Devices() {
               <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">Hostname</th>
               <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">IP Address</th>
               <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">Vendor</th>
-              <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">Type</th>
+              <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">Role</th>
               <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">Site</th>
               <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">Data Center</th>
               <th className="text-left px-5 py-3.5 font-bold text-slate-600 dark:text-slate-300 uppercase text-xs tracking-wider">Rack / Pos</th>
@@ -4663,8 +4610,8 @@ export default function Devices() {
                 <td className="px-5 py-4 text-slate-600 dark:text-slate-300 font-medium">
                   <VendorBadge vendor={d.vendor} />
                 </td>
-                <td className="px-5 py-4">
-                  <DeviceTypeBadge deviceType={d.device_type} />
+                <td className="px-5 py-4 text-slate-600 dark:text-slate-300 text-xs font-semibold capitalize">
+                  {d.device_role || <span className="text-slate-400 dark:text-slate-500 font-normal">—</span>}
                 </td>
                 <td className="px-5 py-4 text-slate-600 dark:text-slate-300 font-medium">
                   {d.site || "—"}
@@ -4788,6 +4735,7 @@ export default function Devices() {
         </table>
         </div>
       </div>
+      )}
 
       {rollbackTarget && (
         <div className="fixed inset-0 bg-navy/60 backdrop-blur-sm flex items-center justify-center z-50 px-4">
@@ -4997,7 +4945,6 @@ export default function Devices() {
           />
         )}
       </>
-      )}
     </div>
   );
 }

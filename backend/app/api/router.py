@@ -2,7 +2,6 @@ from fastapi import APIRouter
 
 from app.api import (
     alert_rules,
-    alert_runbooks,
     alert_snoozes,
     alerts,
     approval_delegates,
@@ -31,7 +30,6 @@ from app.api import (
     gitops,
     global_search,
     gnmi,
-    gns3,
     health,
     incidents,
     ipam,
@@ -46,20 +44,17 @@ from app.api import (
     on_call_schedules,
     path_trace,
     push_subscriptions,
-    rbac,
+    rag_chat,
     recurring_maintenance_schedules,
     reports,
     secrets_rotation,
     sso,
     syslog,
-    tenant_board,
     tenant_digest,
-    tenants,
     terminal,
     terminal_recordings,
     topology,
     user_management,
-    war_room,
     webhooks,
     wireless,
 )
@@ -88,19 +83,15 @@ api_router.include_router(drift.router)
 api_router.include_router(metrics.router)
 api_router.include_router(alerts.router)
 api_router.include_router(alert_rules.router)
-api_router.include_router(alert_runbooks.router)
 api_router.include_router(escalation_policies.router)
 api_router.include_router(on_call_schedules.router)
 api_router.include_router(incidents.router)
 api_router.include_router(jit_access.router)
-api_router.include_router(gns3.router)
 api_router.include_router(notification.router)
 api_router.include_router(notification_settings.router)
 api_router.include_router(reports.router)
-api_router.include_router(rbac.router)
 api_router.include_router(secrets_rotation.router)
 api_router.include_router(topology.router)
-api_router.include_router(war_room.router)
 api_router.include_router(terminal.router)
 api_router.include_router(terminal_recordings.router)
 api_router.include_router(compliance_baselines.router)
@@ -121,10 +112,9 @@ api_router.include_router(push_subscriptions.router)
 api_router.include_router(user_management.router)
 api_router.include_router(backups.router)
 api_router.include_router(network_discovery.router)
-api_router.include_router(tenant_board.router)
-api_router.include_router(tenants.router)
 api_router.include_router(tenant_digest.router)
 api_router.include_router(wireless.router)
 api_router.include_router(cloud.router)
 api_router.include_router(choke_points.router)
 api_router.include_router(captures.router)
+api_router.include_router(rag_chat.router)

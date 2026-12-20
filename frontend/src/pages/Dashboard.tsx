@@ -167,7 +167,6 @@ const STAT_ICONS: Record<string, { bg: string; fg: string; icon: React.ReactNode
   // the trend, just not fighting for attention at the very top.
   downports: { bg: "bg-orange-50", fg: "text-orange-500", icon: <path d="M4 12h16M4 12l4-4M4 12l4 4M20 6v12" strokeLinecap="round" strokeLinejoin="round" /> },
   flapping: { bg: "bg-pink-50", fg: "text-pink-500", icon: <path d="M3 12h4l2-7 4 14 2-7h6" strokeLinecap="round" strokeLinejoin="round" /> },
-  wireless: { bg: "bg-blue-50", fg: "text-blue-500", icon: <path d="M12 20h.01M8.5 16.429a5 5 0 017 0M5 12.857a10 10 0 0114 0M1.5 9.286a15 15 0 0121 0" strokeLinecap="round" strokeLinejoin="round" /> },
 };
 
 function StatCard({
@@ -422,13 +421,15 @@ export default function Dashboard() {
           >
             ⚡ Choke-Points
           </Link>
-          <Link
-            to="/cloud"
-            className="h-9 px-3 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-brandblue hover:border-brandblue/40 transition-colors"
-            title="Open Cloud & AWS Network Discovery"
-          >
-            ☁ Cloud & AWS
-          </Link>
+          {import.meta.env.VITE_CLOUD_ENABLED === "true" && (
+            <Link
+              to="/cloud"
+              className="h-9 px-3 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-brandblue hover:border-brandblue/40 transition-colors"
+              title="Open Cloud & AWS Network Discovery"
+            >
+              ☁ Cloud & AWS
+            </Link>
+          )}
           <button
             onClick={() => setShowCustomize(true)}
             className="h-9 px-3 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-brandblue hover:border-brandblue/40 transition-colors"
@@ -465,8 +466,10 @@ export default function Dashboard() {
       )}
 
       {/* ---- Stat card row ---------------------------------------------- */}
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-7 gap-4 mb-6">
-        <StatCard iconKey="devices" value={total} label="Devices" sublabel={`${totalGroups} groups`} />
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4 mb-6">
+        <Link to="/devices" className="block">
+          <StatCard iconKey="devices" value={total} label="Switches" sublabel={`${totalGroups} groups`} />
+        </Link>
         <StatCard
           iconKey="online"
           value={`${weightedHealthPct.toFixed(0)}%`}
@@ -475,19 +478,6 @@ export default function Dashboard() {
           sublabel={`${online}/${total} online${breakdown?.degraded ? ` · ${breakdown.degraded} flaky` : ""}`}
         />
         <StatCard iconKey="offline" value={offline} label="Offline" valueClass={offline > 0 ? "text-red-600" : "text-slate-800"} sublabel={`${summary?.critical_alerts ?? 0} critical`} />
-        <Link to="/wireless" className="block">
-          <StatCard
-            iconKey="wireless"
-            value={summary?.wireless_ap_total ?? 0}
-            label="Wireless APs"
-            valueClass={((summary?.wireless_ap_total ?? 0) > 0 && (summary?.wireless_ap_online ?? 0) < (summary?.wireless_ap_total ?? 0)) ? "text-amber-600" : "text-slate-800"}
-            sublabel={
-              (summary?.wireless_ap_total ?? 0) === 0 
-                ? "no APs managed" 
-                : `${summary?.wireless_ap_online ?? 0} online`
-            }
-          />
-        </Link>
         <Link to="/devices" className="block">
           <StatCard
             iconKey="downports"
@@ -506,13 +496,15 @@ export default function Dashboard() {
             sublabel="interfaces, last 24h"
           />
         </Link>
-        <StatCard
-          iconKey="alerts"
-          value={(summary?.critical_alerts ?? 0) + (summary?.warning_alerts ?? 0)}
-          label="Alerts"
-          valueClass={(summary?.critical_alerts ?? 0) > 0 ? "text-amber-600" : "text-slate-800"}
-          sublabel={`${summary?.critical_alerts ?? 0} critical`}
-        />
+        <Link to="/alerts" className="block">
+          <StatCard
+            iconKey="alerts"
+            value={(summary?.critical_alerts ?? 0) + (summary?.warning_alerts ?? 0)}
+            label="Alerts"
+            valueClass={(summary?.critical_alerts ?? 0) > 0 ? "text-amber-600" : "text-slate-800"}
+            sublabel={`${summary?.critical_alerts ?? 0} critical`}
+          />
+        </Link>
       </div>
 
       {chokeSummary && chokeSummary.summary.total_switches > 0 && (

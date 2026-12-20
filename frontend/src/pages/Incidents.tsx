@@ -274,12 +274,6 @@ export default function Incidents() {
                   <p className="text-xs text-slate-500 mt-1">{detail.alert_ids.length} correlated alert(s) · opened by {detail.created_by || "—"}</p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <Link
-                    to={`/war-room?incident_id=${detail.id}`}
-                    className="text-xs bg-red-50 text-riskcrit border border-red-200 dark:bg-red-950/40 dark:border-red-800 rounded-lg px-3 py-1.5 font-semibold hover:bg-red-100 whitespace-nowrap"
-                  >
-                    Open War Room
-                  </Link>
                   {STATUS_FLOW.indexOf(detail.status) < STATUS_FLOW.length - 1 && (
                     <button
                       onClick={advanceStatus}

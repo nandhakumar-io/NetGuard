@@ -1263,13 +1263,6 @@ export default function AlertCenter() {
                                     Open Incident
                                   </button>
                                 )}
-                                <button
-                                  onClick={() => navigate(`/war-room?alert_id=${alert.id}`)}
-                                  title="Assemble a single-screen War Room (affected devices, in-flight changes, config activity, Slack/Teams summary)"
-                                  className="text-xs font-medium text-red-700 hover:text-red-900 dark:text-red-300 bg-red-50 hover:bg-red-100 dark:bg-red-950/40 px-3 py-1.5 rounded-lg transition-colors"
-                                >
-                                  War Room
-                                </button>
                                 {!alert.acknowledged && (
                                   <button
                                     onClick={() => handleAcknowledge(alert.id)}

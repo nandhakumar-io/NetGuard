@@ -21,13 +21,11 @@ const Groups = lazy(() => import("./pages/Groups"));
 const IPAMPage = lazy(() => import("./pages/IPAM"));
 const AuditLog = lazy(() => import("./pages/AuditLog"));
 const TerminalRecordings = lazy(() => import("./pages/TerminalRecordings"));
-const AlertRunbooks = lazy(() => import("./pages/AlertRunbooks"));
 const PushSettings = lazy(() => import("./pages/PushSettings"));
 const Security = lazy(() => import("./pages/Security"));
 const DriftPage = lazy(() => import("./pages/Drift"));
 const AlertCenter = lazy(() => import("./pages/AlertCenter"));
 const DeviceConfiguration = lazy(() => import("./pages/DeviceConfiguration"));
-const Lab = lazy(() => import("./pages/Lab"));
 const Topology = lazy(() => import("./pages/Topology"));
 const ConfigSearchPage = lazy(() => import("./pages/ConfigSearch"));
 const TemplatesPage = lazy(() => import("./pages/Templates"));
@@ -37,11 +35,9 @@ const PathTracePage = lazy(() => import("./pages/PathTrace"));
 const MaintenanceWindowsPage = lazy(() => import("./pages/MaintenanceWindows"));
 const FirmwareUpgradesPage = lazy(() => import("./pages/FirmwareUpgrades"));
 const Incidents = lazy(() => import("./pages/Incidents"));
-const RbacAudit = lazy(() => import("./pages/RbacAudit"));
 const JitAccess = lazy(() => import("./pages/JitAccess"));
 const Insights = lazy(() => import("./pages/Insights"));
 const IntegrationsPage = lazy(() => import("./pages/Integrations"));
-const MobileNOC = lazy(() => import("./pages/MobileNOC"));
 const Users = lazy(() => import("./pages/Users"));
 const Backups = lazy(() => import("./pages/Backups"));
 const Discovery = lazy(() => import("./pages/Discovery"));
@@ -49,13 +45,9 @@ const WallBoard = lazy(() => import("./pages/WallBoard"));
 const OnCallSchedules = lazy(() => import("./pages/OnCallSchedules"));
 const EscalationPolicies = lazy(() => import("./pages/EscalationPolicies"));
 const AuditorExport = lazy(() => import("./pages/AuditorExport"));
-const TenantBoard = lazy(() => import("./pages/TenantBoard"));
-const Tenants = lazy(() => import("./pages/Tenants"));
 const Reports = lazy(() => import("./pages/Reports"));
 const ChokePoints = lazy(() => import("./pages/ChokePoints"));
 const CloudDiscovery = lazy(() => import("./pages/CloudDiscovery"));
-const Wireless = lazy(() => import("./pages/Wireless"));
-const WarRoom = lazy(() => import("./pages/WarRoom"));
 
 function RouteFallback() {
   return (
@@ -75,13 +67,8 @@ export default function App() {
       <Routes>
       <Route path="/login" element={<Login />} />
       <Route element={<ProtectedRoute />}>
-        {/* Deliberately outside <Layout> -- no sidebar/topbar chrome, just
-            the stripped-down alert list an on-call engineer wants on a
-            phone. See pages/MobileNOC.tsx. */}
-        <Route path="/noc" element={withSuspense(<MobileNOC />)} />
-        {/* Same rationale as /noc above -- a wall-mounted monitor wants
-            fullscreen kiosk chrome, not the sidebar/topbar. See
-            pages/WallBoard.tsx. */}
+        {/* A wall-mounted monitor wants fullscreen kiosk chrome, not the
+            sidebar/topbar. See pages/WallBoard.tsx. */}
         <Route path="/wallboard" element={withSuspense(<WallBoard />)} />
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />
@@ -102,18 +89,14 @@ export default function App() {
           <Route path="/traffic-analysis" element={withSuspense(<TrafficAnalysis />)} />
           <Route path="/drift" element={withSuspense(<DriftPage />)} />
           <Route path="/alerts" element={withSuspense(<AlertCenter />)} />
-          <Route path="/alert-runbooks" element={withSuspense(<AlertRunbooks />)} />
           <Route path="/push-settings" element={withSuspense(<PushSettings />)} />
           <Route path="/on-call-schedules" element={withSuspense(<OnCallSchedules />)} />
           <Route path="/escalation-policies" element={withSuspense(<EscalationPolicies />)} />
           <Route path="/maintenance-windows" element={withSuspense(<MaintenanceWindowsPage />)} />
           <Route path="/firmware-upgrades" element={withSuspense(<FirmwareUpgradesPage />)} />
           <Route path="/incidents" element={withSuspense(<Incidents />)} />
-          <Route path="/war-room" element={withSuspense(<WarRoom />)} />
           <Route path="/insights" element={withSuspense(<Insights />)} />
-          <Route path="/rbac-audit" element={withSuspense(<RbacAudit />)} />
           <Route path="/jit-access" element={withSuspense(<JitAccess />)} />
-          <Route path="/lab" element={withSuspense(<Lab />)} />
           <Route path="/audit-log" element={withSuspense(<AuditLog />)} />
           <Route path="/auditor-export" element={withSuspense(<AuditorExport />)} />
           <Route path="/terminal-recordings" element={withSuspense(<TerminalRecordings />)} />
@@ -137,9 +120,6 @@ export default function App() {
                 )
             }
           />
-          <Route path="/wireless" element={withSuspense(<Wireless />)} />
-          <Route path="/tenant-board" element={withSuspense(<TenantBoard />)} />
-          <Route path="/tenants" element={withSuspense(<Tenants />)} />
           <Route path="/reports" element={withSuspense(<Reports />)} />
         </Route>
       </Route>
