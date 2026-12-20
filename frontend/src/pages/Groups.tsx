@@ -104,13 +104,13 @@ function RackCard({
   dcName: string;
   blockName: string;
   canManage: boolean;
-  onMove: (deviceId: string, dataCenter: string, block: string, rack: string) => void;
-  onAddDevice: (dc: string, block: string, rack: string) => void;
+  onMove: (deviceId: string, block: string, dataCenter: string, rack: string) => void;
+  onAddDevice: (block: string, dc: string, rack: string) => void;
   selected: Set<string>;
   onToggleSelect: (deviceId: string) => void;
-  onRename: (oldName: string, type: "data_center"| "block" | "rack", dcName: string, blockName?: string) => void;
-  onDelete: (name: string, type: "data_center"| "block" | "rack", dcName: string, blockName?: string) => void;
-  onDeviceAction: (action: "edit" | "remove" | "replace", device: GroupDevice, dcName: string, blockName: string, rackName: string) => void;
+  onRename: (oldName: string, type: "block" | "data_center" | "rack", blockName: string, dcName?: string) => void;
+  onDelete: (name: string, type: "block" | "data_center" | "rack", blockName: string, dcName?: string) => void;
+  onDeviceAction: (action: "edit" | "remove" | "replace", device: GroupDevice, blockName: string, dcName: string, rackName: string) => void;
 }) {
   const [dragOver, setDragOver] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -124,13 +124,17 @@ function RackCard({
           ? "border-blue-500 ring-2 ring-blue-500/25 shadow-lg shadow-blue-500/10"
           : "border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md"
       } bg-white dark:bg-slate-800`}
-      onDragOver={(e) => { if (!canManage) return; e.preventDefault(); setDragOver(true); }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={(e) => { if (!canManage) return; e.preventDefault(); e.stopPropagation(); setDragOver(true); }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
+      }}
       onDrop={(e) => {
         if (!canManage) return;
-        e.preventDefault(); setDragOver(false);
+        e.preventDefault();
+        e.stopPropagation();
+        setDragOver(false);
         const deviceId = e.dataTransfer.getData("text/device-id");
-        if (deviceId) onMove(deviceId, dcName, blockName, rack.name);
+        if (deviceId) onMove(deviceId, blockName, dcName, rack.name);
       }}
     >
       {/* Rack header */}
@@ -147,14 +151,14 @@ function RackCard({
         <span className="text-[10px] text-slate-400 shrink-0">{total}U</span>
         {canManage && rack.name !== "Unassigned" && (
           <>
-            <button onClick={() => onRename(rack.name, "rack", dcName, blockName)} title="Rename"
+            <button onClick={() => onRename(rack.name, "rack", blockName, dcName)} title="Rename"
               className="text-[11px] text-slate-400 hover:text-blue-500 shrink-0 leading-none">✎</button>
-            <button onClick={() => onDelete(rack.name, "rack", dcName, blockName)} title="Delete"
+            <button onClick={() => onDelete(rack.name, "rack", blockName, dcName)} title="Delete"
               className="text-[11px] text-slate-400 hover:text-red-500 shrink-0 leading-none">✕</button>
           </>
         )}
         {canManage && (
-          <button onClick={() => onAddDevice(dcName, blockName, rack.name)}
+          <button onClick={() => onAddDevice(blockName, dcName, rack.name)}
             className="text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:text-blue-800 shrink-0 border border-blue-300 dark:border-blue-700 rounded px-1.5 py-0.5 transition-colors">
             + Add
           </button>
@@ -207,11 +211,11 @@ function RackCard({
                 )}
                 {canManage && (
                   <div className="hidden group-hover:flex items-center gap-1.5 shrink-0">
-                    <button onClick={() => onDeviceAction("edit", d, dcName, blockName, rack.name)} title="Edit placement"
+                    <button onClick={() => onDeviceAction("edit", d, blockName, dcName, rack.name)} title="Edit placement"
                       className="text-[11px] text-slate-400 hover:text-blue-500 leading-none">✎</button>
-                    <button onClick={() => onDeviceAction("replace", d, dcName, blockName, rack.name)} title="Replace device"
+                    <button onClick={() => onDeviceAction("replace", d, blockName, dcName, rack.name)} title="Replace device"
                       className="text-[11px] text-slate-400 hover:text-indigo-500 leading-none">⇄</button>
-                    <button onClick={() => onDeviceAction("remove", d, dcName, blockName, rack.name)} title="Remove from rack"
+                    <button onClick={() => onDeviceAction("remove", d, blockName, dcName, rack.name)} title="Remove from rack"
                       className="text-[11px] text-slate-400 hover:text-red-500 leading-none">✕</button>
                   </div>
                 )}
@@ -249,7 +253,7 @@ function DataCenterCard({
   onCreateRack: (blockName: string, dcName: string) => void;
   selected: Set<string>;
   onToggleSelect: (deviceId: string) => void;
-  onDeviceAction: (action: "edit" | "remove" | "replace", device: GroupDevice, dcName: string, blockName: string, rackName: string) => void;
+  onDeviceAction: (action: "edit" | "remove" | "replace", device: GroupDevice, blockName: string, dcName: string, rackName: string) => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -265,11 +269,15 @@ function DataCenterCard({
           ? "border-dashed border-slate-300 dark:border-slate-600"
           : "border-slate-200 dark:border-slate-700 shadow-sm"
       } ${isUnassigned ? "bg-white/50 dark:bg-slate-800/30" : "bg-white dark:bg-slate-800"}`}
-      onDragOver={(e) => { if (!canManage) return; e.preventDefault(); setDragOver(true); }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={(e) => { if (!canManage) return; e.preventDefault(); e.stopPropagation(); setDragOver(true); }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
+      }}
       onDrop={(e) => {
         if (!canManage) return;
-        e.preventDefault(); setDragOver(false);
+        e.preventDefault();
+        e.stopPropagation();
+        setDragOver(false);
         const deviceId = e.dataTransfer.getData("text/device-id");
         if (deviceId) onMove(deviceId, blockName, dataCenter.name, dataCenter.racks[0]?.name || "Unassigned");
       }}
@@ -303,7 +311,7 @@ function DataCenterCard({
               className="text-[11px] text-slate-400 hover:text-red-500 shrink-0" title="Delete">✕</button>
           </>
         )}
-        {canManage && !isUnassigned && (
+        {canManage && !isUnassigned && blockName !== "Unassigned" && (
           <button onClick={() => onCreateRack(blockName, dataCenter.name)}
             className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-700 rounded px-1.5 py-0.5 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 transition-colors shrink-0">
             + New rack
@@ -333,12 +341,10 @@ function DataCenterCard({
               {dataCenter.racks.map((rack) => (
                 <RackCard key={rack.name} rack={rack} dcName={dataCenter.name} blockName={blockName}
                   canManage={canManage}
-                  onMove={(deviceId, dc, block, rackName) => onMove(deviceId, block, dc, rackName)}
-                  onAddDevice={(dc, block, rackName) => onAddDevice(block, dc, rackName)}
-                  onRename={(oldName, type, dcName, blockNameArg) =>
-                    onRename(oldName, type === "data_center" ? "data_center" : type, blockNameArg || blockName, dcName)}
-                  onDelete={(name, type, dcName, blockNameArg) =>
-                    onDelete(name, type === "data_center" ? "data_center" : type, blockNameArg || blockName, dcName)}
+                  onMove={onMove}
+                  onAddDevice={onAddDevice}
+                  onRename={onRename}
+                  onDelete={onDelete}
                   selected={selected} onToggleSelect={onToggleSelect}
                   onDeviceAction={onDeviceAction}
                 />
@@ -379,7 +385,7 @@ function BlockCard({
   onCreateRack: (blockName: string, dcName: string) => void;
   selected: Set<string>;
   onToggleSelect: (deviceId: string) => void;
-  onDeviceAction: (action: "edit" | "remove" | "replace", device: GroupDevice, dcName: string, blockName: string, rackName: string) => void;
+  onDeviceAction: (action: "edit" | "remove" | "replace", device: GroupDevice, blockName: string, dcName: string, rackName: string) => void;
 }) {
   const [dragOver, setDragOver] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -396,11 +402,15 @@ function BlockCard({
           ? "border-dashed border-slate-300 dark:border-slate-600"
           : "border-slate-200 dark:border-slate-700 shadow-md hover:shadow-lg"
       }`}
-      onDragOver={(e) => { if (!canManage) return; e.preventDefault(); setDragOver(true); }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={(e) => { if (!canManage) return; e.preventDefault(); e.stopPropagation(); setDragOver(true); }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
+      }}
       onDrop={(e) => {
         if (!canManage) return;
-        e.preventDefault(); setDragOver(false);
+        e.preventDefault();
+        e.stopPropagation();
+        setDragOver(false);
         const deviceId = e.dataTransfer.getData("text/device-id");
         const firstDc = block.data_centers[0];
         if (deviceId) onMove(deviceId, block.name, firstDc?.name || "Unassigned", firstDc?.racks[0]?.name || "Unassigned");
@@ -635,19 +645,39 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
     }
   };
 
+  const excludedParentIds = useMemo(() => {
+    const excluded = new Set<string>();
+    if (!editingGroup) return excluded;
+    const stack = [editingGroup.id];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (excluded.has(id)) continue;
+      excluded.add(id);
+      for (const child of byParent.get(id) || []) {
+        stack.push(child.id);
+      }
+    }
+    return excluded;
+  }, [editingGroup, byParent]);
+
+  const refreshGroupDetails = (groupId: string) => {
+    setGroupDevicesLoading(true);
+    api
+      .get<Device[]>(`/device-groups/${groupId}/devices`)
+      .then((res) => setGroupDevices(res.data))
+      .catch(() => setGroupDevices([]))
+      .finally(() => setGroupDevicesLoading(false));
+    loadRollup(groupId);
+  };
+
   const toggleExpand = (group: DeviceGroup) => {
+    setAddDeviceId("");
     if (expandedGroupId === group.id) {
       setExpandedGroupId(null);
       return;
     }
     setExpandedGroupId(group.id);
-    setGroupDevicesLoading(true);
-    api
-      .get<Device[]>(`/device-groups/${group.id}/devices`)
-      .then((res) => setGroupDevices(res.data))
-      .catch(() => setGroupDevices([]))
-      .finally(() => setGroupDevicesLoading(false));
-    loadRollup(group.id);
+    refreshGroupDetails(group.id);
     if (allDevices === null) {
       api
         .get<Device[]>("/devices")
@@ -661,8 +691,8 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
     try {
       await api.post(`/device-groups/${groupId}/devices`, { device_ids: [addDeviceId] });
       setAddDeviceId("");
-      const res = await api.get<Device[]>(`/device-groups/${groupId}/devices`);
-      setGroupDevices(res.data);
+      setError(null);
+      refreshGroupDetails(groupId);
       load(); // refresh device_count on the group list
     } catch {
       setError("Failed to add device to group.");
@@ -672,7 +702,9 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
   const removeDeviceFromGroup = async (groupId: string, deviceId: string) => {
     try {
       await api.delete(`/device-groups/${groupId}/devices/${deviceId}`);
+      setError(null);
       setGroupDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      loadRollup(groupId);
       load();
     } catch {
       setError("Failed to remove device from group.");
@@ -683,6 +715,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
     setRuleBusyId(groupId);
     try {
       const res = await api.get<{ matches: DeviceGroupRuleMatch[] }>(`/device-groups/${groupId}/rules/preview`);
+      setError(null);
       setRulePreview({ groupId, matches: res.data.matches });
     } catch {
       setError("Failed to preview group rules.");
@@ -697,13 +730,14 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
       const res = await api.post<{ assigned_device_ids: string[]; already_member_device_ids: string[] }>(
         `/device-groups/${group.id}/rules/apply`
       );
+      setError(null);
       setNotice(
         `"${group.name}": ${res.data.assigned_device_ids.length} device(s) newly assigned, ` +
           `${res.data.already_member_device_ids.length} already members.`
       );
       setRulePreview(null);
       load();
-      if (expandedGroupId === group.id) toggleExpand(group);
+      if (expandedGroupId === group.id) refreshGroupDetails(group.id);
       setTimeout(() => setNotice(null), 4000);
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to apply group rules.");
@@ -961,7 +995,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
               >
                 <option value="">None (top-level)</option>
                 {groups
-                  .filter((g) => g.id !== editingGroup?.id)
+                  .filter((g) => !excludedParentIds.has(g.id))
                   .map((g) => (
                     <option key={g.id} value={g.id}>
                       {g.name}
@@ -1113,8 +1147,8 @@ export default function Groups() {
   const handleDeviceAction = async (
     action: "edit" | "remove" | "replace",
     device: GroupDevice,
-    dcName: string,
     blockName: string,
+    dcName: string,
     rackName: string
   ) => {
     if (action === "edit") {
@@ -1139,7 +1173,9 @@ export default function Groups() {
     }
     try {
       await api.patch(`/devices/${device.id}`, { block: null, data_center: null, rack: null, rack_position: null });
+      setError(null);
       setMoveNotice(`Removed ${device.hostname} from the rack.`);
+      if (allDevices !== null) loadAllDevices();
       load();
       setTimeout(() => setMoveNotice(null), 3000);
     } catch {
@@ -1173,7 +1209,9 @@ export default function Groups() {
         data_center: dataCenter === "Unassigned" ? null : dataCenter,
         rack: rack === "Unassigned" ? null : rack,
       });
+      setError(null);
       setMoveNotice(`Moved device to ${block} / ${dataCenter} / ${rack}.`);
+      if (allDevices !== null) loadAllDevices();
       load();
       setTimeout(() => setMoveNotice(null), 3000);
     } catch {
@@ -1293,18 +1331,6 @@ export default function Groups() {
     return filtered.slice(0, 50);
   }, [allDevices, addDeviceQuery, modalMode, modalOldDeviceId]);
 
-  useEffect(() => {
-    if (addBlock !== "__new__" && addDc !== "__new__" && addDc && !dcsForAddBlock.includes(addDc)) {
-      setAddDc("");
-    }
-  }, [addBlock]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    if (addDc !== "__new__" && addRack !== "__new__" && addRack && !racksForAddDc.includes(addRack)) {
-      setAddRack("");
-    }
-  }, [addDc]); // eslint-disable-line react-hooks/exhaustive-deps
-
   const runBulkMove = async () => {
     if (!bulkTarget || selected.size === 0) return;
     const target = rackOptions.find((o) => o.label === bulkTarget);
@@ -1321,9 +1347,11 @@ export default function Groups() {
           })
         )
       );
+      setError(null);
       setMoveNotice(`Moved ${ids.length} device${ids.length === 1 ? "" : "s"} to ${bulkTarget}.`);
       setSelected(new Set());
       setBulkTarget("");
+      if (allDevices !== null) loadAllDevices();
       load();
       setTimeout(() => setMoveNotice(null), 3000);
     } catch {
@@ -1357,13 +1385,20 @@ export default function Groups() {
     dcName?: string
   ) => {
     const newName = window.prompt(`Rename ${type.replace("_", " ")} "${oldName}" to:`, oldName);
-    if (!newName || newName.trim() === oldName || newName.trim() === "") return;
+    const trimmed = newName?.trim() || "";
+    if (!trimmed || trimmed === oldName) return;
 
     setLoading(true);
     try {
-      await api.patch(tierPath(type, type === "block" ? oldName : blockName, dcName, type === "block" ? undefined : oldName));
-      setMoveNotice(`${type.replace("_", " ")} renamed successfully`);
+      await api.patch(
+        tierPath(type, type === "block" ? oldName : blockName, dcName, type === "block" ? undefined : oldName),
+        { name: trimmed }
+      );
+      setError(null);
+      setMoveNotice(`${type.replace("_", " ")} renamed to "${trimmed}".`);
+      if (allDevices !== null) loadAllDevices();
       load();
+      setTimeout(() => setMoveNotice(null), 3000);
     } catch (err: any) {
       setError(err?.response?.data?.detail || `Failed to rename ${type.replace("_", " ")}.`);
       setLoading(false);
@@ -1398,8 +1433,11 @@ export default function Groups() {
     setLoading(true);
     try {
       await api.delete(tierPath(type, type === "block" ? name : blockName, dcName, type === "block" ? undefined : name));
-      setMoveNotice(`${type.replace("_", " ")} deleted successfully`);
+      setError(null);
+      setMoveNotice(`${type.replace("_", " ")} deleted successfully.`);
+      if (allDevices !== null) loadAllDevices();
       load();
+      setTimeout(() => setMoveNotice(null), 3000);
     } catch (err: any) {
       setError(err?.response?.data?.detail || `Failed to delete ${type.replace("_", " ")}.`);
       setLoading(false);
@@ -1416,8 +1454,10 @@ export default function Groups() {
     if (!name || !name.trim()) return;
     try {
       await api.post("/devices/groups/blocks", { name: name.trim() });
+      setError(null);
       setMoveNotice(`Block "${name.trim()}" created.`);
       load();
+      setTimeout(() => setMoveNotice(null), 3000);
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to create block.");
     }
@@ -1428,8 +1468,10 @@ export default function Groups() {
     if (!name || !name.trim()) return;
     try {
       await api.post("/devices/groups/data-centers", { block: blockName, name: name.trim() });
+      setError(null);
       setMoveNotice(`Data center "${name.trim()}" created.`);
       load();
+      setTimeout(() => setMoveNotice(null), 3000);
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to create data center.");
     }
@@ -1440,8 +1482,10 @@ export default function Groups() {
     if (!name || !name.trim()) return;
     try {
       await api.post("/devices/groups/racks", { block: blockName, data_center: dcName, name: name.trim() });
+      setError(null);
       setMoveNotice(`Rack "${name.trim()}" created.`);
       load();
+      setTimeout(() => setMoveNotice(null), 3000);
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to create rack.");
     }
@@ -1451,20 +1495,25 @@ export default function Groups() {
     const q = query.trim().toLowerCase();
     if (!q) return groups;
     return groups
-      .map((block) => ({
-        ...block,
-        data_centers: block.data_centers
-          .map((dc) => ({
-            ...dc,
-            racks: dc.racks
-              .map((r) => ({
-                ...r,
-                devices: r.devices.filter((d) => d.hostname.toLowerCase().includes(q)),
-              }))
-              .filter((r) => r.devices.length > 0 || r.name.toLowerCase().includes(q)),
-          }))
-          .filter((dc) => dc.racks.length > 0 || dc.name.toLowerCase().includes(q)),
-      }))
+      .map((block) => {
+        if (block.name.toLowerCase().includes(q)) return block;
+        const matchingDcs = block.data_centers
+          .map((dc) => {
+            if (dc.name.toLowerCase().includes(q)) return dc;
+            const matchingRacks = dc.racks
+              .map((r) => {
+                if (r.name.toLowerCase().includes(q)) return r;
+                return {
+                  ...r,
+                  devices: r.devices.filter((d) => d.hostname.toLowerCase().includes(q)),
+                };
+              })
+              .filter((r) => r.devices.length > 0 || r.name.toLowerCase().includes(q));
+            return { ...dc, racks: matchingRacks };
+          })
+          .filter((dc) => dc.racks.length > 0 || dc.name.toLowerCase().includes(q));
+        return { ...block, data_centers: matchingDcs };
+      })
       .filter((block) => block.data_centers.length > 0 || block.name.toLowerCase().includes(q));
   }, [groups, query]);
 
@@ -1521,13 +1570,13 @@ export default function Groups() {
       {/* Enterprise stats bar */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         {[
-          { label: "Blocks", value: totals.blockCount, icon: "M2 7h20v14H2zM16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2", color: "blue" },
-          { label: "Data Centers", value: totals.dcCount, icon: "M2 3h20v18H2zM2 9h20M2 15h20", color: "indigo" },
-          { label: "Racks", value: totals.rackCount, icon: "M2 4h20v16H2zM8 4v16M16 4v16", color: "slate" },
-          { label: "Devices", value: totals.deviceCount, icon: "M9 3H5a2 2 0 00-2 2v4m6-6h10a2 2 0 012 2v4M9 3v18m0 0h10a2 2 0 002-2V9M9 21H5a2 2 0 01-2-2V9m0 0h18", color: "emerald" },
-        ].map(({ label, value, icon, color }) => (
-          <div key={label} className={`bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 flex items-center gap-3 shadow-sm`}>
-            <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-${color}-100 dark:bg-${color}-900/30 text-${color}-600 dark:text-${color}-400`}>
+          { label: "Blocks", value: totals.blockCount, icon: "M2 7h20v14H2zM16 7V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v2", iconClass: "bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400" },
+          { label: "Data Centers", value: totals.dcCount, icon: "M2 3h20v18H2zM2 9h20M2 15h20", iconClass: "bg-indigo-100 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400" },
+          { label: "Racks", value: totals.rackCount, icon: "M2 4h20v16H2zM8 4v16M16 4v16", iconClass: "bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300" },
+          { label: "Devices", value: totals.deviceCount, icon: "M9 3H5a2 2 0 00-2 2v4m6-6h10a2 2 0 012 2v4M9 3v18m0 0h10a2 2 0 002-2V9M9 21H5a2 2 0 01-2-2V9m0 0h18", iconClass: "bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400" },
+        ].map(({ label, value, icon, iconClass }) => (
+          <div key={label} className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 flex items-center gap-3 shadow-sm">
+            <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${iconClass}`}>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d={icon}/></svg>
             </div>
             <div>
@@ -1709,7 +1758,32 @@ export default function Groups() {
               <label className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Block</label>
               <select
                 value={addBlock}
-                onChange={(e) => setAddBlock(e.target.value)}
+                onChange={(e) => {
+                  const nextBlock = e.target.value;
+                  setAddBlock(nextBlock);
+                  if (nextBlock !== "__new__") setAddBlockNew("");
+                  const nextDcs =
+                    nextBlock && nextBlock !== "__new__"
+                      ? groups.find((g) => g.name === nextBlock)?.data_centers.map((dc) => dc.name).filter((n) => n !== "Unassigned") || []
+                      : [];
+                  if (nextBlock === "__new__" || (addDc && addDc !== "__new__" && !nextDcs.includes(addDc))) {
+                    setAddDc("");
+                    setAddDcNew("");
+                    setAddRack("");
+                    setAddRackNew("");
+                  } else if (addDc && addDc !== "__new__") {
+                    const nextRacks =
+                      groups
+                        .find((g) => g.name === nextBlock)
+                        ?.data_centers.find((d) => d.name === addDc)
+                        ?.racks.map((r) => r.name)
+                        .filter((n) => n !== "Unassigned") || [];
+                    if (addRack && addRack !== "__new__" && !nextRacks.includes(addRack)) {
+                      setAddRack("");
+                      setAddRackNew("");
+                    }
+                  }
+                }}
                 className="border border-slate-300 dark:border-slate-600 rounded-lg px-2 py-1.5 text-sm bg-transparent outline-none focus:ring-2 focus:ring-brandblue"
               >
                 <option value="">Select…</option>
@@ -1736,7 +1810,23 @@ export default function Groups() {
                 <label className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Data Center</label>
                 <select
                   value={addDc}
-                  onChange={(e) => setAddDc(e.target.value)}
+                  onChange={(e) => {
+                    const nextDc = e.target.value;
+                    setAddDc(nextDc);
+                    if (nextDc !== "__new__") setAddDcNew("");
+                    const nextRacks =
+                      addBlock && addBlock !== "__new__" && nextDc && nextDc !== "__new__"
+                        ? groups
+                            .find((g) => g.name === addBlock)
+                            ?.data_centers.find((d) => d.name === nextDc)
+                            ?.racks.map((r) => r.name)
+                            .filter((n) => n !== "Unassigned") || []
+                        : [];
+                    if (nextDc === "__new__" || (addRack && addRack !== "__new__" && !nextRacks.includes(addRack))) {
+                      setAddRack("");
+                      setAddRackNew("");
+                    }
+                  }}
                   disabled={!addBlock}
                   className="border border-slate-300 dark:border-slate-600 rounded-lg px-2 py-1.5 text-sm bg-transparent outline-none focus:ring-2 focus:ring-brandblue disabled:opacity-40"
                 >

@@ -13,6 +13,7 @@ import {
   DeviceMetric,
 } from "../lib/types";
 import Sparkline from "../components/Sparkline";
+import PacketCapturePanel, { PacketCaptureTarget } from "../components/PacketCapturePanel";
 
 const STATUS_COLOR: Record<string, string> = {
   online: "#16a34a",
@@ -298,6 +299,7 @@ export default function Topology() {
   const [hoveredEdgeTip, setHoveredEdgeTip] = useState<{ edge: TopologyEdge; x: number; y: number } | null>(null);
   const diagramContainerRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection>(null);
+  const [captureTarget, setCaptureTarget] = useState<PacketCaptureTarget | null>(null);
   // Blast-radius highlighting: fetched on demand for the selected node
   // (see the "Blast Radius" panel in the node detail sidebar). Reuses the
   // same GET /change-requests/blast-radius endpoint the New Change
@@ -2320,8 +2322,27 @@ export default function Topology() {
                               />
                               <span className="font-semibold text-slate-700 truncate">{iface.if_descr}</span>
                             </span>
-                            <span className={`font-bold uppercase text-[10px] shrink-0 ${iface.status === "down" ? "text-riskcrit" : "text-emerald-600"}`}>
-                              {iface.status}
+                            <span className="flex items-center gap-1.5 shrink-0">
+                              <span className={`font-bold uppercase text-[10px] ${iface.status === "down" ? "text-riskcrit" : "text-emerald-600"}`}>
+                                {iface.status}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(evt) => {
+                                  evt.stopPropagation();
+                                  setCaptureTarget({
+                                    label: `${selection.node.hostname} · ${iface.if_descr}`,
+                                    deviceId: selection.node.id,
+                                    deviceHostname: selection.node.hostname,
+                                    interfaceName: iface.if_descr,
+                                    sourceIp: selection.node.ip_address,
+                                  });
+                                }}
+                                title="Analyze packets on this interface in Wireshark"
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-brandblue/40 text-brandblue bg-white hover:bg-blue-50 transition-colors"
+                              >
+                                Packets
+                              </button>
                             </span>
                           </li>
                         ))}
@@ -2430,6 +2451,29 @@ export default function Topology() {
                       </div>
                     </div>
 
+                    {src && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCaptureTarget({
+                            label: `${src.hostname} ↔ ${tgt?.hostname || "unknown"}`,
+                            deviceId: src.id,
+                            deviceHostname: src.hostname,
+                            peerDeviceId: tgt?.id,
+                            peerHostname: tgt?.hostname,
+                            interfaceName: e.local_port || undefined,
+                            peerInterface: e.neighbor_port || undefined,
+                            sourceIp: e.source_ip || src.ip_address,
+                            targetIp: e.target_ip || tgt?.ip_address || null,
+                            subnet: e.subnet,
+                          })
+                        }
+                        className="w-full text-xs font-bold text-white bg-brandblue hover:bg-navy rounded-lg py-2 px-3 transition-colors shadow-sm"
+                      >
+                        Analyze Packets (Wireshark)
+                      </button>
+                    )}
+
                     {e.members && e.members.length > 0 && (
                       <div>
                         <p className="text-[10px] font-bold uppercase text-slate-400 tracking-wide mb-1.5">
@@ -2497,6 +2541,30 @@ export default function Topology() {
                                   )}
                                 </span>
                                 <span className="flex items-center gap-1.5 shrink-0">
+                                  {src && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCaptureTarget({
+                                          label: `${src.hostname} (${m.local_port || "?"}) ↔ ${tgt?.hostname || "unknown"} (${m.neighbor_port || "?"})`,
+                                          deviceId: src.id,
+                                          deviceHostname: src.hostname,
+                                          peerDeviceId: tgt?.id,
+                                          peerHostname: tgt?.hostname,
+                                          interfaceName: m.local_port || undefined,
+                                          peerInterface: m.neighbor_port || undefined,
+                                          sourceIp: e.source_ip || src.ip_address,
+                                          targetIp: e.target_ip || tgt?.ip_address || null,
+                                          subnet: e.subnet,
+                                          vlan: m.vlan || null,
+                                        })
+                                      }
+                                      className="text-[9px] font-bold px-1.5 py-0.5 rounded border border-brandblue/40 text-brandblue bg-white hover:bg-blue-50"
+                                      title="Analyze packets on this physical cable"
+                                    >
+                                      Packets
+                                    </button>
+                                  )}
                                   {m.utilization_pct !== null && m.utilization_pct !== undefined && (
                                     <span className="font-mono text-slate-400">{m.utilization_pct}%</span>
                                   )}
@@ -2635,6 +2703,10 @@ export default function Topology() {
             )}
           </div>
         </div>
+      )}
+
+      {captureTarget && (
+        <PacketCapturePanel target={captureTarget} onClose={() => setCaptureTarget(null)} />
       )}
     </div>
   );

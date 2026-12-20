@@ -30,6 +30,7 @@ CSV_FIELDS = [
     "device_type",
     "device_role",
     "lifecycle_state",
+    "block",
     "data_center",
     "rack",
     "rack_position",
@@ -72,6 +73,7 @@ def export_devices_csv(devices: list[Device]) -> str:
                 "device_type": d.device_type or "",
                 "device_role": d.device_role or "",
                 "lifecycle_state": d.lifecycle_state.value if d.lifecycle_state else "",
+                "block": d.block or "",
                 "data_center": d.data_center or "",
                 "rack": d.rack or "",
                 "rack_position": d.rack_position if d.rack_position is not None else "",
@@ -156,6 +158,7 @@ def import_devices_csv(db: Session, content: str) -> dict:
         device.site = _clean(row.get("site")) or device.site if not is_new else _clean(row.get("site"))
         device.device_type = _clean(row.get("device_type")) or (device.device_type if not is_new else None)
         device.device_role = _clean(row.get("device_role")) or (device.device_role if not is_new else None)
+        device.block = _clean(row.get("block")) or (device.block if not is_new else None)
         device.data_center = _clean(row.get("data_center")) or (device.data_center if not is_new else None)
         device.rack = _clean(row.get("rack")) or (device.rack if not is_new else None)
         if rack_position is not None:

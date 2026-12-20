@@ -1973,3 +1973,83 @@ export interface CombinedValidationReport {
   blast_radius_devices: number | null;
   reasons: string[];
 }
+
+// --- Wireshark / Packet Capture Analysis ---
+
+export interface CaptureStatus {
+  enabled: boolean;
+  reachable: boolean;
+  wireshark_url: string | null;
+  shared_volume_dir: string;
+  capture_count: number;
+  gns3_enabled: boolean;
+  hint: string | null;
+}
+
+export interface CaptureFiltersResponse {
+  display_filter: string;
+  bpf_filter: string;
+  vendor_command: string;
+  span_command: string;
+  wireshark_url: string | null;
+  shared_volume_dir: string;
+  device_hostname: string | null;
+  peer_hostname: string | null;
+  interface_name: string | null;
+  peer_interface: string | null;
+  gns3_capturable: boolean;
+  max_upload_bytes: number;
+  max_duration_seconds: number;
+}
+
+export interface CapturePacketRow {
+  index: number;
+  timestamp: string | null;
+  relative_seconds: number;
+  src: string;
+  dst: string;
+  protocol: string;
+  length: number;
+  vlan: number | null;
+  info: string;
+}
+
+export interface CaptureSummary {
+  format: "pcap" | "pcapng" | string;
+  packet_count: number;
+  byte_count: number;
+  duration_seconds: number;
+  protocol_counts: { protocol: string; count: number }[];
+  top_talkers: { address: string; packets: number }[];
+  tcp_flag_counts: Record<string, number>;
+  packets: CapturePacketRow[];
+}
+
+export interface PacketCaptureMeta {
+  id: string;
+  stored_filename: string;
+  original_filename: string;
+  wireshark_path: string;
+  wireshark_url: string | null;
+  source: string;
+  format: string;
+  size_bytes: number;
+  packet_count: number;
+  byte_count: number;
+  duration_seconds: number;
+  device_id: string | null;
+  device_hostname: string | null;
+  peer_device_id: string | null;
+  peer_hostname: string | null;
+  interface_name: string | null;
+  peer_interface: string | null;
+  display_filter: string | null;
+  bpf_filter: string | null;
+  notes: string | null;
+  created_by: string;
+  created_at: string;
+}
+
+export interface PacketCaptureDetail extends PacketCaptureMeta {
+  summary: CaptureSummary;
+}

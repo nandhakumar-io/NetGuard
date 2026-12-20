@@ -9,6 +9,7 @@ from app.api import (
     audit,
     auth,
     backups,
+    captures,
     change_requests,
     chatops,
     choke_points,
@@ -126,3 +127,4 @@ api_router.include_router(tenant_digest.router)
 api_router.include_router(wireless.router)
 api_router.include_router(cloud.router)
 api_router.include_router(choke_points.router)
+api_router.include_router(captures.router)

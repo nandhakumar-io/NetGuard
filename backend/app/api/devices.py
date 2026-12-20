@@ -908,8 +908,8 @@ def update_device(
         # rack, or the bulk "Move to rack" action) -- log it as a
         # placement change specifically, since "what moved where" is what
         # a NOC admin actually wants out of the audit trail here.
-        old_place = f"{before.get('data_center') or 'Unassigned'} / {before.get('block') or 'Unassigned'} / {before.get('rack') or 'Unassigned'}"
-        new_place = f"{device.data_center or 'Unassigned'} / {device.block or 'Unassigned'} / {device.rack or 'Unassigned'}"
+        old_place = f"{before.get('block') or 'Unassigned'} / {before.get('data_center') or 'Unassigned'} / {before.get('rack') or 'Unassigned'}"
+        new_place = f"{device.block or 'Unassigned'} / {device.data_center or 'Unassigned'} / {device.rack or 'Unassigned'}"
         audit_service.record_event(
             db,
             actor=current_user.email, tenant_id=current_user.tenant_id,
@@ -2160,7 +2160,11 @@ def list_device_protocol_operations(
 
 
 @router.get("/groups/summary")
-def get_device_groups(db: Session = Depends(get_db), _=Depends(get_current_user)):
+def get_device_groups(
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """Devices rolled up into an enterprise-level block -> data-center ->
     rack -> device hierarchy (everything sits under a single top-level
     "company" node in the UI, since this app is single-tenant), for the
@@ -2180,7 +2184,10 @@ def get_device_groups(db: Session = Depends(get_db), _=Depends(get_current_user)
     one is the outer grouping level here is purely an aggregation-order
     change, not a schema change.)
     """
-    devices = db.query(Device).order_by(Device.hostname).all()
+    q = db.query(Device)
+    if tenant_id is not None:
+        q = q.filter(Device.tenant_id == tenant_id)
+    devices = q.order_by(Device.hostname).all()
 
     blocks_top: dict[str, dict] = {}
 
@@ -2236,13 +2243,17 @@ def get_device_groups(db: Session = Depends(get_db), _=Depends(get_current_user)
             for rack in dc["racks"].values():
                 rack["devices"].sort(key=lambda dv: (dv["rack_position"] is None, dv["rack_position"] or 0, dv["hostname"]))
                 racks.append(rack)
-            racks.sort(key=lambda r: r["name"])
+            racks.sort(key=lambda r: (r["name"] == "Unassigned", r["name"].lower()))
             data_centers.append({"name": dc["name"], "device_count": dc["device_count"], "racks": racks})
-        data_centers.sort(key=lambda dc: dc["name"])
+        data_centers.sort(key=lambda dc: (dc["name"] == "Unassigned", dc["name"].lower()))
         result.append({"name": block["name"], "device_count": block["device_count"], "data_centers": data_centers})
 
-    result.sort(key=lambda b: b["name"])
+    result.sort(key=lambda b: (b["name"] == "Unassigned", b["name"].lower()))
     return result
+
+
+def _is_unassigned_label(name: str | None) -> bool:
+    return name is not None and name.strip().lower() == "unassigned"
 
 
 def _devices_for_tier(db: Session, *, block: str, data_center: str | None = None, rack: str | None = None) -> list[Device]:
@@ -2250,18 +2261,40 @@ def _devices_for_tier(db: Session, *, block: str, data_center: str | None = None
     this data_center / rack) -- shared by the rename/delete endpoints
     below so a rename/delete on a populated tier updates every device
     in it, not just the placeholder row.
+
+    Translates the synthetic "Unassigned" bucket label back to SQL IS NULL
+    so renaming/deleting a populated DC or rack under an unassigned parent
+    updates the matching devices instead of silently matching zero rows.
     """
-    q = db.query(Device).filter(Device.block == block)
+    q = db.query(Device)
+    if _is_unassigned_label(block):
+        q = q.filter(or_(Device.block.is_(None), Device.block == ""))
+    else:
+        q = q.filter(Device.block == block)
     if data_center is not None:
-        q = q.filter(Device.data_center == data_center)
+        if _is_unassigned_label(data_center):
+            q = q.filter(or_(Device.data_center.is_(None), Device.data_center == ""))
+        else:
+            q = q.filter(Device.data_center == data_center)
     if rack is not None:
-        q = q.filter(Device.rack == rack)
+        if _is_unassigned_label(rack):
+            q = q.filter(or_(Device.rack.is_(None), Device.rack == ""))
+        else:
+            q = q.filter(Device.rack == rack)
     return q.all()
 
 
-def _reject_unassigned(name: str) -> None:
-    if name.strip().lower() == "unassigned":
+def _validate_tier_name(name: str, label: str = "Name") -> str:
+    cleaned = name.strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail=f"{label} cannot be blank.")
+    if cleaned.lower() == "unassigned":
         raise HTTPException(status_code=422, detail="'Unassigned' is a reserved name.")
+    return cleaned
+
+
+def _publish_groups_changed(action: str) -> None:
+    event_bus.publish_event("device_updated", channel=event_bus.TOPOLOGY_CHANNEL, action=action)
 
 
 @router.post("/groups/blocks", status_code=201)
@@ -2271,14 +2304,14 @@ def create_block(payload: PhysicalLocationBlockCreate, db: Session = Depends(get
     business unit) before any data center, rack, or device exists
     under it yet. See app.models.physical_location.PhysicalLocation.
     """
-    name = payload.name.strip()
-    _reject_unassigned(name)
+    name = _validate_tier_name(payload.name, "Block name")
     if db.query(PhysicalLocation).filter(
         PhysicalLocation.block == name, PhysicalLocation.data_center.is_(None)
     ).first():
         raise HTTPException(status_code=409, detail=f"Block '{name}' already exists.")
     db.add(PhysicalLocation(block=name))
     db.commit()
+    _publish_groups_changed("block_created")
     return {"name": name}
 
 
@@ -2290,10 +2323,8 @@ def create_data_center(payload: PhysicalLocationDataCenterCreate, db: Session = 
     as how a device with a block+data_center set but no prior block
     placeholder already "creates" the block in the summary tree.
     """
-    block = payload.block.strip()
-    name = payload.name.strip()
-    _reject_unassigned(block)
-    _reject_unassigned(name)
+    block = _validate_tier_name(payload.block, "Block name")
+    name = _validate_tier_name(payload.name, "Data center name")
     if not db.query(PhysicalLocation).filter(
         PhysicalLocation.block == block, PhysicalLocation.data_center.is_(None)
     ).first():
@@ -2304,6 +2335,7 @@ def create_data_center(payload: PhysicalLocationDataCenterCreate, db: Session = 
         raise HTTPException(status_code=409, detail=f"Data center '{name}' already exists in block '{block}'.")
     db.add(PhysicalLocation(block=block, data_center=name))
     db.commit()
+    _publish_groups_changed("data_center_created")
     return {"block": block, "name": name}
 
 
@@ -2314,12 +2346,9 @@ def create_rack(payload: PhysicalLocationRackCreate, db: Session = Depends(get_d
     ancestor that doesn't already have a placeholder row -- same
     reasoning as create_data_center above.
     """
-    block = payload.block.strip()
-    data_center = payload.data_center.strip()
-    name = payload.name.strip()
-    _reject_unassigned(block)
-    _reject_unassigned(data_center)
-    _reject_unassigned(name)
+    block = _validate_tier_name(payload.block, "Block name")
+    data_center = _validate_tier_name(payload.data_center, "Data center name")
+    name = _validate_tier_name(payload.name, "Rack name")
     if not db.query(PhysicalLocation).filter(
         PhysicalLocation.block == block, PhysicalLocation.data_center.is_(None)
     ).first():
@@ -2334,6 +2363,7 @@ def create_rack(payload: PhysicalLocationRackCreate, db: Session = Depends(get_d
         raise HTTPException(status_code=409, detail=f"Rack '{name}' already exists in '{block} / {data_center}'.")
     db.add(PhysicalLocation(block=block, data_center=data_center, rack=name))
     db.commit()
+    _publish_groups_changed("rack_created")
     return {"block": block, "data_center": data_center, "name": name}
 
 
@@ -2347,10 +2377,16 @@ def rename_block(block: str, payload: PhysicalLocationRename, db: Session = Depe
     had to do as N separate device PATCH calls with no placeholder
     counterpart at all.
     """
-    new_name = payload.name.strip()
-    _reject_unassigned(new_name)
+    if _is_unassigned_label(block):
+        raise HTTPException(status_code=422, detail="'Unassigned' cannot be renamed.")
+    new_name = _validate_tier_name(payload.name, "Block name")
     if new_name == block:
         return {"name": new_name}
+    # Explicit collision check because PostgreSQL's UniqueConstraint treats
+    # NULL != NULL, so renaming onto an existing bare block row would
+    # otherwise create duplicate placeholder rows instead of raising 409.
+    if db.query(PhysicalLocation).filter(PhysicalLocation.block == new_name).first():
+        raise HTTPException(status_code=409, detail=f"Block '{new_name}' already exists.")
     for d in _devices_for_tier(db, block=block):
         d.block = new_name
     db.query(PhysicalLocation).filter(PhysicalLocation.block == block).update(
@@ -2361,6 +2397,7 @@ def rename_block(block: str, payload: PhysicalLocationRename, db: Session = Depe
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail=f"Block '{new_name}' already exists.")
+    _publish_groups_changed("block_renamed")
     return {"name": new_name}
 
 
@@ -2368,20 +2405,29 @@ def rename_block(block: str, payload: PhysicalLocationRename, db: Session = Depe
 def rename_data_center(
     block: str, data_center: str, payload: PhysicalLocationRename, db: Session = Depends(get_db), _=Depends(INVENTORY_MANAGER_ROLES)
 ):
-    new_name = payload.name.strip()
-    _reject_unassigned(new_name)
+    if _is_unassigned_label(data_center):
+        raise HTTPException(status_code=422, detail="'Unassigned' cannot be renamed.")
+    new_name = _validate_tier_name(payload.name, "Data center name")
     if new_name == data_center:
         return {"name": new_name}
+    if not _is_unassigned_label(block):
+        if db.query(PhysicalLocation).filter(
+            PhysicalLocation.block == block,
+            PhysicalLocation.data_center == new_name,
+        ).first():
+            raise HTTPException(status_code=409, detail=f"Data center '{new_name}' already exists in block '{block}'.")
     for d in _devices_for_tier(db, block=block, data_center=data_center):
         d.data_center = new_name
-    db.query(PhysicalLocation).filter(
-        PhysicalLocation.block == block, PhysicalLocation.data_center == data_center
-    ).update({PhysicalLocation.data_center: new_name}, synchronize_session=False)
+    if not _is_unassigned_label(block):
+        db.query(PhysicalLocation).filter(
+            PhysicalLocation.block == block, PhysicalLocation.data_center == data_center
+        ).update({PhysicalLocation.data_center: new_name}, synchronize_session=False)
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail=f"Data center '{new_name}' already exists in block '{block}'.")
+    _publish_groups_changed("data_center_renamed")
     return {"name": new_name}
 
 
@@ -2394,22 +2440,32 @@ def rename_rack(
     db: Session = Depends(get_db),
     _=Depends(INVENTORY_MANAGER_ROLES),
 ):
-    new_name = payload.name.strip()
-    _reject_unassigned(new_name)
+    if _is_unassigned_label(rack):
+        raise HTTPException(status_code=422, detail="'Unassigned' cannot be renamed.")
+    new_name = _validate_tier_name(payload.name, "Rack name")
     if new_name == rack:
         return {"name": new_name}
+    if not _is_unassigned_label(block) and not _is_unassigned_label(data_center):
+        if db.query(PhysicalLocation).filter(
+            PhysicalLocation.block == block,
+            PhysicalLocation.data_center == data_center,
+            PhysicalLocation.rack == new_name,
+        ).first():
+            raise HTTPException(status_code=409, detail=f"Rack '{new_name}' already exists in '{block} / {data_center}'.")
     for d in _devices_for_tier(db, block=block, data_center=data_center, rack=rack):
         d.rack = new_name
-    db.query(PhysicalLocation).filter(
-        PhysicalLocation.block == block,
-        PhysicalLocation.data_center == data_center,
-        PhysicalLocation.rack == rack,
-    ).update({PhysicalLocation.rack: new_name}, synchronize_session=False)
+    if not _is_unassigned_label(block) and not _is_unassigned_label(data_center):
+        db.query(PhysicalLocation).filter(
+            PhysicalLocation.block == block,
+            PhysicalLocation.data_center == data_center,
+            PhysicalLocation.rack == rack,
+        ).update({PhysicalLocation.rack: new_name}, synchronize_session=False)
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail=f"Rack '{new_name}' already exists in '{block} / {data_center}'.")
+    _publish_groups_changed("rack_renamed")
     return {"name": new_name}
 
 
@@ -2421,35 +2477,46 @@ def delete_block(block: str, db: Session = Depends(get_db), _=Depends(INVENTORY_
     ungrouped" behavior the Groups page already uses for named
     DeviceGroups.
     """
+    if _is_unassigned_label(block):
+        raise HTTPException(status_code=422, detail="'Unassigned' cannot be deleted.")
     for d in _devices_for_tier(db, block=block):
         d.block = None
         d.data_center = None
         d.rack = None
     db.query(PhysicalLocation).filter(PhysicalLocation.block == block).delete(synchronize_session=False)
     db.commit()
+    _publish_groups_changed("block_deleted")
 
 
 @router.delete("/groups/blocks/{block}/data-centers/{data_center}", status_code=204)
 def delete_data_center(block: str, data_center: str, db: Session = Depends(get_db), _=Depends(INVENTORY_MANAGER_ROLES)):
+    if _is_unassigned_label(data_center):
+        raise HTTPException(status_code=422, detail="'Unassigned' cannot be deleted.")
     for d in _devices_for_tier(db, block=block, data_center=data_center):
         d.data_center = None
         d.rack = None
-    db.query(PhysicalLocation).filter(
-        PhysicalLocation.block == block, PhysicalLocation.data_center == data_center
-    ).delete(synchronize_session=False)
+    if not _is_unassigned_label(block):
+        db.query(PhysicalLocation).filter(
+            PhysicalLocation.block == block, PhysicalLocation.data_center == data_center
+        ).delete(synchronize_session=False)
     db.commit()
+    _publish_groups_changed("data_center_deleted")
 
 
 @router.delete("/groups/blocks/{block}/data-centers/{data_center}/racks/{rack}", status_code=204)
 def delete_rack(block: str, data_center: str, rack: str, db: Session = Depends(get_db), _=Depends(INVENTORY_MANAGER_ROLES)):
+    if _is_unassigned_label(rack):
+        raise HTTPException(status_code=422, detail="'Unassigned' cannot be deleted.")
     for d in _devices_for_tier(db, block=block, data_center=data_center, rack=rack):
         d.rack = None
-    db.query(PhysicalLocation).filter(
-        PhysicalLocation.block == block,
-        PhysicalLocation.data_center == data_center,
-        PhysicalLocation.rack == rack,
-    ).delete(synchronize_session=False)
+    if not _is_unassigned_label(block) and not _is_unassigned_label(data_center):
+        db.query(PhysicalLocation).filter(
+            PhysicalLocation.block == block,
+            PhysicalLocation.data_center == data_center,
+            PhysicalLocation.rack == rack,
+        ).delete(synchronize_session=False)
     db.commit()
+    _publish_groups_changed("rack_deleted")
 
 
 @router.get("/{device_id}/interfaces", response_model=list[InterfaceCurrentStatus])

@@ -45,6 +45,8 @@ PERMISSION_MATRIX = [
     {"resource": "Firmware Upgrades — schedule/run", "endpoint": "/firmware-upgrades (write)", "roles": ["network_admin"]},
     {"resource": "Metrics — polling config", "endpoint": "/metrics (write)", "roles": ["network_admin"]},
     {"resource": "GNS3 Lab — provision", "endpoint": "/gns3 (write)", "roles": ["network_admin"]},
+    {"resource": "Packet Captures — capture/upload", "endpoint": "POST /captures/start, /captures/upload", "roles": ["network_admin", "network_engineer", "noc_engineer"]},
+    {"resource": "Packet Captures — delete", "endpoint": "DELETE /captures/{id}", "roles": ["network_admin", "network_engineer"]},
     {
         "resource": "JIT Access — approve/reject/revoke",
         "endpoint": "/jit-access/{id}/approve|reject|revoke, /jit-access/pending",

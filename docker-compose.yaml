@@ -328,9 +328,16 @@ services:
       FABRIC_RETRY_BASE_SECONDS: ${FABRIC_RETRY_BASE_SECONDS:-2.0}
       FABRIC_RETRY_MAX_SECONDS: ${FABRIC_RETRY_MAX_SECONDS:-300.0}
       FABRIC_REQUIRED_FOR_CRITICAL_CHANGES: ${FABRIC_REQUIRED_FOR_CRITICAL_CHANGES:-true}
+      WIRESHARK_ENABLED: ${WIRESHARK_ENABLED:-true}
+      WIRESHARK_INTERNAL_URL: ${WIRESHARK_INTERNAL_URL:-http://wireshark:3000}
+      WIRESHARK_PUBLIC_URL: ${WIRESHARK_PUBLIC_URL:-http://localhost:${WIRESHARK_PORT:-3005}}
+      WIRESHARK_CAPTURE_INTERFACE: ${WIRESHARK_CAPTURE_INTERFACE:-eth0}
+      CAPTURE_STORAGE_DIR: /app/data/captures
+      CAPTURE_RETENTION_DAYS: ${CAPTURE_RETENTION_DAYS:-7}
     volumes:
       - netguard_backups:/app/data/backups
       - netguard_recordings:/app/data/terminal-recordings
+      - netguard_captures:/app/data/captures
       - ./opa/data:/app/opa/data:ro
     depends_on:
       <<: *worker-depends
@@ -748,6 +755,38 @@ services:
           cpus: "0.25"
           memory: 128M
 
+  wireshark:
+    image: lscr.io/linuxserver/wireshark:latest
+    restart: unless-stopped
+    profiles: ["capture", "full"]
+    ports:
+      - "127.0.0.1:${WIRESHARK_PORT:-3005}:3000"
+    environment:
+      PUID: ${WIRESHARK_PUID:-1000}
+      PGID: ${WIRESHARK_PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      CUSTOM_PORT: "3000"
+      CUSTOM_USER: ${WIRESHARK_USER:-}
+      PASSWORD: ${WIRESHARK_PASSWORD:-}
+    volumes:
+      - netguard_wiresharkconfig:/config
+      - netguard_captures:/captures
+    shm_size: "1gb"
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ | grep -Eq '^(200|301|302|401)$'"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - netguard-edge
+      - netguard-internal
+
 volumes:
   netguard_batfishdata:
   netguard_pgdata:
@@ -756,6 +795,8 @@ volumes:
   netguard_grafanadata:
   netguard_backups:
   netguard_recordings:
+  netguard_captures:
+  netguard_wiresharkconfig:
   netguard_openbaodata:
   netguard_keycloakdata:
 

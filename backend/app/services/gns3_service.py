@@ -251,6 +251,49 @@ def list_links(project_id: str) -> list[dict]:
         raise GNS3Error(f"Failed to list links for GNS3 project {project_id}: {exc}") from exc
 
 
+def start_link_capture(project_id: str, link_id: str, capture_file_name: str | None = None) -> dict:
+    """Start capturing packets on a GNS3 virtual link via GNS3's REST API."""
+    body: dict = {"data_link_type": "DLT_EN10MB"}
+    if capture_file_name:
+        body["capture_file_name"] = capture_file_name
+    try:
+        resp = _request("POST", f"/v3/projects/{project_id}/links/{link_id}/start_capture", json=body)
+        resp.raise_for_status()
+        return resp.json() if resp.text.strip() else {}
+    except httpx.HTTPError as exc:
+        raise GNS3Error(f"Failed to start capture on GNS3 link {link_id}: {exc}") from exc
+
+
+def stop_link_capture(project_id: str, link_id: str) -> dict:
+    """Stop an active packet capture on a GNS3 virtual link."""
+    try:
+        resp = _request("POST", f"/v3/projects/{project_id}/links/{link_id}/stop_capture")
+        resp.raise_for_status()
+        return resp.json() if resp.text.strip() else {}
+    except httpx.HTTPError as exc:
+        raise GNS3Error(f"Failed to stop capture on GNS3 link {link_id}: {exc}") from exc
+
+
+def download_link_capture(project_id: str, link_id: str, *, max_bytes: int = 8 * 1024 * 1024, timeout: float = 15.0) -> bytes:
+    """Read captured PCAP bytes from a GNS3 link's capture stream endpoint."""
+    url = f"{settings.GNS3_BASE_URL.rstrip('/')}/v3/projects/{project_id}/links/{link_id}/pcap"
+    headers = _headers()
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            with client.stream("GET", url, headers=headers) as resp:
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
+    except httpx.HTTPError as exc:
+        raise GNS3Error(f"Failed to download PCAP for GNS3 link {link_id}: {exc}") from exc
+
+
 def node_console_info(node: dict) -> tuple[str | None, int | None, str]:
     """Returns (console_host, console_port, console_type) for a GNS3 node."""
     console_type = (node.get("console_type") or "none").lower()

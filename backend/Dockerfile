@@ -38,7 +38,7 @@ COPY . .
 RUN chmod +x entrypoint.sh
 
 RUN groupadd -r netguard && useradd -r -g netguard -d /app -s /usr/sbin/nologin netguard \
-    && mkdir -p /app/data/backups /app/data/terminal-recordings \
+    && mkdir -p /app/data/backups /app/data/terminal-recordings /app/data/captures \
     && chown -R netguard:netguard /app
 
 USER netguard

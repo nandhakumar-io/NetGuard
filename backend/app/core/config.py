@@ -833,6 +833,23 @@ class Settings(BaseSettings):
     GNS3_REQUEST_TIMEOUT_SECONDS: float = 10.0
     GNS3_CONSOLE_READY_TIMEOUT_SECONDS: float = 45.0
 
+    # --- Wireshark & Packet Capture Analysis ------------------------------
+    # Companion `wireshark` service in docker-compose.yaml (profile:
+    # "capture" / "full") shares the `netguard_captures` volume mounted at
+    # CAPTURE_STORAGE_DIR here and `/captures` in Wireshark.
+    WIRESHARK_ENABLED: bool = True
+    WIRESHARK_INTERNAL_URL: str = "http://wireshark:3000"
+    WIRESHARK_PUBLIC_URL: str = "http://localhost:3005"
+    WIRESHARK_CAPTURE_INTERFACE: str = "eth0"
+    CAPTURE_STORAGE_DIR: str = "./data/captures"
+    # Kept under MAX_REQUEST_BODY_BYTES (10 MiB) so browser PCAP uploads
+    # don't hit BodySizeLimitMiddleware with a generic 413 before reaching
+    # the upload route's validation message.
+    CAPTURE_MAX_FILE_BYTES: int = 8 * 1024 * 1024
+    CAPTURE_MAX_PACKETS: int = 200
+    CAPTURE_MAX_DURATION_SECONDS: int = 30
+    CAPTURE_RETENTION_DAYS: int = 7
+
     # Google OIDC login (see app.services.sso_service / app.api.sso).
     # Unset GOOGLE_CLIENT_ID = SSO login disabled; the frontend hides the
     # "Sign in with Google" button and the endpoints 404-equivalent
