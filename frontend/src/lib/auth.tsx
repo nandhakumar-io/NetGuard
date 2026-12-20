@@ -78,6 +78,8 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
+let bootstrapRefreshPromise: Promise<string | null> | null = null;
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [loading, setLoading] = useState(true);
@@ -97,16 +99,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     // No access token in memory yet on a fresh page load (it's never
     // persisted) -- silently try the httpOnly refresh cookie before
-    // deciding the user is logged out.
-    (async () => {
-      try {
-        const res = await api.post("/auth/refresh");
-        setAccessToken(res.data.access_token);
+    // deciding the user is logged out. Coalesced onto one in-flight promise
+    // so React StrictMode double-mounts never race one-shot token rotation.
+    let active = true;
+    if (!bootstrapRefreshPromise) {
+      bootstrapRefreshPromise = api
+        .post("/auth/refresh")
+        .then((res) => res.data.access_token as string)
+        .catch(() => null)
+        .finally(() => {
+          bootstrapRefreshPromise = null;
+        });
+    }
+    bootstrapRefreshPromise.then(async (token) => {
+      if (!active) return;
+      if (token) {
+        setAccessToken(token);
         await fetchMe();
-      } catch {
+      } else {
         setLoading(false);
       }
-    })();
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   /** POST /auth/login. Backend returns either a Token (no MFA, refresh

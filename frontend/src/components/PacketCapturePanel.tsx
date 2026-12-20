@@ -149,7 +149,7 @@ export default function PacketCapturePanel({
       });
       setActiveCapture(res.data);
       setCaptures((prev) => [res.data, ...prev.filter((c) => c.id !== res.data.id)]);
-      setNotice(`Captured ${res.data.packet_count} packet(s) to ${res.data.wireshark_path}.`);
+      setNotice(`Captured ${res.data.packet_count} packet(s) to ${res.data.stored_filename}.`);
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to start packet capture.");
     } finally {
@@ -174,7 +174,7 @@ export default function PacketCapturePanel({
       });
       setActiveCapture(res.data);
       setCaptures((prev) => [res.data, ...prev.filter((c) => c.id !== res.data.id)]);
-      setNotice(`Uploaded ${res.data.packet_count} packet(s) — open ${res.data.wireshark_path} in Wireshark.`);
+      setNotice(`Uploaded ${res.data.packet_count} packet(s) (${res.data.stored_filename}) — inspect below or download for local Wireshark.`);
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to upload PCAP file.");
     } finally {

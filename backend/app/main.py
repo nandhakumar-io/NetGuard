@@ -87,7 +87,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
         forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-        if settings.ENVIRONMENT == "production" or forwarded_proto == "https" or request.url.scheme == "https":
+        if forwarded_proto == "https" or request.url.scheme == "https":
             response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         return response
 

@@ -62,20 +62,35 @@ REFRESH_COOKIE_NAME = "netguard_refresh_token"
 _REFRESH_COOKIE_PATH = settings.API_V1_PREFIX
 
 
-def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
+def _should_use_secure_cookie(request: Request | None) -> bool:
+    if settings.COOKIE_SECURE is not None:
+        return bool(settings.COOKIE_SECURE)
+    if request is None:
+        return settings.ENVIRONMENT == "production"
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return forwarded_proto == "https" or request.url.scheme == "https"
+
+
+def _set_refresh_cookie(response: Response, raw_refresh: str, request: Request | None = None) -> None:
     response.set_cookie(
         key=REFRESH_COOKIE_NAME,
         value=raw_refresh,
         httponly=True,
-        secure=settings.ENVIRONMENT == "production",
+        secure=_should_use_secure_cookie(request),
         samesite="lax",
         path=_REFRESH_COOKIE_PATH,
         max_age=60 * 60 * 24 * settings.REFRESH_TOKEN_EXPIRE_DAYS,
     )
 
 
-def _clear_refresh_cookie(response: Response) -> None:
-    response.delete_cookie(key=REFRESH_COOKIE_NAME, path=_REFRESH_COOKIE_PATH)
+def _clear_refresh_cookie(response: Response, request: Request | None = None) -> None:
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        path=_REFRESH_COOKIE_PATH,
+        httponly=True,
+        secure=_should_use_secure_cookie(request),
+        samesite="lax",
+    )
 
 
 def _issue_token_pair(
@@ -139,7 +154,7 @@ def _issue_token_pair(
 
     access_token = create_access_token(subject=user.email, role=user.role.value, session_id=str(session_record.id))
 
-    _set_refresh_cookie(response, raw_refresh)
+    _set_refresh_cookie(response, raw_refresh, request)
     return Token(access_token=access_token)
 
 
@@ -518,7 +533,7 @@ def refresh(
         expires_at = record.expires_at if record else None
 
     if not record or record.revoked or expires_at < datetime.now(timezone.utc):
-        _clear_refresh_cookie(response)
+        _clear_refresh_cookie(response, request)
         raise HTTPException(status_code=401, detail="Refresh token invalid or expired, please log in again")
 
     user = db.get(User, record.user_id)
@@ -530,6 +545,7 @@ def refresh(
 
 @router.post("/logout", status_code=204)
 def logout(
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
     refresh_token_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
@@ -543,7 +559,7 @@ def logout(
             record.revoked = True
             db.commit()
             redis_cache.mark_session_revoked(str(record.id))
-    _clear_refresh_cookie(response)
+    _clear_refresh_cookie(response, request)
 
 
 @router.patch("/users/{user_id}/role")

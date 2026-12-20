@@ -152,6 +152,10 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    # None = auto-detect per request (Secure when X-Forwarded-Proto/scheme is https;
+    # allows http://localhost and plain-HTTP LAN dev/staging to keep refresh cookies
+    # across reloads). Set True in HTTPS-only deployments to force Secure always.
+    COOKIE_SECURE: bool | None = None
     MFA_CHALLENGE_EXPIRE_MINUTES: int = 5
 
     # Security PIN step-up (app.core.security.create_pin_step_up_token):

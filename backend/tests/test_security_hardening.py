@@ -256,3 +256,25 @@ def test_cloud_disabled_by_default_and_fabric_wireshark_off(test_env, monkeypatc
     ]:
         resp = client.post(path, json=body)
         assert resp.status_code == 404, f"{path} returned {resp.status_code} instead of 404"
+
+
+def test_refresh_cookie_secure_flag_matches_scheme_and_override(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api import auth as auth_api
+
+    http_req = SimpleNamespace(headers={}, url=SimpleNamespace(scheme="http"))
+    https_fwd_req = SimpleNamespace(headers={"x-forwarded-proto": "https"}, url=SimpleNamespace(scheme="http"))
+    https_req = SimpleNamespace(headers={}, url=SimpleNamespace(scheme="https"))
+
+    monkeypatch.setattr(settings, "COOKIE_SECURE", None)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    assert auth_api._should_use_secure_cookie(http_req) is False
+    assert auth_api._should_use_secure_cookie(https_fwd_req) is True
+    assert auth_api._should_use_secure_cookie(https_req) is True
+
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
+    assert auth_api._should_use_secure_cookie(http_req) is True
+
+    monkeypatch.setattr(settings, "COOKIE_SECURE", False)
+    assert auth_api._should_use_secure_cookie(https_req) is False

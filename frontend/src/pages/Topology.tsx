@@ -2338,7 +2338,7 @@ export default function Topology() {
                                     sourceIp: selection.node.ip_address,
                                   });
                                 }}
-                                title="Analyze packets on this interface in Wireshark"
+                                title="Inspect packets on this interface (upload/download PCAP)"
                                 className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-brandblue/40 text-brandblue bg-white hover:bg-blue-50 transition-colors"
                               >
                                 Packets
@@ -2470,7 +2470,7 @@ export default function Topology() {
                         }
                         className="w-full text-xs font-bold text-white bg-brandblue hover:bg-navy rounded-lg py-2 px-3 transition-colors shadow-sm"
                       >
-                        Analyze Packets (Wireshark)
+                        Analyze Packets (PCAP)
                       </button>
                     )}
 
