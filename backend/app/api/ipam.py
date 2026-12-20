@@ -5,7 +5,8 @@ address-math core; this module is CRUD + response shaping on top of it.
 import json
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -44,6 +45,35 @@ def IPAM_MANAGER_ROLES(user=Depends(_ipam_role)):
     if not user.is_msp_staff:
         raise HTTPException(status_code=403, detail="IPAM management is only available to MSP staff")
     return user
+
+
+@router.get("/import/template.xlsx")
+def download_ipam_excel_template(_=Depends(require_msp_staff)):
+    from app.services import excel_import_service
+
+    data = excel_import_service.build_ipam_template_xlsx()
+    return StreamingResponse(
+        iter([data]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=netguard_ipam_template.xlsx"},
+    )
+
+
+@router.post("/import/excel")
+async def import_ipam_excel(
+    file: UploadFile,
+    db: Session = Depends(get_db),
+    _=Depends(IPAM_MANAGER_ROLES),
+):
+    from app.services import excel_import_service
+
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="Please upload an .xlsx Excel file.")
+    content = await file.read()
+    try:
+        return excel_import_service.import_ipam_xlsx(db, content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def _tags_to_json(tags: list[str] | None) -> str | None:

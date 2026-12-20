@@ -2,6 +2,7 @@ import React, { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import SavedViews from "../components/SavedViews";
+import ExcelImportModal from "../components/ExcelImportModal";
 import {
   Device,
   Snapshot,
@@ -2615,6 +2616,7 @@ export default function Devices() {
 
   // --- CSV bulk import/export (for orgs without NetBox) ---
   const [csvBusy, setCsvBusy] = useState(false);
+  const [showExcelImport, setShowExcelImport] = useState(false);
   const [csvImportResult, setCsvImportResult] = useState<DeviceCsvImportResult | null>(null);
   const csvFileInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -3127,6 +3129,23 @@ export default function Devices() {
                 >
                   {csvBusy ? "Working…" : "⭱ Import CSV"}
                 </button>
+                <button
+                  onClick={() => setShowExcelImport(true)}
+                  className="text-emerald-700 dark:text-emerald-300 font-medium hover:text-emerald-900 bg-white dark:bg-slate-800 border border-emerald-500/50 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 px-3 py-1.5 rounded-full transition shadow-sm text-xs"
+                >
+                  ⭱ Import Excel
+                </button>
+                {showExcelImport && (
+                  <ExcelImportModal
+                    title="Import Devices from Excel"
+                    description="Download the .xlsx template (includes group assignment & instructions), fill in your devices, and upload."
+                    templatePath="/devices/import/template.xlsx"
+                    templateFilename="netguard_devices_template.xlsx"
+                    uploadPath="/devices/import/excel"
+                    onClose={() => setShowExcelImport(false)}
+                    onImported={load}
+                  />
+                )}
               </>
             )}
             {canManage && (

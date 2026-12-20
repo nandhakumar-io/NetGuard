@@ -548,6 +548,45 @@ def export_devices_csv(db: Session = Depends(get_db), _=Depends(get_current_user
     )
 
 
+@router.get("/import/template.xlsx")
+def download_devices_excel_template(_=Depends(get_current_user)):
+    from app.services import excel_import_service
+
+    data = excel_import_service.build_devices_template_xlsx()
+    return StreamingResponse(
+        iter([data]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=netguard_devices_template.xlsx"},
+    )
+
+
+@router.post("/import/excel")
+async def import_devices_excel(
+    file: UploadFile,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(INVENTORY_MANAGER_ROLES),
+    _opa: User = Depends(require_opa_authz("device:write")),
+):
+    from app.services import excel_import_service
+
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="Please upload an .xlsx Excel file.")
+    content = await file.read()
+    try:
+        result = excel_import_service.import_devices_xlsx(db, content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action="Device Excel Import",
+        result="Completed",
+        detail=f"created={len(result['created'])} updated={len(result['updated'])} errors={len(result['errors'])}",
+    )
+    return result
+
+
 @router.post("/import", response_model=DeviceCsvImportResult)
 def import_devices_csv(
     file: UploadFile,

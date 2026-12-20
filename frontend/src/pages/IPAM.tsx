@@ -5,6 +5,7 @@ import { useConfirm } from "../lib/confirm";
 import { useToast } from "../lib/toast";
 import { ConflictReport, FreeIPResult, IPReservation, StaleReservation, Subnet, SubnetAddressEntry, SubnetFingerprintResult, SubnetScanResult } from "../lib/types";
 import { EmptyState, LoadingRows } from "../components/EmptyState";
+import ExcelImportModal from "../components/ExcelImportModal";
 
 const emptySubnetForm = {
   cidr: "",
@@ -66,6 +67,7 @@ export default function IPAMPage() {
   const canManage = canView && (user?.role === "network_admin" || user?.role === "network_engineer");
 
   const [subnets, setSubnets] = useState<Subnet[]>([]);
+  const [showExcelImport, setShowExcelImport] = useState(false);
   const [subnetsLoading, setSubnetsLoading] = useState(true);
   const [subnetsError, setSubnetsError] = useState<string | null>(null);
 
@@ -222,12 +224,31 @@ export default function IPAMPage() {
           </p>
         </div>
         {canManage && (
-          <button
-            onClick={openNew}
-            className="px-4 py-2 bg-brandblue text-white rounded-lg text-sm font-semibold hover:bg-navy shadow-sm transition-colors"
-          >
-            + Add subnet
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowExcelImport(true)}
+              className="px-3.5 py-2 bg-white dark:bg-slate-800 border border-emerald-500/50 text-emerald-700 dark:text-emerald-300 rounded-lg text-sm font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 shadow-sm transition-colors"
+            >
+              ⭱ Import Excel
+            </button>
+            <button
+              onClick={openNew}
+              className="px-4 py-2 bg-brandblue text-white rounded-lg text-sm font-semibold hover:bg-navy shadow-sm transition-colors"
+            >
+              + Add subnet
+            </button>
+          </div>
+        )}
+        {showExcelImport && (
+          <ExcelImportModal
+            title="Import IPAM Subnets & Reservations"
+            description="Download the .xlsx template (Subnets + optional Reservations sheet) to bulk-load IP space."
+            templatePath="/ipam/import/template.xlsx"
+            templateFilename="netguard_ipam_template.xlsx"
+            uploadPath="/ipam/import/excel"
+            onClose={() => setShowExcelImport(false)}
+            onImported={load}
+          />
         )}
       </div>
 

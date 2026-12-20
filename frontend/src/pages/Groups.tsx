@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useConfirm } from "../lib/confirm";
+import ExcelImportModal from "../components/ExcelImportModal";
 import { Device, DeviceGroup, DeviceGroupRule, DeviceGroupRuleMatch, GroupHealthRollup } from "../lib/types";
 
 interface GroupDevice {
@@ -1079,6 +1080,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
 }
 
 export default function Groups() {
+  const [showExcelImport, setShowExcelImport] = useState(false);
   const { user } = useAuth();
   const canManage = user?.role === "network_admin";
   const [groups, setGroups] = useState<GroupBlock[]>([]);
@@ -1539,12 +1541,31 @@ export default function Groups() {
         </div>
         <div className="flex items-center gap-2">
           {canManage && (
-            <button
-              onClick={() => openAddDevice()}
-              className="bg-brandblue hover:bg-blue-600 text-white font-bold px-3 py-1.5 rounded-full transition shadow-sm text-xs"
-            >
-              + Add Device to Rack
-            </button>
+            <>
+              <button
+                onClick={() => setShowExcelImport(true)}
+                className="text-emerald-700 dark:text-emerald-300 font-medium hover:text-emerald-900 bg-white dark:bg-slate-800 border border-emerald-500/50 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 px-3 py-1.5 rounded-full transition shadow-sm text-xs"
+              >
+                ⭱ Import Excel
+              </button>
+              <button
+                onClick={() => openAddDevice()}
+                className="bg-brandblue hover:bg-blue-600 text-white font-bold px-3 py-1.5 rounded-full transition shadow-sm text-xs"
+              >
+                + Add Device to Rack
+              </button>
+            </>
+          )}
+          {showExcelImport && (
+            <ExcelImportModal
+              title="Import Device Groups from Excel"
+              description="Download the .xlsx template to bulk-create groups, parent hierarchies, and assign existing devices by hostname."
+              templatePath="/device-groups/import/template.xlsx"
+              templateFilename="netguard_groups_template.xlsx"
+              uploadPath="/device-groups/import/excel"
+              onClose={() => setShowExcelImport(false)}
+              onImported={load}
+            />
           )}
           <button
             onClick={load}

@@ -1,7 +1,7 @@
 import json
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -55,6 +55,37 @@ def _to_read(db: Session, group: DeviceGroup) -> DeviceGroupRead:
         device_count=device_count,
         child_group_count=child_group_count,
     )
+
+
+@router.get("/import/template.xlsx")
+def download_groups_excel_template(_=Depends(get_current_user)):
+    from fastapi.responses import StreamingResponse
+
+    from app.services import excel_import_service
+
+    data = excel_import_service.build_groups_template_xlsx()
+    return StreamingResponse(
+        iter([data]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=netguard_groups_template.xlsx"},
+    )
+
+
+@router.post("/import/excel")
+async def import_groups_excel(
+    file: UploadFile,
+    db: Session = Depends(get_db),
+    _=Depends(GROUP_MANAGER_ROLES),
+):
+    from app.services import excel_import_service
+
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="Please upload an .xlsx Excel file.")
+    content = await file.read()
+    try:
+        return excel_import_service.import_groups_xlsx(db, content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("", response_model=list[DeviceGroupRead])

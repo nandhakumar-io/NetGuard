@@ -66,3 +66,4 @@ ruff==0.16.1
 # If you're running the backend outside that image (e.g. locally), install
 # it yourself: `apt-get install nmap` / `brew install nmap`.
 slowapi==0.1.10
+openpyxl==3.1.5
