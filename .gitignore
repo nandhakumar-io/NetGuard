@@ -12,4 +12,6 @@ node_modules/
 backend/logs/
 __pycache__/
 *.py[cod]
+openbao-init-keys.json
+audit-archives/
 
