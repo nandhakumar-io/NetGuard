@@ -566,7 +566,7 @@ def check_wireshark_status(tenant_id: str | None = None) -> dict:
             "shared_volume_dir": "/captures",
             "capture_count": len(captures),
             "gns3_enabled": settings.GNS3_ENABLED,
-            "hint": "Set WIRESHARK_ENABLED=true and start the capture profile.",
+            "hint": "Download .pcap/.pcapng traces to open them in your local Wireshark.",
         }
 
     reachable = False

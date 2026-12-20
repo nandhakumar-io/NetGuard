@@ -230,3 +230,29 @@ def test_security_headers_and_invalid_content_length(test_env):
     with patch.object(settings, "ENVIRONMENT", "production"):
         resp2 = client.get("/health", headers={"Content-Length": "abc"})
         assert resp2.status_code == 400
+
+
+def test_cloud_disabled_by_default_and_fabric_wireshark_off(test_env, monkeypatch):
+    client, _Session, tenant = test_env
+    admin = _make_user(UserRole.NETWORK_ADMIN, tenant.id)
+    app.dependency_overrides[get_current_user] = lambda: admin
+
+    assert settings.CLOUD_FEATURES_ENABLED is False
+    assert settings.FABRIC_ENABLED is False
+    assert settings.WIRESHARK_ENABLED is False
+
+    caps = client.get("/api/v1/cloud/capabilities")
+    assert caps.status_code == 200
+    assert caps.json()["enabled"] is False
+
+    for path, body in [
+        ("/api/v1/cloud/aws/discover", {}),
+        ("/api/v1/cloud/aws/discover-multi-region", {}),
+        ("/api/v1/cloud/aws/import", {}),
+        ("/api/v1/cloud/meraki/discover", {"api_token": "t", "network_id": "n"}),
+        ("/api/v1/cloud/mist/discover", {"api_token": "t", "site_id": "s"}),
+        ("/api/v1/cloud/aws/archive-telemetry", {"category": "flows"}),
+        ("/api/v1/cloud/health/poll-batch", {}),
+    ]:
+        resp = client.post(path, json=body)
+        assert resp.status_code == 404, f"{path} returned {resp.status_code} instead of 404"

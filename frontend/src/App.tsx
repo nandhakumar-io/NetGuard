@@ -122,7 +122,21 @@ export default function App() {
           <Route path="/users" element={withSuspense(<Users />)} />
           <Route path="/backups" element={withSuspense(<Backups />)} />
           <Route path="/discovery" element={withSuspense(<Discovery />)} />
-          <Route path="/cloud" element={withSuspense(<CloudDiscovery />)} />
+          <Route
+            path="/cloud"
+            element={
+              import.meta.env.VITE_CLOUD_ENABLED === "true"
+                ? withSuspense(<CloudDiscovery />)
+                : (
+                  <div className="max-w-lg mx-auto my-20 p-6 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-center">
+                    <h2 className="text-base font-bold text-slate-800 dark:text-slate-100">Cloud &amp; AWS features are disabled</h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+                      Set <code>CLOUD_FEATURES_ENABLED=true</code> and rebuild with <code>VITE_CLOUD_ENABLED=true</code> to re-enable them.
+                    </p>
+                  </div>
+                )
+            }
+          />
           <Route path="/wireless" element={withSuspense(<Wireless />)} />
           <Route path="/tenant-board" element={withSuspense(<TenantBoard />)} />
           <Route path="/tenants" element={withSuspense(<Tenants />)} />

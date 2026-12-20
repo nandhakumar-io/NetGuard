@@ -548,6 +548,9 @@ def test_aws_services_mocked_boto3_and_bedrock_and_secrets(monkeypatch):
 
 
 def test_cloud_api_routes_and_device_cloud_credentials(api_client, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "CLOUD_FEATURES_ENABLED", True)
     client, SessionLocal, tenant_id = api_client
 
     caps = client.get("/api/v1/cloud/capabilities")
@@ -689,9 +692,11 @@ def test_juniper_snmp_walks_descr_and_state_only_once(monkeypatch):
     assert walk_counts[snmp_service.JUNIPER_OIDS["state"]] == 1
 
 
-def test_multi_region_batch_cloud_and_wireless_fleet_and_sweep(api_client):
+def test_multi_region_batch_cloud_and_wireless_fleet_and_sweep(api_client, monkeypatch):
     from app import tasks
+    from app.core.config import settings
 
+    monkeypatch.setattr(settings, "CLOUD_FEATURES_ENABLED", True)
     client, SessionLocal, tenant_id = api_client
 
     with patch(

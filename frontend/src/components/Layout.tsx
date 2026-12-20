@@ -144,10 +144,12 @@ const groups: NavGroup[] = [
         to: "/wireless", label: "Wireless & APs",
         icon: <svg {...iconProps}><path d="M12 20h.01M8.5 16.43a5 5 0 017 0M5 12.86a10 10 0 0114 0M1.5 9.29a15 15 0 0121 0" /></svg>,
       },
-      {
-        to: "/cloud", label: "Cloud & AWS",
-        icon: <svg {...iconProps}><path d="M18 10h-1.26A8 8 0 109 20h9a5 5 0 000-10z" /></svg>,
-      },
+      ...(import.meta.env.VITE_CLOUD_ENABLED === "true"
+        ? [{
+            to: "/cloud", label: "Cloud & AWS",
+            icon: <svg {...iconProps}><path d="M18 10h-1.26A8 8 0 109 20h9a5 5 0 000-10z" /></svg>,
+          }]
+        : []),
       {
         to: "/groups", label: "Groups",
         icon: <svg {...iconProps}><path d="M12 2l9 5-9 5-9-5 9-5z" /><path d="M3 12l9 5 9-5" /><path d="M3 17l9 5 9-5" /></svg>,

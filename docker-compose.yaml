@@ -363,19 +363,7 @@ services:
       BATFISH_ENABLED: ${BATFISH_ENABLED:-false}
       BATFISH_HOST: batfish
       BATFISH_PORT: "9997"
-      FABRIC_ENABLED: ${FABRIC_ENABLED:-false}
-      FABRIC_GATEWAY_URL: ${FABRIC_GATEWAY_URL:-http://fabric-gateway:9000}
-      FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
-      FABRIC_CHANNEL: ${FABRIC_CHANNEL:-netguard-audit-channel}
-      FABRIC_CHAINCODE: ${FABRIC_CHAINCODE:-netguard-evidence}
-      FABRIC_MAX_RETRIES: ${FABRIC_MAX_RETRIES:-5}
-      FABRIC_RETRY_BASE_SECONDS: ${FABRIC_RETRY_BASE_SECONDS:-2.0}
-      FABRIC_RETRY_MAX_SECONDS: ${FABRIC_RETRY_MAX_SECONDS:-300.0}
-      FABRIC_REQUIRED_FOR_CRITICAL_CHANGES: ${FABRIC_REQUIRED_FOR_CRITICAL_CHANGES:-true}
-      WIRESHARK_ENABLED: ${WIRESHARK_ENABLED:-true}
-      WIRESHARK_INTERNAL_URL: ${WIRESHARK_INTERNAL_URL:-http://wireshark:3000}
-      WIRESHARK_PUBLIC_URL: ${WIRESHARK_PUBLIC_URL:-http://localhost:${WIRESHARK_PORT:-3005}}
-      WIRESHARK_CAPTURE_INTERFACE: ${WIRESHARK_CAPTURE_INTERFACE:-eth0}
+      CLOUD_FEATURES_ENABLED: ${CLOUD_FEATURES_ENABLED:-false}
       CAPTURE_STORAGE_DIR: /app/data/captures
       CAPTURE_RETENTION_DAYS: ${CAPTURE_RETENTION_DAYS:-7}
     volumes:
@@ -609,15 +597,7 @@ services:
       BATFISH_ENABLED: ${BATFISH_ENABLED:-false}
       BATFISH_HOST: batfish
       BATFISH_PORT: "9997"
-      FABRIC_ENABLED: ${FABRIC_ENABLED:-false}
-      FABRIC_GATEWAY_URL: ${FABRIC_GATEWAY_URL:-http://fabric-gateway:9000}
-      FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
-      FABRIC_CHANNEL: ${FABRIC_CHANNEL:-netguard-audit-channel}
-      FABRIC_CHAINCODE: ${FABRIC_CHAINCODE:-netguard-evidence}
-      FABRIC_MAX_RETRIES: ${FABRIC_MAX_RETRIES:-5}
-      FABRIC_RETRY_BASE_SECONDS: ${FABRIC_RETRY_BASE_SECONDS:-2.0}
-      FABRIC_RETRY_MAX_SECONDS: ${FABRIC_RETRY_MAX_SECONDS:-300.0}
-      FABRIC_REQUIRED_FOR_CRITICAL_CHANGES: ${FABRIC_REQUIRED_FOR_CRITICAL_CHANGES:-true}
+      CLOUD_FEATURES_ENABLED: ${CLOUD_FEATURES_ENABLED:-false}
     volumes:
       - ./opa/data:/app/opa/data:ro
     depends_on:
@@ -682,6 +662,7 @@ services:
       dockerfile: Dockerfile
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+        VITE_CLOUD_ENABLED: ${VITE_CLOUD_ENABLED:-false}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${FRONTEND_PORT:-6001}:8080"
@@ -813,80 +794,6 @@ services:
           cpus: "2.0"
           memory: 4G
 
-  fabric-gateway:
-    build:
-      context: ./fabric/gateway
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    profiles: ["fabric", "full"]
-    environment:
-      FABRIC_GATEWAY_API_KEY: ${FABRIC_GATEWAY_API_KEY:-}
-      FABRIC_MOCK_MODE: ${FABRIC_MOCK_MODE:-true}
-      FABRIC_PEER_ENDPOINT: ${FABRIC_PEER_ENDPOINT:-}
-      FABRIC_MSP_ID: ${FABRIC_MSP_ID:-Org1MSP}
-      FABRIC_CHANNEL: ${FABRIC_CHANNEL:-netguard-audit-channel}
-      FABRIC_CHAINCODE: ${FABRIC_CHAINCODE:-netguard-evidence}
-      FABRIC_TLS_CERT_PATH: ${FABRIC_TLS_CERT_PATH:-}
-      FABRIC_CERT_PATH: ${FABRIC_CERT_PATH:-}
-      FABRIC_KEY_PATH: ${FABRIC_KEY_PATH:-}
-      FABRIC_DEBUG_ERRORS: "false"
-    healthcheck:
-      test:
-        - CMD
-        - python3
-        - -c
-        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9000/healthz',timeout=3).status==200 else 1)
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    <<: *security-hardening
-    networks:
-      - netguard-internal
-    deploy:
-      resources:
-        limits:
-          cpus: "0.25"
-          memory: 128M
-
-  wireshark:
-    image: lscr.io/linuxserver/wireshark:latest
-    restart: unless-stopped
-    profiles: ["capture", "full"]
-    ports:
-      - "127.0.0.1:${WIRESHARK_PORT:-3005}:3000"
-    entrypoint: ["/bin/sh", "-c", "test -n \"$$PASSWORD\" || { echo 'ERROR: WIRESHARK_PASSWORD must be set when capture profile is enabled' >&2; exit 1; }; exec /init"]
-    environment:
-      PUID: ${WIRESHARK_PUID:-1000}
-      PGID: ${WIRESHARK_PGID:-1000}
-      TZ: ${TZ:-Etc/UTC}
-      CUSTOM_PORT: "3000"
-      CUSTOM_USER: ${WIRESHARK_USER:-netguard}
-      PASSWORD: ${WIRESHARK_PASSWORD:-}
-    volumes:
-      - netguard_wiresharkconfig:/config
-      - netguard_captures:/captures
-    shm_size: "1gb"
-    security_opt:
-      - no-new-privileges:true
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ | grep -Eq '^(200|301|302|401)$'"
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    logging: *default-logging
-    deploy:
-      resources:
-        limits:
-          memory: 2G
-    networks:
-      - netguard-edge
-
 volumes:
   netguard_batfishdata:
   netguard_pgdata:
@@ -896,7 +803,6 @@ volumes:
   netguard_backups:
   netguard_recordings:
   netguard_captures:
-  netguard_wiresharkconfig:
   netguard_openbaodata:
   netguard_keycloakdata:
 

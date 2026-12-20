@@ -839,7 +839,7 @@ class Settings(BaseSettings):
     # Companion `wireshark` service in docker-compose.yaml (profile:
     # "capture" / "full") shares the `netguard_captures` volume mounted at
     # CAPTURE_STORAGE_DIR here and `/captures` in Wireshark.
-    WIRESHARK_ENABLED: bool = True
+    WIRESHARK_ENABLED: bool = False
     WIRESHARK_INTERNAL_URL: str = "http://wireshark:3000"
     WIRESHARK_PUBLIC_URL: str = "http://localhost:3005"
     WIRESHARK_CAPTURE_INTERFACE: str = "eth0"
@@ -971,6 +971,9 @@ class Settings(BaseSettings):
     # PASS -- see change_validation_service._combine().
     BATFISH_FAIL_CLOSED: bool = False
     BATFISH_SNAPSHOT_RETENTION: int = 5
+
+    # --- Cloud & AWS Features (code retained; disabled by default) --------
+    CLOUD_FEATURES_ENABLED: bool = False
 
     # --- Hyperledger Fabric evidence layer -------------------------------
     # Master switch. False (dev/local without a Fabric network running) is

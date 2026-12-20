@@ -28,6 +28,14 @@ router = APIRouter(prefix="/cloud", tags=["cloud"])
 _cloud_admin = require_roles(UserRole.NETWORK_ADMIN)
 
 
+def _require_cloud_enabled() -> None:
+    if not settings.CLOUD_FEATURES_ENABLED:
+        raise HTTPException(
+            status_code=404,
+            detail="Cloud features are disabled. Set CLOUD_FEATURES_ENABLED=true to enable them.",
+        )
+
+
 class AwsDiscoverRequest(BaseModel):
     region: str | None = None
     include_ec2_appliances: bool = True
@@ -67,6 +75,7 @@ class TelemetryArchiveRequest(BaseModel):
 def get_cloud_capabilities(_user: User = Depends(get_current_user)):
     """Report which AWS and cloud-network capabilities are configured on this NetGuard instance."""
     return {
+        "enabled": bool(settings.CLOUD_FEATURES_ENABLED),
         "aws_sdk_installed": aws_service.is_available(),
         "aws_region": settings.AWS_REGION,
         "secrets_manager_enabled": settings.AWS_SECRETS_MANAGER_ENABLED,
@@ -81,7 +90,7 @@ def get_cloud_capabilities(_user: User = Depends(get_current_user)):
     }
 
 
-@router.post("/aws/discover")
+@router.post("/aws/discover", dependencies=[Depends(_require_cloud_enabled)])
 def discover_aws_network(
     body: AwsDiscoverRequest,
     _user: User = Depends(_cloud_admin),
@@ -97,7 +106,7 @@ def discover_aws_network(
         raise HTTPException(status_code=502, detail=f"AWS discovery failed: {exc}") from exc
 
 
-@router.post("/aws/discover-multi-region")
+@router.post("/aws/discover-multi-region", dependencies=[Depends(_require_cloud_enabled)])
 def discover_aws_network_multi_region(
     body: AwsMultiRegionDiscoverRequest,
     _user: User = Depends(_cloud_admin),
@@ -113,7 +122,7 @@ def discover_aws_network_multi_region(
         raise HTTPException(status_code=502, detail=f"AWS multi-region discovery failed: {exc}") from exc
 
 
-@router.post("/aws/import", response_model=list[DeviceRead])
+@router.post("/aws/import", response_model=list[DeviceRead], dependencies=[Depends(_require_cloud_enabled)])
 def import_aws_network(
     body: AwsImportRequest,
     db: Session = Depends(get_db),
@@ -204,7 +213,7 @@ def import_aws_network(
     return [DeviceRead.from_device(d) for d in imported]
 
 
-@router.post("/meraki/discover")
+@router.post("/meraki/discover", dependencies=[Depends(_require_cloud_enabled)])
 def discover_meraki(body: MerakiDiscoverRequest, _user: User = Depends(_cloud_admin)):
     """Discover Cisco Meraki devices and wireless SSIDs for a Meraki network."""
     try:
@@ -215,7 +224,7 @@ def discover_meraki(body: MerakiDiscoverRequest, _user: User = Depends(_cloud_ad
         raise HTTPException(status_code=502, detail=f"Meraki discovery failed: {exc}") from exc
 
 
-@router.post("/mist/discover")
+@router.post("/mist/discover", dependencies=[Depends(_require_cloud_enabled)])
 def discover_mist(body: MistDiscoverRequest, _user: User = Depends(_cloud_admin)):
     """Discover Juniper Mist APs/switches and WLANs for a Mist site."""
     try:
@@ -226,7 +235,7 @@ def discover_mist(body: MistDiscoverRequest, _user: User = Depends(_cloud_admin)
         raise HTTPException(status_code=502, detail=f"Mist discovery failed: {exc}") from exc
 
 
-@router.post("/aws/archive-telemetry")
+@router.post("/aws/archive-telemetry", dependencies=[Depends(_require_cloud_enabled)])
 def archive_telemetry_to_s3(
     body: TelemetryArchiveRequest,
     db: Session = Depends(get_db),
@@ -297,7 +306,7 @@ def archive_telemetry_to_s3(
     return {"archived": len(records), "s3_uri": uri}
 
 
-@router.post("/health/poll-batch")
+@router.post("/health/poll-batch", dependencies=[Depends(_require_cloud_enabled)])
 def poll_cloud_health_batch(
     db: Session = Depends(get_db),
     _user: User = Depends(_cloud_admin),

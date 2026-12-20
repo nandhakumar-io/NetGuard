@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Generates real values for every secret placeholder in .env.example and
-# .env.device-gateway.example (including WIRESHARK_PASSWORD).
+# .env.device-gateway.example.
 #
 # Note: OPENBAO_ROLE_ID and OPENBAO_SECRET_ID are NOT fabricated here because
 # OpenBao itself must issue them. After starting OpenBao, run:
@@ -60,8 +60,6 @@ ENV_SECRETS = {
     "GRAFANA_ADMIN_PASSWORD": urlsafe_secret,
     "KEYCLOAK_DB_PASSWORD": urlsafe_secret,
     "KEYCLOAK_ADMIN_PASSWORD": urlsafe_secret,
-    "FABRIC_GATEWAY_API_KEY": urlsafe_secret,
-    "WIRESHARK_PASSWORD": urlsafe_secret,
 }
 
 GW_SECRETS = {
