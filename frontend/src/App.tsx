@@ -46,7 +46,6 @@ const OnCallSchedules = lazy(() => import("./pages/OnCallSchedules"));
 const EscalationPolicies = lazy(() => import("./pages/EscalationPolicies"));
 const AuditorExport = lazy(() => import("./pages/AuditorExport"));
 const Reports = lazy(() => import("./pages/Reports"));
-const ChokePoints = lazy(() => import("./pages/ChokePoints"));
 const CloudDiscovery = lazy(() => import("./pages/CloudDiscovery"));
 
 function RouteFallback() {
@@ -83,7 +82,6 @@ export default function App() {
           <Route path="/config-search" element={withSuspense(<ConfigSearchPage />)} />
           <Route path="/templates" element={withSuspense(<TemplatesPage />)} />
           <Route path="/topology" element={withSuspense(<Topology />)} />
-          <Route path="/choke-points" element={withSuspense(<ChokePoints />)} />
           <Route path="/path-trace" element={withSuspense(<PathTracePage />)} />
           <Route path="/syslog" element={withSuspense(<SyslogViewer />)} />
           <Route path="/traffic-analysis" element={withSuspense(<TrafficAnalysis />)} />

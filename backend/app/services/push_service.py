@@ -1,14 +1,15 @@
-"""Mobile push notifications for on-call engineers.
+"""Mobile & browser push notifications for on-call engineers.
 
-Deliberately built on ntfy/Pushover (plain HTTP POST to an existing
-mobile app) rather than a NetGuard-authored iOS/Android app with its own
-APNs/FCM registration -- that's a much bigger lift for the same outcome
-("this device's lock screen buzzes"), and both providers have free
-mobile apps an engineer can install today. See app.models.push_subscription
-for why `target` doesn't need encryption at rest.
+Deliberately built on ntfy (plain HTTP POST to an existing mobile app or
+self-hosted ntfy server) and native Web Push (VAPID) rather than a
+NetGuard-authored iOS/Android app with its own APNs/FCM registration --
+that's a much bigger lift for the same outcome ("this device's lock
+screen buzzes"), and ntfy has free mobile apps an engineer can install
+today. See app.models.push_subscription for why `target` doesn't need
+encryption at rest.
 
 Every send is best-effort per subscription: one engineer's misconfigured
-topic/key never blocks delivery to anyone else's, matching the existing
+topic never blocks delivery to anyone else's, matching the existing
 "notifications must never break the caller" policy used throughout
 notification_service.
 """
@@ -31,7 +32,6 @@ TIMEOUT_SECONDS = 5.0
 # silent/DND mode on supported ntfy clients, which is exactly what a P1
 # page needs at 3am.
 _NTFY_PRIORITY = {"critical": "urgent", "warning": "high", "info": "default", "resolved": "default"}
-_PUSHOVER_PRIORITY = {"critical": 2, "warning": 1, "info": 0, "resolved": 0}  # 2 = emergency (repeats until acked)
 
 _ACTION_LABELS = {"acknowledge": "Acknowledge", "escalate": "Escalate", "run_runbook": "Run Runbook"}
 
@@ -96,23 +96,22 @@ def _ntfy_actions_header(sub: PushSubscription, include_actions: str | None, ale
     return "; ".join(parts) if parts else None
 
 
+def _resolve_ntfy_url(target: str) -> str:
+    """When users subscribe to a topic on the bundled self-hosted ntfy server
+    using its browser-facing URL (NTFY_PUBLIC_URL, e.g. http://localhost:8090/topic),
+    rewrite the origin to NTFY_INTERNAL_URL (e.g. http://ntfy:80) so the backend
+    and notifier containers reach the ntfy service over the Docker network.
+    """
+    public = (settings.NTFY_PUBLIC_URL or "").rstrip("/")
+    internal = (settings.NTFY_INTERNAL_URL or "").rstrip("/")
+    if public and internal and (target == public or target.startswith(public + "/")):
+        return internal + target[len(public):]
+    return target
+
+
 def _send_ntfy(sub: PushSubscription, title: str, message: str, severity: str, url: str | None, alert_id: str | None = None) -> bool:
     _NTFY_TAGS = {"critical": "rotating_light", "resolved": "white_check_mark"}
-    # httpx (like every HTTP client) encodes str header values as
-    # ASCII/latin-1 by default and raises UnicodeEncodeError for anything
-    # outside that range when the request is built. `title` here is
-    # always "NetGuard — <event>" (see notification_service._fan_out_push
-    # / _record_attempt above) -- the em dash is U+2014, which is outside
-    # latin-1, so *every* ntfy push raised inside httpx.post before a
-    # request was ever sent, silently swallowed by the except below and
-    # logged as a generic "ntfy push failed". Slack (JSON body) and
-    # browser push (JSON payload, not raw headers) were never affected,
-    # since JSON is UTF-8 natively -- only ntfy puts the title in an HTTP
-    # header. Passing header values as UTF-8-encoded bytes instead of str
-    # sidesteps httpx's str-header ascii/latin-1 encoding entirely (per
-    # ntfy's own recommendation for non-ASCII header values), fixing this
-    # for any title/tag/url containing an em dash, accented character, or
-    # emoji -- not just this specific prefix.
+
     def _hval(v: str) -> bytes:
         return v.encode("utf-8")
 
@@ -127,44 +126,13 @@ def _send_ntfy(sub: PushSubscription, title: str, message: str, severity: str, u
     if actions_header:
         headers["Actions"] = _hval(actions_header)
     if severity == "critical":
-        # Emergency-priority ntfy pushes retry/repeat client-side until
-        # acknowledged in the app, same intent as Pushover priority 2
-        # below -- a P1 shouldn't be silently missed because one push
-        # arrived while the phone was locked in a pocket.
         headers["Priority"] = _hval("urgent")
     try:
-        resp = httpx.post(sub.target, content=message.encode("utf-8"), headers=headers, timeout=TIMEOUT_SECONDS)
+        endpoint = _resolve_ntfy_url(sub.target)
+        resp = httpx.post(endpoint, content=message.encode("utf-8"), headers=headers, timeout=TIMEOUT_SECONDS)
         return resp.status_code < 300
     except Exception:
         logger.warning("ntfy push failed for subscription %s", sub.id, exc_info=True)
-        return False
-
-
-def _send_pushover(sub: PushSubscription, title: str, message: str, severity: str, url: str | None) -> bool:
-    if not settings.PUSHOVER_APP_TOKEN:
-        logger.warning("Pushover subscription %s configured but PUSHOVER_APP_TOKEN is unset", sub.id)
-        return False
-    payload = {
-        "token": settings.PUSHOVER_APP_TOKEN,
-        "user": sub.target,
-        "title": title,
-        "message": message,
-        "priority": _PUSHOVER_PRIORITY.get(severity, 0),
-    }
-    if payload["priority"] == 2:
-        # Emergency priority requires retry/expire -- retry the alert
-        # every 60s for up to 1 hour until the engineer acknowledges it
-        # in the Pushover app.
-        payload["retry"] = 60
-        payload["expire"] = 3600
-    if url:
-        payload["url"] = url
-        payload["url_title"] = "Open in NetGuard"
-    try:
-        resp = httpx.post("https://api.pushover.net/1/messages.json", data=payload, timeout=TIMEOUT_SECONDS)
-        return resp.status_code < 300
-    except Exception:
-        logger.warning("Pushover push failed for subscription %s", sub.id, exc_info=True)
         return False
 
 
@@ -237,8 +205,6 @@ def _send_browser(sub: PushSubscription, title: str, message: str, severity: str
 
 def _send_one(sub: PushSubscription, title: str, message: str, severity: str, url: str | None, alert_id: str | None = None) -> bool:
     provider = sub.provider.value if hasattr(sub.provider, "value") else str(sub.provider)
-    if provider == "pushover":
-        return _send_pushover(sub, title, message, severity, url)
     if provider == "browser":
         return _send_browser(sub, title, message, severity, url)
     return _send_ntfy(sub, title, message, severity, url, alert_id=alert_id)

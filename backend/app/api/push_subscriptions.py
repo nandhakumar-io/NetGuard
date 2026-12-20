@@ -78,30 +78,40 @@ def _sub_to_read(sub: PushSubscription) -> PushSubscriptionRead:
 def get_vapid_public_key():
     """The public half of the server's VAPID keypair, handed to the
     frontend so it can call pushManager.subscribe({applicationServerKey}).
-    `configured: false` when no keypair is set (see settings.VAPID_*) --
-    the Push Notifications page uses this to hide the Browser option
-    entirely rather than let someone subscribe to a feature that can't
-    actually deliver anything server-side.
+    `configured: false` when no keypair is set (see settings.VAPID_*).
+    Also returns `ntfy_public_url` when a self-hosted ntfy server is
+    configured so the UI can show the right topic URL hint.
     """
     return VapidPublicKeyResponse(
         configured=bool(settings.VAPID_PUBLIC_KEY),
         public_key=settings.VAPID_PUBLIC_KEY,
+        ntfy_public_url=settings.NTFY_PUBLIC_URL,
     )
+
+
+def _is_configured_ntfy_url(target: str) -> bool:
+    """Allow topics targeting the deployment's own self-hosted ntfy server
+    (NTFY_PUBLIC_URL or NTFY_INTERNAL_URL) without weakening SSRF protection
+    for arbitrary user-supplied URLs.
+    """
+    for base in (settings.NTFY_PUBLIC_URL, settings.NTFY_INTERNAL_URL):
+        if not base:
+            continue
+        origin = base.rstrip("/")
+        if target == origin or target.startswith(origin + "/"):
+            return True
+    return False
 
 
 def _validate_target_if_url(provider: PushProvider, target: str) -> None:
     """ntfy's `target` is a URL the backend later httpx.posts to directly
-    (see push_service._send_ntfy) -- unlike webhooks.py, this endpoint has
-    no role restriction (any authenticated user manages their own push
-    subscriptions), so without this check any logged-in user could point
-    `target` at http://169.254.169.254/... or an internal-only service
-    and use POST /push-subscriptions/{id}/test (or any real alert) to
-    make the backend request it on their behalf. Pushover's `target` is
-    just an opaque user key, not a URL NetGuard connects to (the fixed
-    https://api.pushover.net endpoint is used instead -- see
-    push_service._send_pushover), so it's exempt from this check.
+    (see push_service._send_ntfy) -- without this check any logged-in user
+    could point `target` at http://169.254.169.254/... or an internal-only
+    service. Topics on the configured self-hosted ntfy server are allowed.
     """
     if provider == PushProvider.NTFY:
+        if _is_configured_ntfy_url(target):
+            return
         _validate_outbound_url(target, label="Push target")
 
 
@@ -118,14 +128,14 @@ def test_target(
     been saved yet -- lets the Add Device dialog offer a "Send test"
     button before the subscription exists at all, instead of forcing a
     save-then-test-then-maybe-delete-and-redo round trip if the topic
-    URL/user key turns out to be wrong. Never persists anything; builds
-    a transient (un-added-to-session) PushSubscription just to reuse
+    URL turns out to be wrong. Never persists anything; builds a
+    transient (un-added-to-session) PushSubscription just to reuse
     push_service's existing send path.
     """
     try:
         provider = PushProvider(payload.provider)
     except ValueError:
-        raise HTTPException(status_code=400, detail="provider must be 'ntfy', 'pushover', or 'browser'")
+        raise HTTPException(status_code=400, detail="provider must be 'ntfy' or 'browser'")
     if provider == PushProvider.BROWSER:
         raise HTTPException(status_code=400, detail="Browser push can only be tested after subscribing in-browser")
     if not payload.target:
@@ -138,7 +148,7 @@ def test_target(
     sent = push_service.send_test_push(transient)
     return PushTestResult(
         sent=sent,
-        message="Test push sent — check your device." if sent else "Failed to send. Check the target/token and try again.",
+        message="Test push sent — check your device." if sent else "Failed to send. Check the target URL and try again.",
     )
 
 
@@ -160,7 +170,7 @@ def create_subscription(
     try:
         provider = PushProvider(payload.provider)
     except ValueError:
-        raise HTTPException(status_code=400, detail="provider must be 'ntfy', 'pushover', or 'browser'")
+        raise HTTPException(status_code=400, detail="provider must be 'ntfy' or 'browser'")
 
     if provider == PushProvider.BROWSER:
         # Built server-side from the browser's own PushSubscription

@@ -37,14 +37,14 @@ interface GroupBlock {
 
 const statusColor: Record<string, string> = {
   online: "bg-emerald-500",
-  offline: "bg-slate-400",
+  offline: "bg-red-500",
   degraded: "bg-amber-500",
   unknown: "bg-slate-300 dark:bg-slate-600",
 };
 
 const statusRing: Record<string, string> = {
   online: "ring-emerald-500/30",
-  offline: "ring-slate-400/30",
+  offline: "ring-red-500/30",
   degraded: "ring-amber-500/30",
   unknown: "ring-slate-400/20",
 };
@@ -63,13 +63,16 @@ function HealthBar({ devices }: { devices: GroupDevice[] }) {
   if (total === 0) return null;
   const pct = (n: number) => `${((n / total) * 100).toFixed(1)}%`;
   return (
-    <div className="flex items-center gap-2">
-      <div className="flex h-1.5 w-20 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700">
+    <div
+      className="flex items-center gap-2"
+      title={`${c.online} online · ${c.degraded} degraded · ${c.offline} offline · ${c.unknown} unknown`}
+    >
+      <div className="flex h-2 w-20 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700">
         <div className="bg-emerald-500" style={{ width: pct(c.online) }} />
         <div className="bg-amber-500" style={{ width: pct(c.degraded) }} />
-        <div className="bg-slate-400" style={{ width: pct(c.offline) }} />
+        <div className="bg-red-500" style={{ width: pct(c.offline) }} />
       </div>
-      <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">{c.online}/{total}</span>
+      <span className="text-[10px] font-bold tabular-nums text-emerald-600 dark:text-emerald-400">{c.online}/{total}</span>
     </div>
   );
 }
@@ -200,7 +203,7 @@ function RackCard({
                   <span className="text-[9px] font-mono text-slate-400 w-5 text-right shrink-0">U{d.rack_position}</span>
                 )}
                 <span className={`w-2 h-2 rounded-full ring-2 shrink-0 ${statusColor[d.status] || statusColor.unknown} ${statusRing[d.status] || statusRing.unknown}`} />
-                <Link to={`/devices?q=${encodeURIComponent(d.hostname)}`}
+                <Link to={`/devices/${d.id}`}
                   className="text-xs font-semibold text-slate-800 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate flex-1">
                   {d.hostname}
                 </Link>

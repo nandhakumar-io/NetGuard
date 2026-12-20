@@ -2167,7 +2167,7 @@ export default function AlertCenter() {
             <div>
               <h3 className="text-sm font-bold text-navy dark:text-white">Push Notifications</h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Alerts are pushed to every enabled device below via ntfy, Pushover, or browser Web Push --
+                Alerts are pushed to every enabled device below via ntfy or browser Web Push --
                 critical alerts always go out; devices opt in individually to warning/info as well.
               </p>
             </div>

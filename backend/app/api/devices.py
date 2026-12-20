@@ -1548,6 +1548,7 @@ def get_device_mac_table(
             "if_index": r.if_index,
             "interface_name": r.interface_name,
             "is_trunk": r.is_trunk,
+            "port_mode": "trunk" if r.is_trunk else "access",
             "last_seen_at": r.last_seen_at,
         }
         for r in rows

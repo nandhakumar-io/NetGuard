@@ -500,6 +500,12 @@ def run_trace(
     hop_source = "mtr"
     device_by_ip = {d.ip_address: d for d in db.query(Device).all()}
 
+    if raw_hops is None:
+        tr_hops = _run_traceroute(target_ip)
+        if tr_hops is not None:
+            raw_hops = tr_hops
+            hop_source = "traceroute"
+
     if raw_hops is None and source_device is not None:
         l3_hops = _l3_routing_trace(db, source_device, target_ip, device_by_ip)
         if l3_hops is not None:
@@ -507,8 +513,7 @@ def run_trace(
             hop_source = "l3_routing"
 
     if raw_hops is None:
-        # mtr & L3 routing table unavailable -- skip plain traceroute
-        # and jump straight to the topology-graph method.
+        # mtr, traceroute & L3 routing table unavailable -- fall back to topology graph
         hop_source = "topology"
         if source_device is None:
             # No managed source device to anchor the graph walk from and

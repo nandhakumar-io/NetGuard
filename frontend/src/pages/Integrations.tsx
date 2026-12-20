@@ -1669,7 +1669,7 @@ function DigestsSection({ canManage }: { canManage: boolean }) {
   );
 }
 
-type Provider = "ntfy" | "pushover" | "browser";
+type Provider = "ntfy" | "browser";
 
 interface FormState {
   label: string;
@@ -1689,14 +1689,12 @@ const EMPTY_FORM: FormState = {
 
 function targetPlaceholder(provider: Provider): string {
   if (provider === "browser") return "Browser WebPush (Not Editable)";
-  return provider === "ntfy" ? "https://ntfy.sh/your-private-topic" : "Pushover user key";
+  return "http://localhost:8090/netguard-alerts";
 }
 
 function targetHint(provider: Provider): string {
   if (provider === "browser") return "Browser push token automatically populated by the browser.";
-  return provider === "ntfy"
-    ? "The full ntfy topic URL to publish to. Must be a public host -- internal/private addresses are rejected."
-    : "Your Pushover user key, from your Pushover dashboard (not a URL).";
+  return "The full ntfy topic URL (self-hosted ntfy server or https://ntfy.sh/your-topic).";
 }
 
 function formatRelative(iso: string | null): string {
@@ -1882,7 +1880,7 @@ function PushNotificationsPanel() {
         <div>
           <h1 className="text-xl font-semibold text-navy dark:text-white">Push Notifications</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Get critical alerts and escalations pushed straight to your phone via ntfy or Pushover.
+            Get critical alerts and escalations pushed straight to your phone or browser via ntfy or Web Push.
           </p>
         </div>
         <button
@@ -1939,7 +1937,7 @@ function PushNotificationsPanel() {
                     )}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                    {sub.provider === "ntfy" ? sub.target : "•••• (Pushover key hidden)"}
+                    {sub.provider === "ntfy" ? sub.target : "Browser Web Push"}
                   </div>
                   <div className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">
                     {sub.include_non_critical ? "All alerts" : "Critical only"} · Last push: {formatRelative(sub.last_pushed_at)}
@@ -2019,7 +2017,7 @@ function PushNotificationsPanel() {
               <div>
                 <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Provider</label>
                 <div className="flex gap-2">
-                  {(["ntfy", "pushover"] as Provider[]).map((p) => (
+                  {(["ntfy"] as Provider[]).map((p) => (
                     <button
                       key={p}
                       type="button"
@@ -2030,7 +2028,7 @@ function PushNotificationsPanel() {
                           : "border-slate-200 dark:border-noc-borderlit text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5"
                       }`}
                     >
-                      {p === "ntfy" ? "ntfy" : "Pushover"}
+                      ntfy
                     </button>
                   ))}
                 </div>
@@ -2038,7 +2036,7 @@ function PushNotificationsPanel() {
 
               <div>
                 <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                  {form.provider === "ntfy" ? "Topic URL" : "User key"}
+                  Topic URL
                 </label>
                 <input
                   type="text"
@@ -2091,7 +2089,7 @@ function PushNotificationsPanel() {
                     ))}
                   </div>
                   <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
-                    Adds up to 3 tap targets under the notification (ntfy's native action buttons) that open NetGuard straight to that action — not yet supported on Pushover or browser push.
+                    Adds up to 3 tap targets under the notification (ntfy's native action buttons) that open NetGuard straight to that action — not yet supported on browser push.
                   </p>
                 </div>
               )}

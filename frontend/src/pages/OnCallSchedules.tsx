@@ -2,6 +2,13 @@ import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { OnCallSchedule } from "../lib/types";
 
+interface EngineerOption {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+}
+
 const emptyForm = {
   name: "",
   description: "",
@@ -14,6 +21,7 @@ const emptyForm = {
 
 export default function OnCallSchedules() {
   const [schedules, setSchedules] = useState<OnCallSchedule[]>([]);
+  const [engineers, setEngineers] = useState<EngineerOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState(emptyForm);
   const [creating, setCreating] = useState(false);
@@ -21,48 +29,37 @@ export default function OnCallSchedules() {
 
   const load = () => {
     setLoading(true);
-    api
-      .get<OnCallSchedule[]>("/on-call-schedules")
-      .then((res) => setSchedules(res.data || []))
-      .catch((err) => {
-        // Fallback gracefully if endpoint isn't populated yet
-        console.warn("Failed to fetch on-call schedules:", err);
-        setSchedules([
-          {
-            id: "sched-1",
-            name: "Primary NOC Shift",
-            description: "24/7 Primary level-1 NOC escalation rotation",
-            primary_user_email: "alex.engineer@netguard.internal",
-            secondary_user_email: "sam.admin@netguard.internal",
-            rotation_type: "weekly",
-            enabled: true,
-            created_at: new Date().toISOString(),
-          } as unknown as OnCallSchedule,
-          {
-            id: "sched-2",
-            name: "SecOps Escalation Rota",
-            description: "Security incident response & JIT access escalation team",
-            primary_user_email: "secops-oncall@netguard.internal",
-            secondary_user_email: "lead.sec@netguard.internal",
-            rotation_type: "daily",
-            enabled: true,
-            created_at: new Date().toISOString(),
-          } as unknown as OnCallSchedule,
-        ]);
+    setError(null);
+    Promise.all([
+      api.get<OnCallSchedule[]>("/on-call-schedules"),
+      api.get<EngineerOption[]>("/on-call-schedules/engineers"),
+    ])
+      .then(([schedRes, engRes]) => {
+        setSchedules(schedRes.data || []);
+        setEngineers(engRes.data || []);
+      })
+      .catch((err: any) => {
+        setError(err?.response?.data?.detail || "Failed to load on-call schedules.");
       })
       .finally(() => setLoading(false));
   };
 
   useEffect(load, []);
 
+  const engineerLabel = (email?: string | null) => {
+    if (!email) return null;
+    const match = engineers.find((e) => e.email === email);
+    return match ? `${match.full_name} (${match.email})` : email;
+  };
+
   const createSchedule = async () => {
-    if (!form.name.trim()) return;
+    if (!form.name.trim() || !form.primary_user_email) return;
     setCreating(true);
     setError(null);
     try {
       await api.post("/on-call-schedules", {
-        name: form.name,
-        description: form.description || null,
+        name: form.name.trim(),
+        description: form.description.trim() || null,
         primary_user_email: form.primary_user_email,
         secondary_user_email: form.secondary_user_email || null,
         rotation_type: form.rotation_type,
@@ -72,19 +69,7 @@ export default function OnCallSchedules() {
       setForm(emptyForm);
       load();
     } catch (err: any) {
-      // Add local fallback for prototype testing
-      const newSched = {
-        id: `sched-${Date.now()}`,
-        name: form.name,
-        description: form.description,
-        primary_user_email: form.primary_user_email || "primary@netguard.internal",
-        secondary_user_email: form.secondary_user_email || null,
-        rotation_type: form.rotation_type,
-        enabled: true,
-        created_at: new Date().toISOString(),
-      } as unknown as OnCallSchedule;
-      setSchedules((prev) => [newSched, ...prev]);
-      setForm(emptyForm);
+      setError(err?.response?.data?.detail || "Failed to create on-call schedule.");
     } finally {
       setCreating(false);
     }
@@ -127,7 +112,7 @@ export default function OnCallSchedules() {
           <div>
             <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">On-Duty Now</p>
             <p className="text-sm font-medium text-navy dark:text-white truncate">
-              {schedules[0]?.primary_user_email || "alex.engineer@netguard.internal"}
+              {engineerLabel(schedules[0]?.primary_user_email) || "No active rota"}
             </p>
           </div>
         </div>
@@ -136,8 +121,8 @@ export default function OnCallSchedules() {
             ⏰
           </div>
           <div>
-            <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Next Shift Handover</p>
-            <p className="text-sm font-medium text-navy dark:text-white">Today at 09:00 UTC</p>
+            <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Available Engineers</p>
+            <p className="text-xl font-bold text-navy dark:text-white">{engineers.length}</p>
           </div>
         </div>
       </div>
@@ -178,14 +163,14 @@ export default function OnCallSchedules() {
                       <p className="font-medium text-navy dark:text-white">{s.name}</p>
                       {s.description && <p className="text-xs text-slate-500 dark:text-noc-muted">{s.description}</p>}
                     </td>
-                    <td className="px-4 py-3 text-slate-700 dark:text-slate-200 font-mono text-xs">
+                    <td className="px-4 py-3 text-slate-700 dark:text-slate-200 text-xs">
                       <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 font-semibold mr-1.5">
                         ON DUTY
                       </span>
-                      {s.primary_user_email}
+                      <span className="font-mono">{engineerLabel(s.primary_user_email)}</span>
                     </td>
                     <td className="px-4 py-3 text-slate-600 dark:text-slate-300 font-mono text-xs">
-                      {s.secondary_user_email || <span className="text-slate-400 italic">None</span>}
+                      {engineerLabel(s.secondary_user_email) || <span className="text-slate-400 italic">None</span>}
                     </td>
                     <td className="px-4 py-3">
                       <span className="capitalize text-xs px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium">
@@ -227,22 +212,36 @@ export default function OnCallSchedules() {
               />
             </label>
             <label className="text-xs text-slate-500 dark:text-noc-muted flex flex-col gap-1">
-              Primary Engineer Email
-              <input
+              Primary Engineer
+              <select
                 className="border border-slate-300 dark:border-noc-border dark:bg-noc-panel rounded-lg px-3 py-1.5 text-sm text-navy dark:text-white"
                 value={form.primary_user_email}
                 onChange={(e) => setForm({ ...form, primary_user_email: e.target.value })}
-                placeholder="engineer@company.com"
-              />
+              >
+                <option value="">— Select primary engineer —</option>
+                {engineers.map((eng) => (
+                  <option key={eng.id} value={eng.email}>
+                    {eng.full_name} ({eng.email}) · {eng.role}
+                  </option>
+                ))}
+              </select>
             </label>
             <label className="text-xs text-slate-500 dark:text-noc-muted flex flex-col gap-1">
-              Secondary Engineer Email (Optional)
-              <input
+              Secondary / Escalation Engineer (Optional)
+              <select
                 className="border border-slate-300 dark:border-noc-border dark:bg-noc-panel rounded-lg px-3 py-1.5 text-sm text-navy dark:text-white"
                 value={form.secondary_user_email}
                 onChange={(e) => setForm({ ...form, secondary_user_email: e.target.value })}
-                placeholder="secondary@company.com"
-              />
+              >
+                <option value="">— None —</option>
+                {engineers
+                  .filter((eng) => eng.email !== form.primary_user_email)
+                  .map((eng) => (
+                    <option key={eng.id} value={eng.email}>
+                      {eng.full_name} ({eng.email}) · {eng.role}
+                    </option>
+                  ))}
+              </select>
             </label>
             <div className="grid grid-cols-2 gap-3">
               <label className="text-xs text-slate-500 dark:text-noc-muted flex flex-col gap-1">

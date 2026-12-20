@@ -110,32 +110,166 @@ class RagSource:
         }
 
 
+_LOCAL_LLM_CONFIG_PATH = "data/backups/.local_llm_config.json"
+
+
+def _default_local_llm_config() -> dict[str, Any]:
+    return {
+        "provider": "ollama" if (settings.RAG_LLM_PROVIDER or "").strip().lower() == "ollama" else "none",
+        "base_url": settings.OLLAMA_BASE_URL or "http://host.docker.internal:11434",
+        "model": settings.OLLAMA_MODEL or "",
+        "num_ctx": int(settings.OLLAMA_NUM_CTX or 8192),
+        "timeout_seconds": float(settings.OLLAMA_TIMEOUT_SECONDS or 60.0),
+    }
+
+
+def get_local_llm_config() -> dict[str, Any]:
+    import json
+    from pathlib import Path
+
+    cfg = _default_local_llm_config()
+    path = Path(_LOCAL_LLM_CONFIG_PATH)
+    if path.exists():
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                cfg["provider"] = str(saved.get("provider") or cfg["provider"]).strip().lower()
+                cfg["base_url"] = str(saved.get("base_url") or cfg["base_url"]).strip()
+                cfg["model"] = str(saved.get("model") if saved.get("model") is not None else cfg["model"]).strip()
+                cfg["num_ctx"] = int(saved.get("num_ctx") or cfg["num_ctx"])
+                cfg["timeout_seconds"] = float(saved.get("timeout_seconds") or cfg["timeout_seconds"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to read %s: %s", _LOCAL_LLM_CONFIG_PATH, exc)
+    return cfg
+
+
+def _validate_llm_base_url(base_url: str) -> str:
+    import ipaddress
+    from urllib.parse import urlparse
+
+    url_base = (base_url or "").strip().rstrip("/")
+    if not url_base:
+        raise ValueError("Base URL is required.")
+    parsed = urlparse(url_base)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Base URL must be a valid http:// or https:// URL.")
+    host = parsed.hostname.lower()
+    if host in ("metadata.google.internal", "metadata"):
+        raise ValueError("Metadata endpoint URLs are not allowed.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError("Link-local, multicast, or unspecified IP addresses are not allowed.")
+    except ValueError as exc:
+        if "not allowed" in str(exc):
+            raise
+    return url_base
+
+
+def save_local_llm_config(
+    *,
+    provider: str,
+    base_url: str,
+    model: str,
+    num_ctx: int = 8192,
+    timeout_seconds: float = 60.0,
+) -> dict[str, Any]:
+    import json
+    import os
+    import tempfile
+    from pathlib import Path
+
+    clean_provider = (provider or "none").strip().lower()
+    if clean_provider not in ("ollama", "local_openai", "none"):
+        raise ValueError("provider must be 'ollama', 'local_openai', or 'none'")
+
+    clean_url = (base_url or "").strip().rstrip("/")
+    if clean_provider != "none":
+        clean_url = _validate_llm_base_url(clean_url)
+
+    cfg = {
+        "provider": clean_provider,
+        "base_url": clean_url,
+        "model": (model or "").strip(),
+        "num_ctx": max(1024, min(int(num_ctx or 8192), 131072)),
+        "timeout_seconds": max(5.0, min(float(timeout_seconds or 60.0), 300.0)),
+    }
+    path = Path(_LOCAL_LLM_CONFIG_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".llm_", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(cfg, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return cfg
+
+
+def test_local_llm_connection(*, provider: str, base_url: str) -> dict[str, Any]:
+    """Ping a local LLM server (Ollama or OpenAI-compatible like LM Studio/vLLM)
+    with no API key required, and return the list of available models."""
+    import time
+
+    clean_provider = (provider or "ollama").strip().lower()
+    try:
+        url_base = _validate_llm_base_url(base_url)
+    except ValueError as exc:
+        return {"ok": False, "models": [], "error": str(exc), "latency_ms": None}
+
+    t0 = time.monotonic()
+    try:
+        if clean_provider == "ollama":
+            resp = httpx.get(f"{url_base}/api/tags", timeout=8.0)
+            resp.raise_for_status()
+            data = resp.json()
+            models = [m.get("name") for m in (data.get("models") or []) if m.get("name")]
+        else:
+            # OpenAI-compatible local server (LM Studio, vLLM, llama.cpp, LocalAI)
+            endpoint = f"{url_base}/models" if url_base.endswith("/v1") else f"{url_base}/v1/models"
+            resp = httpx.get(endpoint, timeout=8.0)
+            resp.raise_for_status()
+            data = resp.json()
+            models = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
+        latency_ms = round((time.monotonic() - t0) * 1000)
+        return {"ok": True, "models": models, "error": None, "latency_ms": latency_ms}
+    except Exception as exc:  # noqa: BLE001
+        latency_ms = round((time.monotonic() - t0) * 1000)
+        return {"ok": False, "models": [], "error": str(exc), "latency_ms": latency_ms}
+
+
 def _active_provider() -> tuple[str, str | None, bool]:
-    provider = (settings.RAG_LLM_PROVIDER or settings.RISK_ENGINE_LLM_PROVIDER or "none").strip().lower()
-    if provider == "anthropic":
-        return "anthropic", settings.ANTHROPIC_MODEL, bool(settings.ANTHROPIC_API_KEY)
+    cfg = get_local_llm_config()
+    provider = cfg["provider"]
     if provider == "ollama":
-        return "ollama", settings.OLLAMA_MODEL, bool(settings.OLLAMA_BASE_URL)
-    if provider == "openai":
-        return "openai", settings.OPENAI_MODEL, bool(settings.OPENAI_API_KEY)
-    if provider == "bedrock":
-        return "bedrock", settings.AWS_BEDROCK_MODEL_ID, bool(settings.AWS_BEDROCK_MODEL_ID)
+        return "ollama", cfg["model"] or None, bool(cfg["base_url"] and cfg["model"])
+    if provider == "local_openai":
+        return "local_openai", cfg["model"] or None, bool(cfg["base_url"] and cfg["model"])
     return "none", None, False
 
 
 def get_rag_status() -> dict[str, Any]:
+    cfg = get_local_llm_config()
     provider, model, ready = _active_provider()
     note = None
     if not ready:
         note = (
-            "No LLM API key or Ollama endpoint is active — running in grounded Retrieval Mode "
-            "(live DB/config/alert/topology answers without external LLM calls)."
+            "Running in grounded Retrieval Mode (no external API keys required). "
+            "Click 'Local LLM' above to attach Ollama, LM Studio, or vLLM for AI-assisted troubleshooting."
         )
     return {
         "enabled": bool(settings.RAG_CHAT_ENABLED),
         "llm_ready": ready,
         "provider": provider,
         "model": model,
+        "base_url": cfg["base_url"],
         "note": note,
         "supported_sources": [
             "device",
@@ -579,55 +713,39 @@ def _build_llm_messages(
 
 
 def _call_llm_chat(system_prompt: str, messages: list[dict[str, str]]) -> str:
+    cfg = get_local_llm_config()
     provider, model, ready = _active_provider()
     if not ready or not model:
-        raise RuntimeError("No LLM provider configured")
+        raise RuntimeError("No local LLM server configured")
 
-    if provider == "anthropic":
-        import anthropic
-
-        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY, timeout=settings.ANTHROPIC_TIMEOUT_SECONDS)
-        resp = client.messages.create(
-            model=model,
-            max_tokens=1024,
-            system=system_prompt,
-            messages=messages,
-        )
-        return "".join(getattr(b, "text", "") for b in resp.content).strip()
+    base_url = cfg["base_url"].rstrip("/")
+    timeout = float(cfg.get("timeout_seconds") or 60.0)
 
     if provider == "ollama":
-        url = settings.OLLAMA_BASE_URL.rstrip("/") + "/api/chat"
+        url = f"{base_url}/api/chat"
         payload = {
             "model": model,
             "stream": False,
-            "options": {"num_ctx": settings.OLLAMA_NUM_CTX},
+            "options": {"num_ctx": int(cfg.get("num_ctx") or 8192)},
             "messages": [{"role": "system", "content": system_prompt}, *messages],
         }
-        resp = httpx.post(url, json=payload, timeout=settings.OLLAMA_TIMEOUT_SECONDS)
+        resp = httpx.post(url, json=payload, timeout=timeout)
         resp.raise_for_status()
         return (resp.json().get("message", {}).get("content") or "").strip()
 
-    if provider == "openai":
-        url = settings.OPENAI_BASE_URL.rstrip("/") + "/chat/completions"
-        headers = {"Authorization": f"Bearer {settings.OPENAI_API_KEY}"}
+    if provider == "local_openai":
+        endpoint = f"{base_url}/chat/completions" if base_url.endswith("/v1") else f"{base_url}/v1/chat/completions"
         payload = {
             "model": model,
             "temperature": 0.2,
             "messages": [{"role": "system", "content": system_prompt}, *messages],
         }
-        resp = httpx.post(url, json=payload, headers=headers, timeout=settings.OPENAI_TIMEOUT_SECONDS)
+        resp = httpx.post(endpoint, json=payload, timeout=timeout)
         resp.raise_for_status()
         choices = resp.json().get("choices") or []
         return (choices[0].get("message", {}).get("content") or "").strip() if choices else ""
 
-    if provider == "bedrock":
-        from app.services import aws_service
-
-        joined = system_prompt + "\n\n" + "\n\n".join(f"{m['role'].upper()}: {m['content']}" for m in messages)
-        data = aws_service.invoke_bedrock_json(joined)
-        return str(data.get("answer") or data)
-
-    raise RuntimeError(f"Unsupported RAG provider '{provider}'")
+    raise RuntimeError(f"Unsupported local LLM provider '{provider}'")
 
 
 def _build_retrieval_fallback(fleet_summary: dict[str, Any], sources: list[RagSource], note: str | None) -> str:
@@ -677,11 +795,11 @@ def answer_infra_question(
             llm_used = bool(answer)
         except Exception as exc:  # noqa: BLE001
             logger.warning("RAG LLM synthesis failed (%s): %s", provider, exc)
-            llm_error = f"{provider} synthesis failed ({exc}); showing grounded retrieval results."
+            llm_error = f"Local LLM ({provider}) failed ({exc}); showing grounded retrieval results."
 
     if not llm_used:
         fallback_note = llm_error or (
-            "Showing grounded Retrieval Mode results (configure ANTHROPIC_API_KEY, OPENAI_API_KEY, or OLLAMA_BASE_URL for conversational AI synthesis)."
+            "Showing grounded Retrieval Mode results. Click 'Local LLM' in the header to attach Ollama, LM Studio, or vLLM (no API key needed)."
         )
         answer = _build_retrieval_fallback(fleet_summary, sources, fallback_note)
 

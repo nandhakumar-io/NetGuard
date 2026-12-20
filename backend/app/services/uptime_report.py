@@ -277,91 +277,101 @@ def render_csv(report: UptimeIncidentReport) -> bytes:
 
 
 def render_pdf(report: UptimeIncidentReport) -> bytes:
-    # Imported lazily -- see compliance_report.render_pdf for why.
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import landscape, letter
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.lib.units import inch
-    from reportlab.platypus import (
-        Paragraph,
-        SimpleDocTemplate,
-        Spacer,
-        Table,
-        TableStyle,
-    )
+    from xml.sax.saxutils import escape
 
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buf, pagesize=landscape(letter),
-        leftMargin=0.5 * inch, rightMargin=0.5 * inch, topMargin=0.5 * inch, bottomMargin=0.5 * inch,
-    )
-    styles = getSampleStyleSheet()
+    from reportlab.lib.units import inch
+    from reportlab.platypus import Paragraph, Spacer
+
+    from app.services import pdf_style
+
+    styles = pdf_style.build_styles()
     fleet_pct = report.fleet_availability_pct
-    story = [
-        Paragraph(f"NetGuard Uptime &amp; Incident Report &mdash; {report.scope_label}", styles["Title"]),
-        Paragraph(
-            f"Generated {report.generated_at.strftime('%Y-%m-%d %H:%M UTC')} &mdash; "
-            f"window: last {report.window_days} day(s)",
-            styles["Normal"],
+    avail_color = (
+        pdf_style.GREEN if (fleet_pct is not None and fleet_pct >= 99.5)
+        else pdf_style.AMBER if (fleet_pct is not None and fleet_pct >= 95.0)
+        else pdf_style.RED if fleet_pct is not None
+        else pdf_style.SLATE_600
+    )
+    inc_color = pdf_style.RED if report.open_incident_count > 0 else pdf_style.GREEN
+    outage_color = pdf_style.AMBER if report.total_outages > 0 else pdf_style.GREEN
+
+    story: list = [
+        pdf_style.make_banner(
+            styles,
+            kicker="NetGuard Network Operations Console",
+            title="Uptime & Incident Report",
+            subtitle=f"Scope: {report.scope_label}  ·  Window: last {report.window_days} day(s)",
+            right_label=report.generated_at.strftime("%Y-%m-%d %H:%M UTC"),
         ),
-        Paragraph(
-            f"Fleet availability: <b>{_nines(fleet_pct) if fleet_pct is not None else 'n/a'}</b> &nbsp;|&nbsp; "
-            f"Total downtime: <b>{report.total_downtime_hours} hrs</b> &nbsp;|&nbsp; "
-            f"Total outages: <b>{report.total_outages}</b> &nbsp;|&nbsp; "
-            f"Open incidents: <b>{report.open_incident_count}</b> &nbsp;|&nbsp; "
-            f"MTTR: <b>{report.mttr_hours if report.mttr_hours is not None else 'n/a'} hrs</b>",
-            styles["Normal"],
+        Spacer(1, 0.16 * inch),
+        pdf_style.make_kpi_row(
+            styles,
+            [
+                ("Fleet Availability", _nines(fleet_pct) if fleet_pct is not None else "N/A", f"{len(report.device_rows)} tracked device(s)", avail_color),
+                ("Total Downtime", f"{report.total_downtime_hours}h", f"Across {report.total_outages} outage(s)", outage_color),
+                ("Open Incidents", str(report.open_incident_count), f"{len(report.incident_rows)} total in window", inc_color),
+                ("MTTR", f"{report.mttr_hours}h" if report.mttr_hours is not None else "N/A", "Mean time to resolve", pdf_style.BRAND_BLUE),
+            ],
         ),
-        Spacer(1, 0.2 * inch),
-        Paragraph("Device Availability", styles["Heading2"]),
+        Spacer(1, 0.18 * inch),
     ]
 
-    uptime_header = ["Hostname", "Site", "Availability", "Downtime (hrs)", "Outages"]
-    uptime_data = [uptime_header]
-    for row in report.device_rows:
-        uptime_data.append([row.hostname, row.site or "-", f"{row.availability_pct}%", str(row.downtime_hours), str(row.outage_count)])
-    uptime_table = Table(uptime_data, repeatRows=1)
-    uptime_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-    ]))
-    for i, row in enumerate(report.device_rows, start=1):
-        if row.availability_pct < 99.0:
-            uptime_table.setStyle(TableStyle([("TEXTCOLOR", (2, i), (2, i), colors.HexColor("#b91c1c"))]))
-    story.append(uptime_table)
+    chart_devices = sorted(report.device_rows, key=lambda r: (r.availability_pct, r.hostname))[:18]
+    if chart_devices:
+        story.append(
+            pdf_style.make_bar_chart(
+                "Device Availability % (Lowest First)",
+                [r.hostname for r in chart_devices],
+                [float(r.availability_pct) for r in chart_devices],
+                y_max=100.0,
+                bar_color=pdf_style.GREEN,
+                height=140,
+            )
+        )
+        story.append(Spacer(1, 0.14 * inch))
 
-    story.append(Spacer(1, 0.3 * inch))
-    story.append(Paragraph("Incidents", styles["Heading2"]))
-    incident_header = ["Title", "Severity", "Status", "Detected", "Resolved", "Duration (hrs)"]
-    incident_data = [incident_header]
-    for row in report.incident_rows:
-        incident_data.append([
-            row.title, row.severity.upper(), row.status.upper(),
-            row.detected_at.strftime("%Y-%m-%d %H:%M") if row.detected_at else "-",
-            row.resolved_at.strftime("%Y-%m-%d %H:%M") if row.resolved_at else "-",
-            str(row.duration_hours) if row.duration_hours is not None else "open",
+    cw = pdf_style.CONTENT_WIDTH
+    story.append(Paragraph("Device Availability Breakdown", styles["section"]))
+    u_headers = ["Hostname", "Site", "Availability", "Downtime (hrs)", "Outages"]
+    u_widths = [cw * 0.34, cw * 0.24, cw * 0.15, cw * 0.14, cw * 0.13]
+    u_rows: list[list] = []
+    for r in report.device_rows:
+        acol = "#059669" if r.availability_pct >= 99.5 else "#d97706" if r.availability_pct >= 95.0 else "#dc2626"
+        u_rows.append([
+            Paragraph(escape(r.hostname), styles["cell_bold"]),
+            r.site or "—",
+            Paragraph(f'<font color="{acol}"><b>{r.availability_pct:.3f}%</b></font>', styles["cell"]),
+            f"{r.downtime_hours:.2f}",
+            str(r.outage_count),
         ])
-    if len(incident_data) == 1:
-        incident_data.append(["No incidents in this window", "", "", "", "", ""])
-    incident_table = Table(incident_data, repeatRows=1)
-    incident_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-    ]))
-    story.append(incident_table)
+    if not u_rows:
+        u_rows.append([Paragraph("No availability history recorded in this window.", styles["center_muted"])] + [""] * (len(u_headers) - 1))
+    story.append(pdf_style.build_styled_table(styles, u_headers, u_rows, col_widths=u_widths))
 
-    doc.build(story)
-    return buf.getvalue()
+    story.append(Spacer(1, 0.22 * inch))
+    story.append(Paragraph(f"Incidents ({len(report.incident_rows)})", styles["section"]))
+    i_headers = ["Title", "Severity", "Status", "Detected (UTC)", "Resolved (UTC)", "Duration (hrs)"]
+    i_widths = [cw * 0.34, cw * 0.11, cw * 0.13, cw * 0.15, cw * 0.15, cw * 0.12]
+    i_rows: list[list] = []
+    for r in report.incident_rows:
+        sc = "#dc2626" if r.severity.lower() == "critical" else "#d97706" if r.severity.lower() in ("major", "warning", "high") else "#475569"
+        i_rows.append([
+            Paragraph(escape(r.title), styles["cell_bold"]),
+            Paragraph(f'<font color="{sc}"><b>{escape(r.severity.upper())}</b></font>', styles["cell"]),
+            r.status.replace("_", " ").upper(),
+            r.detected_at.strftime("%Y-%m-%d %H:%M") if r.detected_at else "—",
+            r.resolved_at.strftime("%Y-%m-%d %H:%M") if r.resolved_at else "—",
+            f"{r.duration_hours:.2f}" if r.duration_hours is not None else "Open",
+        ])
+    if not i_rows:
+        i_rows.append([Paragraph("No incidents recorded during this window.", styles["center_muted"])] + [""] * (len(i_headers) - 1))
+    story.append(pdf_style.build_styled_table(styles, i_headers, i_rows, col_widths=i_widths))
+
+    return pdf_style.build_pdf_bytes(
+        story,
+        report_title=f"NetGuard Uptime & Incident Report — {report.scope_label}",
+        generated_at=report.generated_at,
+    )
 
 
 # ---------------------------------------------------------------------------

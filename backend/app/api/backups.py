@@ -10,14 +10,15 @@ access bar as credential rotation and device delete.
 """
 import json
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import get_tenant_scope, require_roles
+from app.core.deps import get_current_user, get_tenant_scope, require_roles
 from app.models.backup_destination import BackupDestination
 from app.models.backup_job import BackupJob
 from app.models.device import Device
@@ -100,6 +101,44 @@ def _serialize_destination(dest: BackupDestination) -> BackupDestinationRead:
         last_run_status=dest.last_run_status,
         last_error=dest.last_error,
     )
+
+
+class _BackupScheduleUpdate(BaseModel):
+    enabled: bool | None = None
+    frequency: Literal["daily", "weekly", "interval"] | None = None
+    hour_utc: int | None = Field(default=None, ge=0, le=23)
+    interval_hours: int | None = Field(default=None, ge=1, le=720)
+    include_database: bool | None = None
+    retention_days: int | None = Field(default=None, ge=1, le=365)
+
+
+@router.get("/schedule")
+def get_backup_schedule(_: User = Depends(_admin_only)):
+    from app.services import maintenance_schedule_service
+
+    return maintenance_schedule_service.get_schedule("backups")
+
+
+@router.put("/schedule")
+def update_backup_schedule(payload: _BackupScheduleUpdate, _: User = Depends(require_roles(UserRole.NETWORK_ADMIN))):
+    from app.services import maintenance_schedule_service
+
+    try:
+        return maintenance_schedule_service.update_schedule("backups", payload.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/schedule/run-now")
+def run_backup_schedule_now(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_admin_only),
+    tenant_id=Depends(get_tenant_scope),
+):
+    from app.services import maintenance_schedule_service
+
+    maintenance_schedule_service.mark_run("backups")
+    return backup_service.run_fleet_config_backup(db, current_user.email, tenant_id=tenant_id)
 
 
 @router.get("")

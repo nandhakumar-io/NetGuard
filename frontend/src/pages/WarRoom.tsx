@@ -278,12 +278,6 @@ export default function WarRoom() {
             </div>
             <div className="flex items-center gap-2">
               <Link
-                to="/choke-points"
-                className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-brandblue"
-              >
-                ⚡ Choke-Point Monitor
-              </Link>
-              <Link
                 to="/topology"
                 className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-brandblue"
               >

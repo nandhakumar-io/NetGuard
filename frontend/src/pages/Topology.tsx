@@ -347,29 +347,6 @@ export default function Topology() {
   // their own status/utilization color by default; alertOverlay is now
   // an explicit toggle for layering incidents on top of that.
   const [alertOverlay, setAlertOverlay] = useState(false);
-  const [chokeOverlay, setChokeOverlay] = useState(false);
-  const [chokeByNode, setChokeByNode] = useState<Record<string, { choke_score: number; severity: string; is_spof: boolean; bottleneck_tags: string[] }>>({});
-
-  useEffect(() => {
-    if (!chokeOverlay) return;
-    let cancelled = false;
-    api
-      .get<{ switches: Array<{ device_id: string; choke_score: number; severity: string; is_spof: boolean; bottleneck_tags: string[] }> }>("/choke-points", {
-        params: { only_constrained: true, limit: 500 },
-      })
-      .then((res) => {
-        if (cancelled) return;
-        const map: Record<string, { choke_score: number; severity: string; is_spof: boolean; bottleneck_tags: string[] }> = {};
-        for (const sw of res.data.switches || []) {
-          map[sw.device_id] = sw;
-        }
-        setChokeByNode(map);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [chokeOverlay]);
 
   // --- Path highlight: click two devices, trace the path between them ---
   // Reuses the existing /path-trace endpoint (same one that powers the
@@ -1049,13 +1026,6 @@ export default function Topology() {
           >
             What changed?
           </button>
-          <Link
-            to="/choke-points"
-            className="flex items-center gap-1.5 text-xs font-bold rounded-lg px-2.5 py-2 shadow-sm border bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-            title="View ranked campus bottleneck switches, SPOFs, and link choke tags"
-          >
-            ⚡ Choke-Points
-          </Link>
           <label className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm">
             <input type="checkbox" checked={showIpLabels} onChange={(e) => setShowIpLabels(e.target.checked)} />
             Show interface IPs
@@ -1097,13 +1067,6 @@ export default function Topology() {
           >
             <input type="checkbox" checked={alertOverlay} onChange={(e) => setAlertOverlay(e.target.checked)} />
             Alert overlay
-          </label>
-          <label
-            className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
-            title="Overlay live choke-point scores and exact bottleneck tags from /api/v1/choke-points onto constrained switches."
-          >
-            <input type="checkbox" checked={chokeOverlay} onChange={(e) => setChokeOverlay(e.target.checked)} />
-            Choke-points
           </label>
           <button
             onClick={togglePathMode}
@@ -1705,13 +1668,6 @@ export default function Topology() {
                     const isHoveredNeighbor = hoveredNeighborIds ? hoveredNeighborIds.has(node.id) : false;
                     const dimForHoverNode = hoveredNeighborIds ? !isHoveredNeighbor : false;
                     const isAlerting = alertOverlay && (node.active_alert_severity === "critical" || node.active_alert_severity === "warning");
-                    const chokeInfo = chokeOverlay ? chokeByNode[node.id] : undefined;
-                    const chokeColor =
-                      chokeInfo?.severity === "critical"
-                        ? "#dc2626"
-                        : chokeInfo?.severity === "high"
-                        ? "#ea580c"
-                        : "#d97706";
                     return (
                       <g
                         key={node.id}
@@ -1721,9 +1677,6 @@ export default function Topology() {
                         onMouseEnter={() => setHoveredId(node.id)}
                         onClick={() => (pathMode ? handlePathClick(node.id) : setSelection({ kind: "node", node }))}
                       >
-                        {chokeInfo && (
-                          <circle r={25} fill="none" stroke={chokeColor} strokeWidth={2.5} strokeDasharray="5 2" />
-                        )}
                         {pathMode && (pathSourceId === node.id || pathTargetId === node.id || pathDeviceIds.includes(node.id)) && (
                           <circle r={26} fill="none" stroke="#7c3aed" strokeWidth={2.5} strokeDasharray="4 3" />
                         )}
@@ -1790,22 +1743,6 @@ export default function Topology() {
                           stroke="white"
                           strokeWidth={1.5}
                         />
-                        {chokeInfo && (
-                          <g transform="translate(13, 12)">
-                            <circle r={8.5} fill={chokeColor} stroke="white" strokeWidth={1.5} />
-                            <text
-                              textAnchor="middle"
-                              dominantBaseline="central"
-                              fontSize={8}
-                              fontWeight={800}
-                              fill="white"
-                              className="pointer-events-none select-none"
-                            >
-                              {chokeInfo.choke_score}
-                            </text>
-                            <title>{`Choke score ${chokeInfo.choke_score}/100 (${chokeInfo.severity}): ${chokeInfo.bottleneck_tags.join(", ")}`}</title>
-                          </g>
-                        )}
                         {showErrorBadges && !!node.interface_error_rate && node.interface_error_rate > 0 && (
                           <g transform="translate(-12, -12)">
                             <circle

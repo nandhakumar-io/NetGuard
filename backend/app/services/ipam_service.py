@@ -430,33 +430,32 @@ def list_addresses(db: Session, subnet: Subnet) -> list[dict]:
     reservations_by_ip = {r.ip_address: r for r in db.query(IPReservation).filter(IPReservation.subnet_id == subnet.id).all()}
     scanned_by_ip = scanned_ips_in_subnet(db, subnet)
 
+    # Correlate known MAC addresses from switch ARP/MAC tracker tables
+    from app.models.network_ops import MacAddressEntry
+
+    mac_by_ip: dict[str, str] = {}
+    for entry in db.query(MacAddressEntry).filter(MacAddressEntry.ip_address.isnot(None)).all():
+        if entry.ip_address and entry.mac_address:
+            mac_by_ip.setdefault(entry.ip_address, entry.mac_address)
+
     rows = []
     for addr in net.hosts() if net.prefixlen < 31 else net:
         ip = str(addr)
+        mac = mac_by_ip.get(ip)
         if ip in structural:
-            rows.append({"ip_address": ip, "state": structural[ip], "device_id": None, "hostname": None, "note": None})
+            rows.append({"ip_address": ip, "state": structural[ip], "device_id": None, "hostname": None, "note": None, "mac_address": mac})
         elif ip in devices_by_ip:
             d = devices_by_ip[ip]
-            rows.append({"ip_address": ip, "state": "assigned", "device_id": d.id, "hostname": d.hostname, "note": None})
+            rows.append({"ip_address": ip, "state": "assigned", "device_id": d.id, "hostname": d.hostname, "note": None, "mac_address": mac})
         elif ip in interface_devices_by_ip:
             d = interface_devices_by_ip[ip]
-            # Distinct state from "assigned" so the IPAM UI can tell "this
-            # is someone's management IP" apart from "this showed up on an
-            # interface in a backed-up config" -- both are equally taken,
-            # but the provenance is worth surfacing (e.g. in a tooltip).
             rows.append(
-                {"ip_address": ip, "state": "interface", "device_id": d.id, "hostname": d.hostname, "note": None}
+                {"ip_address": ip, "state": "interface", "device_id": d.id, "hostname": d.hostname, "note": None, "mac_address": mac}
             )
         elif ip in reservations_by_ip:
             r = reservations_by_ip[ip]
-            rows.append({"ip_address": ip, "state": r.state.value, "device_id": None, "hostname": None, "note": r.note})
+            rows.append({"ip_address": ip, "state": r.state.value, "device_id": None, "hostname": None, "note": r.note, "mac_address": mac})
         elif ip in scanned_by_ip:
-            # Live but otherwise unknown to NetGuard -- an unmanaged host
-            # the nmap sweep found and none of the other three signals
-            # could have. Surfaces the reverse-DNS name (if any) in `note`
-            # since there's no Device row to pull a hostname from, plus
-            # OS/device-type fingerprint fields if a fingerprinting pass
-            # (not just the plain ping-sweep) has been run.
             h = scanned_by_ip[ip]
             note = "found by nmap scan"
             if h.os_guess:
@@ -471,17 +470,18 @@ def list_addresses(db: Session, subnet: Subnet) -> list[dict]:
                     "os_guess": h.os_guess,
                     "os_accuracy": h.os_accuracy,
                     "device_type": h.device_type,
+                    "mac_address": mac,
                     "mac_vendor": h.mac_vendor,
                     "fingerprinted_at": h.fingerprinted_at,
                 }
             )
         else:
-            rows.append({"ip_address": ip, "state": "free", "device_id": None, "hostname": None, "note": None})
+            rows.append({"ip_address": ip, "state": "free", "device_id": None, "hostname": None, "note": None, "mac_address": mac})
     # Also surface the network/broadcast addresses themselves for /30 and
     # wider (net.hosts() already excludes them).
     if net.prefixlen <= 30:
-        rows.insert(0, {"ip_address": str(net.network_address), "state": "network", "device_id": None, "hostname": None, "note": None})
-        rows.append({"ip_address": str(net.broadcast_address), "state": "broadcast", "device_id": None, "hostname": None, "note": None})
+        rows.insert(0, {"ip_address": str(net.network_address), "state": "network", "device_id": None, "hostname": None, "note": None, "mac_address": None})
+        rows.append({"ip_address": str(net.broadcast_address), "state": "broadcast", "device_id": None, "hostname": None, "note": None, "mac_address": None})
     return rows
 
 

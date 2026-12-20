@@ -257,13 +257,17 @@ class Settings(BaseSettings):
     TELEGRAM_BOT_TOKEN: str | None = None
     TELEGRAM_CHAT_ID: str | None = None
 
-    # Mobile push notifications (see app.services.push_service). Only
-    # PUSHOVER_APP_TOKEN is global -- it identifies *NetGuard itself* to
-    # Pushover's API and is the same for every user's subscription. NTFY
-    # needs no app-level credential since a subscription's `target` is
-    # already the full topic URL to POST to (self-hosted ntfy instances
-    # work the same way, just with a different host in that URL).
-    PUSHOVER_APP_TOKEN: str | None = None
+    # Mobile push notifications (see app.services.push_service).
+    # Self-hosted ntfy server support:
+    # - NTFY_PUBLIC_URL is the URL users enter in the UI and open on their
+    #   phone/browser (e.g. "http://localhost:8090" or "https://ntfy.example.com").
+    # - NTFY_INTERNAL_URL is the URL the backend/notifier container posts to
+    #   directly on the Docker network (e.g. "http://ntfy:80").
+    # When a subscription target matches NTFY_PUBLIC_URL, push_service
+    # rewrites the origin to NTFY_INTERNAL_URL before sending and
+    # _validate_target_if_url allows it past the SSRF private-IP check.
+    NTFY_INTERNAL_URL: str | None = None
+    NTFY_PUBLIC_URL: str | None = None
 
     # Browser push (Web Push API / VAPID -- see app.services.push_service
     # ._send_browser). VAPID_PUBLIC_KEY is handed to the frontend so it can

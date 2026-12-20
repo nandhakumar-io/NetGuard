@@ -166,82 +166,98 @@ def render_csv(report: ComplianceReport) -> bytes:
 
 
 def render_pdf(report: ComplianceReport) -> bytes:
-    # Imported lazily so environments that never request a PDF report don't
-    # need reportlab installed to import this module at all.
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import landscape, letter
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.lib.units import inch
-    from reportlab.platypus import (
-        Paragraph,
-        SimpleDocTemplate,
-        Spacer,
-        Table,
-        TableStyle,
-    )
+    from xml.sax.saxutils import escape
 
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buf, pagesize=landscape(letter),
-        leftMargin=0.5 * inch, rightMargin=0.5 * inch, topMargin=0.5 * inch, bottomMargin=0.5 * inch,
-    )
-    styles = getSampleStyleSheet()
-    story = [
-        Paragraph("NetGuard Compliance Report", styles["Title"]),
-        Paragraph(
-            f"Generated {report.generated_at.strftime('%Y-%m-%d %H:%M UTC')} &mdash; "
-            f"window: last {report.window_days} day(s)",
-            styles["Normal"],
+    from reportlab.lib.units import inch
+    from reportlab.platypus import Paragraph, Spacer
+
+    from app.services import pdf_style
+
+    styles = pdf_style.build_styles()
+    avg = report.fleet_average_compliance
+    avg_color = pdf_style.GREEN if avg >= 85 else pdf_style.AMBER if avg >= 60 else pdf_style.RED
+    drift_color = pdf_style.RED if report.total_open_drifts > 0 else pdf_style.GREEN
+    crit_color = pdf_style.RED if report.total_critical_risk_changes > 0 else pdf_style.GREEN
+    scored_rows = [r for r in report.rows if r.compliance_score is not None]
+
+    story: list = [
+        pdf_style.make_banner(
+            styles,
+            kicker="NetGuard Network Operations Console",
+            title="Fleet Compliance Report",
+            subtitle=f"Configuration drift compliance, risk-classified changes, and audit summary for the last {report.window_days} day(s).",
+            right_label=report.generated_at.strftime("%Y-%m-%d %H:%M UTC"),
         ),
-        Paragraph(
-            f"Fleet average compliance: <b>{report.fleet_average_compliance}/100</b> &nbsp;|&nbsp; "
-            f"Open drifts: <b>{report.total_open_drifts}</b> &nbsp;|&nbsp; "
-            f"Critical Risk changes in window: <b>{report.total_critical_risk_changes}</b>",
-            styles["Normal"],
+        Spacer(1, 0.16 * inch),
+        pdf_style.make_kpi_row(
+            styles,
+            [
+                ("Fleet Compliance", f"{avg}/100", f"{len(scored_rows)} of {len(report.rows)} scored", avg_color),
+                ("Managed Devices", str(len(report.rows)), f"Window: {report.window_days} days", pdf_style.BRAND_BLUE),
+                ("Open Drifts", str(report.total_open_drifts), "Unresolved config diffs", drift_color),
+                ("Critical Risk CRs", str(report.total_critical_risk_changes), "High-risk changes in window", crit_color),
+            ],
         ),
-        Spacer(1, 0.25 * inch),
+        Spacer(1, 0.18 * inch),
     ]
 
-    header = ["Hostname", "Site", "Vendor", "Compliance", "Drift Sev.", "Open Drifts", "CRs", "Critical CRs", "Last Change"]
-    data = [header]
-    for row in report.rows:
-        data.append(
-            [
-                row.hostname,
-                row.site or "-",
-                row.vendor,
-                str(row.compliance_score) if row.compliance_score is not None else "N/A",
-                (row.drift_severity or "N/A").upper(),
-                str(row.open_drift_count),
-                str(row.change_requests_in_window),
-                str(row.critical_risk_changes_in_window),
-                row.last_change_at.strftime("%Y-%m-%d") if row.last_change_at else "-",
-            ]
+    # Visual compliance score chart (up to 18 lowest/first devices for readability)
+    chart_candidates = sorted(
+        scored_rows,
+        key=lambda r: (r.compliance_score if r.compliance_score is not None else 101, r.hostname),
+    )[:18]
+    if chart_candidates:
+        story.append(
+            pdf_style.make_bar_chart(
+                "Device Compliance Scores (0–100, Lowest First)",
+                [r.hostname for r in chart_candidates],
+                [float(r.compliance_score or 0) for r in chart_candidates],
+                y_max=100.0,
+                bar_color=pdf_style.BRAND_BLUE,
+                height=140,
+            )
         )
+        story.append(Spacer(1, 0.14 * inch))
 
-    table = Table(data, repeatRows=1)
-    table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ]
-        )
-    )
+    story.append(Paragraph("Per-Device Compliance Breakdown", styles["section"]))
 
-    # Flag low-compliance / critical rows in red for at-a-glance scanning.
-    for i, row in enumerate(report.rows, start=1):
-        if (row.compliance_score is not None and row.compliance_score < 60) or row.drift_severity == "critical":
-            table.setStyle(TableStyle([("TEXTCOLOR", (3, i), (4, i), colors.HexColor("#b91c1c"))]))
+    headers = ["Hostname", "Site", "Vendor", "Compliance", "Drift Severity", "Open Drifts", "Changes", "Critical CRs", "Last Change"]
+    cw = pdf_style.CONTENT_WIDTH
+    col_widths = [cw * 0.21, cw * 0.13, cw * 0.10, cw * 0.09, cw * 0.11, cw * 0.09, cw * 0.08, cw * 0.09, cw * 0.10]
 
-    story.append(table)
-    doc.build(story)
-    return buf.getvalue()
+    rows: list[list] = []
+    for r in report.rows:
+        score = r.compliance_score
+        if score is None:
+            score_html = '<font color="#94a3b8"><b>N/A</b></font>'
+        elif score >= 85:
+            score_html = f'<font color="#059669"><b>{score}/100</b></font>'
+        elif score >= 60:
+            score_html = f'<font color="#d97706"><b>{score}/100</b></font>'
+        else:
+            score_html = f'<font color="#dc2626"><b>{score}/100</b></font>'
+
+        sev = (r.drift_severity or "none").lower()
+        sev_color = "#dc2626" if sev == "critical" else "#d97706" if sev in ("high", "warning", "medium") else "#059669" if sev == "low" else "#64748b"
+        sev_html = f'<font color="{sev_color}"><b>{escape(sev.upper())}</b></font>'
+
+        rows.append([
+            Paragraph(escape(r.hostname), styles["cell_bold"]),
+            r.site or "—",
+            r.vendor.upper(),
+            Paragraph(score_html, styles["cell"]),
+            Paragraph(sev_html, styles["cell"]),
+            str(r.open_drift_count),
+            str(r.change_requests_in_window),
+            Paragraph(f'<font color="#dc2626"><b>{r.critical_risk_changes_in_window}</b></font>' if r.critical_risk_changes_in_window > 0 else "0", styles["cell"]),
+            r.last_change_at.strftime("%Y-%m-%d") if r.last_change_at else "—",
+        ])
+
+    if not rows:
+        rows.append([Paragraph("No devices found in inventory.", styles["center_muted"])] + [""] * (len(headers) - 1))
+
+    story.append(pdf_style.build_styled_table(styles, headers, rows, col_widths=col_widths))
+    return pdf_style.build_pdf_bytes(story, report_title="NetGuard Fleet Compliance Report", generated_at=report.generated_at)
 
 
 # ---------------------------------------------------------------------------

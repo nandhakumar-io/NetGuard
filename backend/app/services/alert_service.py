@@ -23,7 +23,7 @@ from app.services import (
 
 
 def _dispatch_notification(alert: Alert) -> None:
-    """Fans an alert out to Slack/Teams/DB webhooks/ntfy/Pushover/Web
+    """Fans an alert out to Slack/Teams/DB webhooks/ntfy/Web
     Push/in-app -- the single place that decides "did anything just
     change that a human should be told about", called from every path
     below instead of left to each of the ~10 raise_alert() call sites

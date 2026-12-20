@@ -119,10 +119,18 @@ def read_transcript(recording: TerminalSessionRecording) -> list[dict]:
     still open, or the process died mid-write) by skipping any line that
     fails to parse rather than raising.
     """
-    if not recording.file_path or not Path(recording.file_path).exists():
+    if not recording.file_path:
         return []
+    path = Path(recording.file_path)
+    if not path.exists():
+        # Fallback if the DB stores a relative path and the process cwd differs
+        alt = Path(settings.TERMINAL_RECORDING_DIR) / path.name
+        if alt.exists():
+            path = alt
+        else:
+            return []
     records: list[dict] = []
-    with open(recording.file_path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line:

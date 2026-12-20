@@ -371,6 +371,9 @@ services:
       - netguard_recordings:/app/data/terminal-recordings
       - netguard_captures:/app/data/captures
       - ./opa/data:/app/opa/data:ro
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
     depends_on:
       <<: *worker-depends
       opa:
@@ -652,6 +655,38 @@ services:
     networks:
       - netguard-internal
 
+  # Self-hosted ntfy push notification server (open-source alternative to Pushover)
+  ntfy:
+    image: binwiederhier/ntfy:v2.11.0
+    restart: unless-stopped
+    command: ["serve"]
+    ports:
+      - "${NTFY_BIND:-127.0.0.1}:${NTFY_PORT:-8090}:80"
+    environment:
+      NTFY_BASE_URL: ${NTFY_PUBLIC_URL:-http://localhost:8090}
+      NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
+      NTFY_ATTACHMENT_CACHE_DIR: /var/cache/ntfy/attachments
+      NTFY_BEHIND_PROXY: "false"
+      NTFY_ENABLE_LOGIN: "false"
+      NTFY_UPSTREAM_BASE_URL: ""
+    volumes:
+      - netguard_ntfydata:/var/cache/ntfy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/v1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - netguard-edge
+      - netguard-internal
+
   # ============================================================================
   # Frontend (Multi-stage React Build + Unprivileged Nginx Reverse Proxy)
   # ============================================================================
@@ -805,6 +840,7 @@ volumes:
   netguard_captures:
   netguard_openbaodata:
   netguard_keycloakdata:
+  netguard_ntfydata:
 
 networks:
   netguard-edge:

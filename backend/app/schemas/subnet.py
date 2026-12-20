@@ -111,6 +111,7 @@ class SubnetAddressEntry(BaseModel):
     os_guess: str | None = None
     os_accuracy: int | None = None
     device_type: str | None = None
+    mac_address: str | None = None
     mac_vendor: str | None = None
     fingerprinted_at: datetime.datetime | None = None
 

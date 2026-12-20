@@ -320,13 +320,6 @@ celery_app.conf.update(
             "task": "app.tasks.run_gitops_auto_sync_sweep_task",
             "schedule": float(settings.GITOPS_AUTO_SYNC_INTERVAL_SECONDS),
         },
-        # Campus Choke-Point Monitor: O(1)-query + O(V+E)-graph sweep across all
-        # managed switches to materialize bottleneck identifier alerts and
-        # auto-resolve cleared choke points.
-        "choke-point-monitor-sweep": {
-            "task": "app.tasks.run_choke_point_monitor_task",
-            "schedule": 60.0,
-        },
         # Telemetry housekeeping: nightly pruning of old InterfaceStatus,
         # DeviceStatusHistory, and SyslogMessage rows so Postgres stays compact
         # across 150+ switch / AP deployments.

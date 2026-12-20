@@ -1,10 +1,9 @@
 /**
  * PushSettings — per-user push notification subscription manager.
  *
- * Supports three providers wired by the backend:
- *   1. ntfy   — user pastes their topic URL (e.g. https://ntfy.sh/my-topic)
- *   2. Pushover — user pastes their Pushover user key
- *   3. Browser — registers the current browser via the Web Push API (VAPID)
+ * Supports two providers wired by the backend:
+ *   1. ntfy    — user pastes their topic URL (self-hosted ntfy or ntfy.sh)
+ *   2. Browser — registers the current browser via the Web Push API (VAPID)
  *
  * All subscriptions are self-scoped (GET /push-subscriptions returns only the
  * current user's) so no admin role is needed.
@@ -14,10 +13,12 @@ import { api } from "../lib/api";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
+type PushProvider = "ntfy" | "browser";
+
 interface PushSub {
   id: string;
   label: string;
-  provider: "ntfy" | "pushover" | "browser";
+  provider: PushProvider;
   target: string;
   include_non_critical: boolean;
   include_actions: string[] | null;
@@ -26,12 +27,25 @@ interface PushSub {
   last_pushed_at: string | null;
 }
 
-interface VapidKey {
+interface PushConfig {
   configured: boolean;
   public_key: string | null;
+  ntfy_public_url?: string | null;
 }
 
-const PROVIDER_META = {
+const PROVIDER_META: Record<
+  PushProvider,
+  {
+    label: string;
+    icon: string;
+    color: string;
+    bg: string;
+    border: string;
+    text: string;
+    placeholder: string;
+    hint: string;
+  }
+> = {
   ntfy: {
     label: "ntfy",
     icon: "📨",
@@ -39,18 +53,8 @@ const PROVIDER_META = {
     bg: "bg-cyan-50 dark:bg-cyan-950/30",
     border: "border-cyan-200 dark:border-cyan-800",
     text: "text-cyan-700 dark:text-cyan-300",
-    placeholder: "https://ntfy.sh/your-topic",
-    hint: "Paste the full topic URL from the ntfy app.",
-  },
-  pushover: {
-    label: "Pushover",
-    icon: "🔔",
-    color: "from-orange-500 to-rose-600",
-    bg: "bg-orange-50 dark:bg-orange-950/30",
-    border: "border-orange-200 dark:border-orange-800",
-    text: "text-orange-700 dark:text-orange-300",
-    placeholder: "Your Pushover user key (30 characters)",
-    hint: "Find your user key on pushover.net under Your Profile.",
+    placeholder: "http://localhost:8090/netguard-alerts",
+    hint: "Paste the full topic URL from your self-hosted ntfy server or https://ntfy.sh.",
   },
   browser: {
     label: "Browser",
@@ -78,6 +82,17 @@ function fmtDate(iso: string | null) {
   });
 }
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 // ─── Add / Edit modal ────────────────────────────────────────────────────────
 
 function SubscriptionModal({
@@ -87,15 +102,14 @@ function SubscriptionModal({
   onSaved,
 }: {
   editSub: PushSub | null;
-  vapid: VapidKey;
+  vapid: PushConfig;
   onClose: () => void;
   onSaved: (sub: PushSub) => void;
 }) {
   const isEditing = !!editSub;
-  const [provider, setProvider] = useState<"ntfy" | "pushover" | "browser">(
-    editSub?.provider || "ntfy"
-  );
-  const [label, setLabel] = useState(editSub?.label || "My Phone");
+  const ntfyBase = (vapid.ntfy_public_url || "http://localhost:8090").replace(/\/$/, "");
+  const [provider, setProvider] = useState<PushProvider>(editSub?.provider || "ntfy");
+  const [label, setLabel] = useState(editSub?.label || (provider === "browser" ? "This Browser" : "My Phone"));
   const [target, setTarget] = useState(
     editSub && editSub.provider !== "browser" ? editSub.target : ""
   );
@@ -116,32 +130,34 @@ function SubscriptionModal({
     );
   };
 
-  const subscribeBrowser = async (): Promise<{ endpoint: string; p256dh: string; auth: string } | null> => {
-    if (!vapid.public_key) return null;
-    try {
-      const reg = await navigator.serviceWorker.ready;
-      const existing = await reg.pushManager.getSubscription();
-      if (existing) await existing.unsubscribe();
-      const sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: vapid.public_key,
-      });
-      const json = sub.toJSON() as { endpoint: string; keys: { p256dh: string; auth: string } };
-      return { endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth };
-    } catch {
-      return null;
+  const subscribeBrowser = async (): Promise<{ endpoint: string; p256dh: string; auth: string }> => {
+    if (!vapid.public_key) {
+      throw new Error("Server VAPID public key is not configured.");
     }
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+      throw new Error("Web Push requires a modern browser over HTTPS or http://localhost.");
+    }
+    // Ensure our service worker is actually registered before waiting on .ready.
+    await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    const reg = await navigator.serviceWorker.ready;
+    const existing = await reg.pushManager.getSubscription();
+    if (existing) await existing.unsubscribe();
+    const keyBytes = urlBase64ToUint8Array(vapid.public_key);
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: keyBytes.buffer as ArrayBuffer,
+    });
+    const json = sub.toJSON() as { endpoint: string; keys: { p256dh: string; auth: string } };
+    if (!json?.endpoint || !json?.keys?.p256dh || !json?.keys?.auth) {
+      throw new Error("Browser returned an incomplete push subscription.");
+    }
+    return { endpoint: json.endpoint, p256dh: json.keys.p256dh, auth: json.keys.auth };
   };
 
   const handleSave = async () => {
     setError(null);
-    // Mirrors the same check handleTest already does (see the Test
-    // button's `disabled={... || !target}`) -- Save had no equivalent,
-    // so leaving Topic URL/User Key blank silently posted target: "" and
-    // came back as a bare 400 the user had no way to connect to the
-    // empty field above.
     if (provider !== "browser" && !target.trim()) {
-      setError(provider === "ntfy" ? "Enter a topic URL first." : "Enter a user key first.");
+      setError("Enter a topic URL first.");
       return;
     }
     setSaving(true);
@@ -158,13 +174,33 @@ function SubscriptionModal({
         onSaved(res.data);
       } else {
         if (provider === "browser") {
+          if (!("Notification" in window)) {
+            setError("This browser does not support notifications (or requires HTTPS / localhost).");
+            setSaving(false);
+            return;
+          }
           const perm = await Notification.requestPermission();
-          if (perm !== "granted") { setError("Notification permission denied."); setSaving(false); return; }
+          if (perm !== "granted") {
+            setError("Notification permission denied. Allow notifications for this site and try again.");
+            setSaving(false);
+            return;
+          }
           const keys = await subscribeBrowser();
-          if (!keys) { setError("Browser subscription failed. Ensure service worker is registered."); setSaving(false); return; }
-          payload = { label, provider, include_non_critical: includeNonCritical, include_actions: includeActions.length ? includeActions : null, ...keys };
+          payload = {
+            label,
+            provider,
+            include_non_critical: includeNonCritical,
+            include_actions: includeActions.length ? includeActions : null,
+            ...keys,
+          };
         } else {
-          payload = { label, provider, target, include_non_critical: includeNonCritical, include_actions: includeActions.length ? includeActions : null };
+          payload = {
+            label,
+            provider,
+            target: target.trim(),
+            include_non_critical: includeNonCritical,
+            include_actions: includeActions.length ? includeActions : null,
+          };
         }
         const res = await api.post<PushSub>("/push-subscriptions", payload);
         onSaved(res.data);
@@ -172,15 +208,10 @@ function SubscriptionModal({
       onClose();
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } }; message?: string };
-      // Distinguish a real API error (has a response) from a request that
-      // never got one at all (CORS block, backend unreachable, timeout) --
-      // the latter used to collapse into the exact same generic message,
-      // which gave no signal to act on when it wasn't actually a
-      // validation problem with what was typed into the form.
       if (err?.response) {
         setError(err.response.data?.detail || "Failed to save subscription.");
       } else {
-        setError(`Could not reach the server${err?.message ? ` (${err.message})` : ""}. Check your connection and try again.`);
+        setError(err?.message || "Could not reach the server. Check your connection and try again.");
       }
     } finally {
       setSaving(false);
@@ -188,11 +219,22 @@ function SubscriptionModal({
   };
 
   const handleTest = async () => {
-    if (!target && provider !== "browser") { setError("Enter a target first."); return; }
-    if (provider === "browser") { setError("Save first, then test from the subscription card."); return; }
-    setTesting(true); setTestResult(null); setError(null);
+    if (!target.trim() && provider !== "browser") {
+      setError("Enter a topic URL first.");
+      return;
+    }
+    if (provider === "browser") {
+      setError("Save first, then test from the subscription card.");
+      return;
+    }
+    setTesting(true);
+    setTestResult(null);
+    setError(null);
     try {
-      const res = await api.post<{ sent: boolean; message: string }>("/push-subscriptions/test-target", { provider, target });
+      const res = await api.post<{ sent: boolean; message: string }>("/push-subscriptions/test-target", {
+        provider,
+        target: target.trim(),
+      });
       setTestResult(res.data.message);
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } } };
@@ -221,17 +263,26 @@ function SubscriptionModal({
           {!isEditing && (
             <div>
               <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2 uppercase tracking-wider">Provider</label>
-              <div className="grid grid-cols-3 gap-2">
-                {(["ntfy", "pushover", "browser"] as const).map((p) => {
+              <div className="grid grid-cols-2 gap-3">
+                {(["ntfy", "browser"] as const).map((p) => {
                   const m = PROVIDER_META[p];
                   const disabled = p === "browser" && !vapid.configured;
                   return (
-                    <button key={p} disabled={disabled} onClick={() => setProvider(p)}
-                      className={`flex flex-col items-center gap-1.5 py-3 px-2 rounded-xl border-2 transition-all ${
+                    <button
+                      key={p}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => {
+                        setProvider(p);
+                        if (label === "My Phone" && p === "browser") setLabel("This Browser");
+                        if (label === "This Browser" && p === "ntfy") setLabel("My Phone");
+                      }}
+                      className={`flex flex-col items-center gap-1.5 py-3 px-3 rounded-xl border-2 transition-all ${
                         provider === p
                           ? `${m.border} ${m.bg}`
                           : "border-slate-200 dark:border-slate-700 hover:border-slate-300"
-                      } ${disabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}>
+                      } ${disabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}
+                    >
                       <span className="text-xl">{m.icon}</span>
                       <span className={`text-xs font-bold ${provider === p ? m.text : "text-slate-500"}`}>{m.label}</span>
                       {disabled && <span className="text-[9px] text-slate-400">Not configured</span>}
@@ -245,27 +296,39 @@ function SubscriptionModal({
           {/* Label */}
           <div>
             <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5 uppercase tracking-wider">Device Label</label>
-            <input value={label} onChange={(e) => setLabel(e.target.value)}
-              placeholder="e.g. Work iPhone, Home Browser"
-              className="w-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-500" />
+            <input
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder={provider === "browser" ? "e.g. Work Laptop Browser" : "e.g. Work iPhone"}
+              className="w-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-500"
+            />
           </div>
 
-          {/* Target (not browser) */}
-          {provider !== "browser" && (
+          {/* Target (ntfy only) */}
+          {provider === "ntfy" && (
             <div>
               <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5 uppercase tracking-wider">
-                {provider === "ntfy" ? "Topic URL" : "User Key"}
+                Topic URL
               </label>
               <div className="flex gap-2">
-                <input value={target} onChange={(e) => setTarget(e.target.value)}
-                  placeholder={meta.placeholder}
-                  className="flex-1 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-500 font-mono" />
-                <button onClick={handleTest} disabled={testing || !target}
-                  className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap">
+                <input
+                  value={target}
+                  onChange={(e) => setTarget(e.target.value)}
+                  placeholder={`${ntfyBase}/netguard-alerts`}
+                  className="flex-1 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-500 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleTest}
+                  disabled={testing || !target.trim()}
+                  className="text-xs font-bold px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap"
+                >
                   {testing ? "…" : "Test"}
                 </button>
               </div>
-              <p className="text-[11px] text-slate-400 mt-1">{meta.hint}</p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Self-hosted server: <code className="text-cyan-600 dark:text-cyan-400">{ntfyBase}</code> — or use <code className="text-cyan-600 dark:text-cyan-400">https://ntfy.sh/your-topic</code>.
+              </p>
             </div>
           )}
 
@@ -278,25 +341,33 @@ function SubscriptionModal({
           {/* Options */}
           <div className="flex flex-col gap-3">
             <label className="flex items-start gap-3 cursor-pointer">
-              <input type="checkbox" checked={includeNonCritical} onChange={(e) => setIncludeNonCritical(e.target.checked)}
-                className="mt-0.5 accent-blue-600 shrink-0" />
+              <input
+                type="checkbox"
+                checked={includeNonCritical}
+                onChange={(e) => setIncludeNonCritical(e.target.checked)}
+                className="mt-0.5 accent-blue-600 shrink-0"
+              />
               <div>
                 <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">Include warnings</p>
                 <p className="text-xs text-slate-400">Also receive warning and info alerts, not just critical ones.</p>
               </div>
             </label>
 
-            {provider !== "browser" && (
+            {provider === "ntfy" && (
               <div>
                 <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">Quick-action buttons (ntfy only)</p>
                 <div className="flex gap-2 flex-wrap">
                   {ALL_ACTIONS.map(({ key, label: alabel }) => (
-                    <button key={key} type="button" onClick={() => toggleAction(key)}
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => toggleAction(key)}
                       className={`text-xs font-semibold px-3 py-1.5 rounded-full border transition-colors ${
                         includeActions.includes(key)
                           ? "bg-blue-600 text-white border-blue-600"
                           : "border-slate-200 dark:border-slate-700 text-slate-500 hover:border-blue-400"
-                      }`}>
+                      }`}
+                    >
                       {alabel}
                     </button>
                   ))}
@@ -306,7 +377,7 @@ function SubscriptionModal({
           </div>
 
           {testResult && (
-            <p className={`text-xs rounded-lg px-3 py-2 font-medium ${testResult.includes("working") ? "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800" : "bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800"}`}>
+            <p className={`text-xs rounded-lg px-3 py-2 font-medium ${testResult.includes("sent") ? "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800" : "bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800"}`}>
               {testResult}
             </p>
           )}
@@ -314,8 +385,11 @@ function SubscriptionModal({
 
           <div className="flex gap-2 pt-1">
             <button onClick={onClose} className="flex-1 text-sm font-semibold border border-slate-200 dark:border-slate-700 rounded-lg py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">Cancel</button>
-            <button onClick={handleSave} disabled={saving}
-              className="flex-1 text-sm font-bold bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg py-2 transition-colors">
+            <button
+              onClick={handleSave}
+              disabled={saving}
+              className="flex-1 text-sm font-bold bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg py-2 transition-colors"
+            >
               {saving ? "Saving…" : isEditing ? "Save Changes" : "Add Subscription"}
             </button>
           </div>
@@ -343,13 +417,17 @@ function SubCard({
   const meta = PROVIDER_META[sub.provider] || PROVIDER_META.ntfy;
   const [testing, setTesting] = useState(false);
   const [testMsg, setTestMsg] = useState<string | null>(null);
+  const [testOk, setTestOk] = useState(false);
 
   const handleTest = async () => {
-    setTesting(true); setTestMsg(null);
+    setTesting(true);
+    setTestMsg(null);
     try {
       const res = await api.post<{ sent: boolean; message: string }>(`/push-subscriptions/${sub.id}/test`);
+      setTestOk(res.data.sent);
       setTestMsg(res.data.message);
     } catch {
+      setTestOk(false);
       setTestMsg("Test failed — check your target.");
     } finally {
       setTesting(false);
@@ -360,7 +438,6 @@ function SubCard({
 
   return (
     <div className={`rounded-xl border overflow-hidden transition-all ${sub.enabled ? "shadow-sm" : "opacity-60"} bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700`}>
-      {/* Accent bar */}
       <div className={`h-1 bg-gradient-to-r ${meta.color}`} />
 
       <div className="px-4 py-3 flex items-start gap-3 flex-wrap sm:flex-nowrap">
@@ -386,34 +463,50 @@ function SubCard({
             Last push: {fmtDate(sub.last_pushed_at)}
           </p>
           {testMsg && (
-            <p className={`text-[11px] mt-1 font-semibold ${testMsg.includes("working") ? "text-emerald-600 dark:text-emerald-400" : "text-red-500"}`}>
+            <p className={`text-[11px] mt-1 font-semibold ${testOk ? "text-emerald-600 dark:text-emerald-400" : "text-red-500"}`}>
               {testMsg}
             </p>
           )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
-          {/* Enable toggle */}
-          <button onClick={onToggle} title={sub.enabled ? "Disable" : "Enable"} type="button"
+          <button
+            onClick={onToggle}
+            title={sub.enabled ? "Disable" : "Enable"}
+            type="button"
             className={`relative shrink-0 rounded-full transition-colors ${sub.enabled ? "bg-emerald-500" : "bg-slate-300 dark:bg-slate-600"}`}
-            style={{ width: 32, height: 18 }}>
+            style={{ width: 32, height: 18 }}
+          >
             <span className={`absolute top-0.5 w-3.5 h-3.5 rounded-full bg-white shadow transition-transform ${sub.enabled ? "translate-x-[15px]" : "translate-x-0.5"}`} />
           </button>
           <div className="w-px h-5 bg-slate-200 dark:bg-slate-600 mx-0.5" />
-          <button onClick={handleTest} disabled={testing} title="Send test push" type="button"
-            className="shrink-0 flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 dark:hover:text-blue-400 transition-colors disabled:opacity-50">
+          <button
+            onClick={handleTest}
+            disabled={testing}
+            title="Send test push"
+            type="button"
+            className="shrink-0 flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 dark:hover:text-blue-400 transition-colors disabled:opacity-50"
+          >
             {testing ? (
               <span className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin" />
             ) : (
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" /></svg>
             )}
           </button>
-          <button onClick={onEdit} title="Edit" type="button"
-            className="shrink-0 flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 dark:hover:text-slate-200 transition-colors">
+          <button
+            onClick={onEdit}
+            title="Edit"
+            type="button"
+            className="shrink-0 flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 dark:hover:text-slate-200 transition-colors"
+          >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7" /><path d="M18.5 2.5a2.12 2.12 0 013 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>
           </button>
-          <button onClick={onDelete} title="Delete" type="button"
-            className="shrink-0 flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors">
+          <button
+            onClick={onDelete}
+            title="Delete"
+            type="button"
+            className="shrink-0 flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+          >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6h14z" /></svg>
           </button>
         </div>
@@ -426,7 +519,7 @@ function SubCard({
 
 export default function PushSettings() {
   const [subs, setSubs] = useState<PushSub[]>([]);
-  const [vapid, setVapid] = useState<VapidKey>({ configured: false, public_key: null });
+  const [vapid, setVapid] = useState<PushConfig>({ configured: false, public_key: null, ntfy_public_url: null });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
@@ -437,25 +530,41 @@ export default function PushSettings() {
     mountedRef.current = true;
     Promise.all([
       api.get<PushSub[]>("/push-subscriptions"),
-      api.get<VapidKey>("/push-subscriptions/vapid-public-key"),
+      api.get<PushConfig>("/push-subscriptions/vapid-public-key"),
     ])
       .then(([subsRes, vapidRes]) => {
         if (!mountedRef.current) return;
         setSubs(subsRes.data);
         setVapid(vapidRes.data);
       })
-      .catch(() => { if (mountedRef.current) setError("Failed to load push subscriptions."); })
-      .finally(() => { if (mountedRef.current) setLoading(false); });
-    return () => { mountedRef.current = false; };
+      .catch(() => {
+        if (mountedRef.current) setError("Failed to load push subscriptions.");
+      })
+      .finally(() => {
+        if (mountedRef.current) setLoading(false);
+      });
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
-  const openAdd = () => { setEditSub(null); setModalOpen(true); };
-  const openEdit = (sub: PushSub) => { setEditSub(sub); setModalOpen(true); };
+  const openAdd = () => {
+    setEditSub(null);
+    setModalOpen(true);
+  };
+  const openEdit = (sub: PushSub) => {
+    setEditSub(sub);
+    setModalOpen(true);
+  };
 
   const handleSaved = (saved: PushSub) => {
     setSubs((prev) => {
       const idx = prev.findIndex((s) => s.id === saved.id);
-      if (idx >= 0) { const next = [...prev]; next[idx] = saved; return next; }
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = saved;
+        return next;
+      }
       return [saved, ...prev];
     });
   };
@@ -465,15 +574,21 @@ export default function PushSettings() {
     try {
       await api.delete(`/push-subscriptions/${sub.id}`);
       setSubs((prev) => prev.filter((s) => s.id !== sub.id));
-    } catch { /* best effort */ }
+    } catch {
+      /* best effort */
+    }
   };
 
   const handleToggle = async (sub: PushSub) => {
     try {
       const res = await api.patch<PushSub>(`/push-subscriptions/${sub.id}`, { enabled: !sub.enabled });
       handleSaved(res.data);
-    } catch { /* best effort */ }
+    } catch {
+      /* best effort */
+    }
   };
+
+  const ntfyUrl = vapid.ntfy_public_url || "http://localhost:8090";
 
   return (
     <div className="max-w-2xl mx-auto py-8 px-4 flex flex-col gap-6">
@@ -485,30 +600,54 @@ export default function PushSettings() {
             Get real-time alerts on your phone or browser. Each subscription is private to your account.
           </p>
         </div>
-        <button onClick={openAdd}
-          className="bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm px-4 py-2.5 rounded-xl shadow-sm shadow-blue-600/30 transition-colors flex items-center gap-2 shrink-0">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M12 5v14M5 12h14"/></svg>
+        <button
+          onClick={openAdd}
+          className="bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm px-4 py-2.5 rounded-xl shadow-sm shadow-blue-600/30 transition-colors flex items-center gap-2 shrink-0"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M12 5v14M5 12h14" /></svg>
           Add Device
         </button>
       </div>
 
       {/* Provider explainer */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        {(["ntfy", "pushover", "browser"] as const).map((p) => {
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {(["ntfy", "browser"] as const).map((p) => {
           const m = PROVIDER_META[p];
           return (
             <div key={p} className={`rounded-xl ${m.bg} border ${m.border} px-4 py-3`}>
               <div className="flex items-center gap-2 mb-1">
                 <span className="text-lg">{m.icon}</span>
                 <span className={`text-sm font-bold ${m.text}`}>{m.label}</span>
+                {p === "ntfy" && (
+                  <span className="text-[9px] font-bold text-cyan-700 dark:text-cyan-300 bg-cyan-100 dark:bg-cyan-900/50 rounded px-1.5 py-0.5 leading-none">
+                    SELF-HOSTED
+                  </span>
+                )}
+                {p === "browser" && vapid.configured && (
+                  <span className="text-[9px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-900/50 rounded px-1.5 py-0.5 leading-none">
+                    READY
+                  </span>
+                )}
                 {p === "browser" && !vapid.configured && (
-                  <span className="text-[9px] font-bold text-slate-400 bg-slate-100 dark:bg-slate-800 rounded px-1 py-0.5 leading-none">NOT CONFIGURED</span>
+                  <span className="text-[9px] font-bold text-slate-400 bg-slate-100 dark:bg-slate-800 rounded px-1.5 py-0.5 leading-none">
+                    NOT CONFIGURED
+                  </span>
                 )}
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                {p === "ntfy" && "Open-source. Self-host or use ntfy.sh for free."}
-                {p === "pushover" && "Reliable paid push service — one-time $5 purchase on iOS/Android."}
-                {p === "browser" && (vapid.configured ? "Delivers via Web Push. Works on most desktop browsers." : "Requires VAPID keys configured server-side.")}
+                {p === "ntfy" && (
+                  <>
+                    Open-source self-hosted server at{" "}
+                    <a href={ntfyUrl} target="_blank" rel="noreferrer" className="underline font-mono text-cyan-700 dark:text-cyan-300">
+                      {ntfyUrl}
+                    </a>
+                    , or use ntfy.sh for free.
+                  </>
+                )}
+                {p === "browser" &&
+                  (vapid.configured
+                    ? "Delivers via Web Push (VAPID). Works on desktop and mobile browsers."
+                    : "Requires VAPID keys configured server-side.")}
               </p>
             </div>
           );
@@ -530,19 +669,24 @@ export default function PushSettings() {
           <p className="text-4xl mb-3">🔕</p>
           <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">No push subscriptions yet</p>
           <p className="text-xs text-slate-400 mt-1 mb-5">Add a device to receive real-time alert notifications.</p>
-          <button onClick={openAdd}
-            className="bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm px-5 py-2.5 rounded-xl shadow-sm transition-colors">
+          <button
+            onClick={openAdd}
+            className="bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm px-5 py-2.5 rounded-xl shadow-sm transition-colors"
+          >
             + Add Device
           </button>
         </div>
       ) : (
         <div className="flex flex-col gap-3">
           {subs.map((sub) => (
-            <SubCard key={sub.id} sub={sub}
+            <SubCard
+              key={sub.id}
+              sub={sub}
               onEdit={() => openEdit(sub)}
               onDelete={() => handleDelete(sub)}
               onToggle={() => handleToggle(sub)}
-              onTest={() => {}} />
+              onTest={() => {}}
+            />
           ))}
         </div>
       )}
@@ -553,7 +697,7 @@ export default function PushSettings() {
         <ul className="flex flex-col gap-1.5 text-xs text-slate-500 dark:text-slate-400">
           <li>• Critical alerts always fire. Enable <strong className="text-slate-700 dark:text-slate-200">Include warnings</strong> to receive lower-severity alerts too.</li>
           <li>• <strong className="text-slate-700 dark:text-slate-200">ntfy</strong> supports action buttons in the notification — acknowledge or escalate without opening the browser.</li>
-          <li>• You can register multiple devices (phone + laptop) under separate subscriptions.</li>
+          <li>• <strong className="text-slate-700 dark:text-slate-200">Browser Push</strong> delivers OS notifications directly via the service worker (works on HTTPS or <code className="font-mono">http://localhost</code>).</li>
           <li>• Subscriptions are scoped to your account only — other users cannot see or manage them.</li>
         </ul>
       </div>

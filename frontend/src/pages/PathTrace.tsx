@@ -97,8 +97,8 @@ export default function PathTracePage() {
       <div>
         <h1 className="text-2xl font-bold text-navy dark:text-white">Path Trace</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Hop-by-hop route health between two points, similar to NetPath. Falls back to the topology graph when a
-          real traceroute isn't available in this environment.
+          Full hop-by-hop route tracing (live MTR / traceroute across LAN &amp; WAN) with RTT, packet loss, and topology
+          enrichment for managed devices.
         </p>
       </div>
 

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import ScheduleConfigCard from "../components/ScheduleConfigCard";
 
 interface BackupJob {
   id: string;
@@ -330,6 +331,12 @@ export default function Backups() {
 
   return (
     <div className="p-6 max-w-7xl mx-auto">
+      <ScheduleConfigCard
+        kind="backups"
+        title="Scheduled Backups"
+        description="Automatically capture device configuration backups (and optionally the database) on a recurring schedule."
+        canEdit={user?.role === "network_admin" || Boolean(user?.is_msp_staff)}
+      />
       {isMspStaff && (
         <>
       <div className="flex items-center justify-between mb-6">

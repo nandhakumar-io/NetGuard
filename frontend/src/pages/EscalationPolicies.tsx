@@ -31,6 +31,7 @@ const SEVERITY_BADGE: Record<string, string> = {
 export default function EscalationPolicies() {
   const [policies, setPolicies] = useState<EscalationPolicy[]>([]);
   const [schedules, setSchedules] = useState<OnCallSchedule[]>([]);
+  const [engineers, setEngineers] = useState<{ id: string; email: string; full_name: string; role: string }[]>([]);
   const [log, setLog] = useState<EscalatedAlertEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState(emptyForm);
@@ -44,11 +45,13 @@ export default function EscalationPolicies() {
       api.get<EscalationPolicy[]>("/escalation-policies"),
       api.get<OnCallSchedule[]>("/on-call-schedules"),
       api.get<EscalatedAlertEntry[]>("/escalation-policies/log", { params: { limit: 50 } }),
+      api.get<{ id: string; email: string; full_name: string; role: string }[]>("/on-call-schedules/engineers"),
     ])
-      .then(([p, s, l]) => {
+      .then(([p, s, l, e]) => {
         setPolicies(p.data);
         setSchedules(s.data);
         setLog(l.data);
+        setEngineers(e.data || []);
       })
       .catch((err) => setError(err?.response?.data?.detail || "Failed to load escalation policies."))
       .finally(() => setLoading(false));
@@ -319,14 +322,46 @@ export default function EscalationPolicies() {
             </label>
 
             <label className="text-xs text-slate-500 flex flex-col gap-1">
-              Secondary contacts (comma-separated emails, fallback)
+              Secondary contacts (select engineers below or enter comma-separated emails)
               <input
                 className="border border-slate-300 dark:border-noc-border dark:bg-noc-panel rounded-lg px-3 py-1.5 text-sm"
                 value={form.secondary_contacts}
                 onChange={(e) => setForm({ ...form, secondary_contacts: e.target.value })}
-                placeholder="oncall@company.com"
+                placeholder="Select engineers below or type emails"
               />
             </label>
+            {engineers.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 -mt-1">
+                {engineers.map((eng) => {
+                  const selectedList = form.secondary_contacts
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  const active = selectedList.includes(eng.email);
+                  return (
+                    <button
+                      key={eng.id}
+                      type="button"
+                      onClick={() => {
+                        const next = active
+                          ? selectedList.filter((em) => em !== eng.email)
+                          : [...selectedList, eng.email];
+                        setForm({ ...form, secondary_contacts: next.join(", ") });
+                      }}
+                      className={`text-[11px] px-2 py-0.5 rounded-full border transition-colors ${
+                        active
+                          ? "bg-brandblue text-white border-brandblue font-semibold"
+                          : "bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:border-brandblue"
+                      }`}
+                      title={`${eng.email} · ${eng.role}`}
+                    >
+                      {active ? "✓ " : "+ "}
+                      {eng.full_name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <label className="text-xs text-slate-500 flex flex-col gap-1">
               Channel

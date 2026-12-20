@@ -1278,6 +1278,7 @@ export interface SubnetAddressEntry {
   os_guess?: string | null;
   os_accuracy?: number | null;
   device_type?: string | null;
+  mac_address?: string | null;
   mac_vendor?: string | null;
   fingerprinted_at?: string | null;
 }
@@ -1338,7 +1339,7 @@ export type PushActionId = "acknowledge" | "escalate" | "run_runbook";
 export interface PushSubscription {
   id: string;
   label: string;
-  provider: "ntfy" | "pushover" | "browser";
+  provider: "ntfy" | "browser";
   target: string;
   include_non_critical: boolean;
   include_actions: PushActionId[] | null;

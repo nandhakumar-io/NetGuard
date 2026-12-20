@@ -147,6 +147,21 @@ def sync_device_mac_table(db: Session, device: Device, auth: SnmpAuthConfig) -> 
         if n.local_port
     }
 
+    # Lower-case lookup map since walk_switchport_vlans() keys by interface name (ifDescr),
+    # and entries use "mode": "trunk"|"access" (not if_index or "port_mode").
+    vlan_by_name = {k.strip().lower(): v for k, v in (vlan_info or {}).items()}
+
+    # Count distinct VLANs seen per port in the MAC table itself as a fallback trunk signal.
+    vlans_seen_by_port: dict[str, set[int]] = {}
+    for r in mac_rows:
+        pname = (r.get("interface_name") or "").strip().lower()
+        vid = r.get("vlan_id")
+        if pname and vid is not None:
+            try:
+                vlans_seen_by_port.setdefault(pname, set()).add(int(vid))
+            except (ValueError, TypeError):
+                pass
+
     now = datetime.now(timezone.utc)
     db.query(MacAddressEntry).filter(MacAddressEntry.device_id == device.id).delete()
 
@@ -155,10 +170,13 @@ def sync_device_mac_table(db: Session, device: Device, auth: SnmpAuthConfig) -> 
         mac = normalize_mac(r["mac_address"])
         if_index = r.get("if_index")
         if_name = r.get("interface_name")
-        port_vlan = vlan_info.get(str(if_index), {}) if if_index else {}
+        if_name_norm = (if_name or "").strip().lower()
+        port_vlan = vlan_by_name.get(if_name_norm) or vlan_info.get(str(if_index), {}) or {}
+        mode = str(port_vlan.get("mode") or port_vlan.get("port_mode") or "").lower()
         is_trunk = (
-            port_vlan.get("port_mode") == "trunk"
-            or (if_name or "").strip().lower() in neighbor_ports
+            mode == "trunk"
+            or if_name_norm in neighbor_ports
+            or len(vlans_seen_by_port.get(if_name_norm, set())) > 1
         )
         vlan_id = r.get("vlan_id")
         if vlan_id is None and port_vlan.get("vlan"):
@@ -188,6 +206,7 @@ def sync_device_mac_table(db: Session, device: Device, auth: SnmpAuthConfig) -> 
             "if_index": if_index,
             "interface_name": if_name,
             "is_trunk": is_trunk,
+            "port_mode": "trunk" if is_trunk else "access",
             "last_seen_at": now.isoformat(),
         })
 

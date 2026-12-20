@@ -6,8 +6,8 @@ from pydantic import BaseModel, ConfigDict
 
 class PushSubscriptionCreate(BaseModel):
     label: str = "My Phone"
-    provider: str = "ntfy"  # ntfy | pushover | browser
-    # ntfy topic URL, or Pushover user key. Not used for provider="browser"
+    provider: str = "ntfy"  # ntfy | browser
+    # ntfy topic URL. Not used for provider="browser"
     # -- that shape comes from the browser's own PushSubscription object
     # via endpoint/p256dh/auth below, not something a user types in.
     target: str | None = None
@@ -69,3 +69,4 @@ class PushTestResult(BaseModel):
 class VapidPublicKeyResponse(BaseModel):
     configured: bool
     public_key: str | None = None
+    ntfy_public_url: str | None = None

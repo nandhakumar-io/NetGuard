@@ -1,7 +1,9 @@
 import datetime
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -45,6 +47,41 @@ DRIFT_REVIEW_ROLES = require_roles(UserRole.NETWORK_ADMIN)
 def get_fleet_drift_summary(db: Session = Depends(get_db), _=Depends(get_current_user)):
     """Powers the Drift Dashboard Widget (fleet-wide drift posture)."""
     return drift_service.fleet_summary(db)
+
+
+class _DriftScheduleUpdate(BaseModel):
+    enabled: bool | None = None
+    frequency: Literal["daily", "weekly", "interval"] | None = None
+    hour_utc: int | None = Field(default=None, ge=0, le=23)
+    interval_hours: int | None = Field(default=None, ge=1, le=720)
+    baseline: Literal["previous_backup", "golden_config"] | None = None
+
+
+@router.get("/drift/schedule")
+def get_drift_schedule(_=Depends(get_current_user)):
+    from app.services import maintenance_schedule_service
+
+    return maintenance_schedule_service.get_schedule("drift")
+
+
+@router.put("/drift/schedule")
+def update_drift_schedule(payload: _DriftScheduleUpdate, _=Depends(DRIFT_REVIEW_ROLES)):
+    from app.services import maintenance_schedule_service
+
+    try:
+        return maintenance_schedule_service.update_schedule("drift", payload.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/drift/schedule/run-now")
+def run_drift_schedule_now(current_user: User = Depends(DRIFT_REVIEW_ROLES)):
+    from app.services import maintenance_schedule_service
+    from app.tasks import run_nightly_drift_sweep_task
+
+    maintenance_schedule_service.mark_run("drift")
+    run_nightly_drift_sweep_task.delay()
+    return {"queued": True, "triggered_by": current_user.email}
 
 
 @router.get("/drift/compliance-rollup", response_model=ComplianceRollupResponse)

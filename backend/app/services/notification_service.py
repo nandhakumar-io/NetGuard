@@ -551,7 +551,7 @@ def _fan_out_user_webhooks(
 
 def _fan_out_push(event: str, message: str, severity: str, alert_id: str | None = None) -> None:
     """Push to every enabled mobile/browser subscription via
-    app.services.push_service (ntfy / Pushover / browser Web Push) --
+    app.services.push_service (ntfy / browser Web Push) --
     this was fully built (registration UI, delivery for all three
     providers, per-subscription severity filtering) but notify() never
     actually called it, so nothing ever reached a registered phone no

@@ -146,37 +146,80 @@ def parse_junos_switchport_config(raw: str | None) -> dict[str, dict]:
     # unpredictably by whichever unit iterates last.
     result: dict[str, dict] = {}
 
-    interfaces_el = next((c for c in root if _local(c.tag) == "interfaces"), None)
+    def _expand_member_range(start_name: str, end_name: str) -> list[str]:
+        import re as _re
+
+        m1 = _re.match(r"^(.*?)(\d+)$", start_name.strip())
+        m2 = _re.match(r"^(.*?)(\d+)$", end_name.strip())
+        if not m1 or not m2 or m1.group(1) != m2.group(1):
+            return [start_name.strip(), end_name.strip()]
+        prefix = m1.group(1)
+        lo, hi = int(m1.group(2)), int(m2.group(2))
+        if hi < lo or (hi - lo) > 256:
+            return [start_name.strip()]
+        return [f"{prefix}{idx}" for idx in range(lo, hi + 1)]
+
+    def _extract_switchport(el) -> dict | None:
+        units = _children_local(el, "unit")
+        target_units = units or [None]
+        for unit in target_units:
+            unit_name = _text_of(unit, "name") if unit is not None else None
+            if unit_name not in (None, "0") and len(target_units) > 1:
+                continue
+            family = next((c for c in (unit if unit is not None else el) if _local(c.tag) == "family"), None)
+            eth_sw = next((c for c in family if _local(c.tag) == "ethernet-switching"), None) if family is not None else None
+            if eth_sw is None:
+                continue
+            # Junos ELS (EX2300/EX3400/EX4300/QFX) uses <interface-mode>; legacy Junos uses <port-mode>
+            port_mode = (
+                _text_of(eth_sw, "interface-mode")
+                or _text_of(eth_sw, "port-mode")
+                or "access"
+            ).lower()
+            vlan_el = next((c for c in eth_sw if _local(c.tag) == "vlan"), None)
+            members = [c.text.strip() for c in _children_local(vlan_el, "members") if c.text] if vlan_el is not None else []
+            is_trunk = port_mode == "trunk" or len(members) > 1
+            return {
+                "vlan": members[0] if members and not is_trunk else None,
+                "mode": "trunk" if is_trunk else port_mode,
+                "trunk_vlans": members if is_trunk and members else None,
+            }
+        return None
+
+    interfaces_el = next((el for el in root.iter() if _local(el.tag) == "interfaces"), None)
+    range_members: dict[str, list[str]] = {}
+
+    # First expand <interface-range> blocks (common on Juniper EX/QFX switches)
+    for irange in _children_local(interfaces_el, "interface-range"):
+        range_name = _text_of(irange, "name")
+        names: list[str] = []
+        for mr in _children_local(irange, "member-range"):
+            s_name = _text_of(mr, "name")
+            e_name = _text_of(mr, "end-range")
+            if s_name and e_name:
+                names.extend(_expand_member_range(s_name, e_name))
+        for mem in _children_local(irange, "member"):
+            m_name = _text_of(mem, "name")
+            if m_name:
+                names.append(m_name)
+        if range_name and names:
+            range_members[range_name] = names
+        sp = _extract_switchport(irange)
+        if not sp:
+            continue
+        for n in names:
+            result[n] = dict(sp)
+
+    # Then parse individual <interface> blocks so explicit per-port config overrides range defaults
     for iface in _children_local(interfaces_el, "interface"):
         base_name = _text_of(iface, "name")
         if not base_name:
             continue
-        units = _children_local(iface, "unit")
-        target_units = units or [None]
-        for unit in target_units:
-            unit_name = _text_of(unit, "name") if unit is not None else None
-            family = next((c for c in (unit if unit is not None else iface) if _local(c.tag) == "family"), None)
-            eth_sw = next((c for c in family if _local(c.tag) == "ethernet-switching"), None) if family is not None else None
-            if eth_sw is None:
-                # Not a switchport at all -- if it's got an L3 family
-                # (inet/inet6), leave it to the routed-port inference
-                # already done in api.config_management.view_interfaces.
-                continue
-            if base_name in result and unit_name not in (None, "0"):
-                # Already have a (better) unit 0 entry for this physical
-                # port -- don't let a secondary unit clobber it.
-                continue
-            port_mode = _text_of(eth_sw, "port-mode") or "access"
-            vlan_el = next((c for c in eth_sw if _local(c.tag) == "vlan"), None)
-            members = [c.text.strip() for c in _children_local(vlan_el, "members") if c.text] if vlan_el is not None else []
-            is_trunk = port_mode == "trunk"
-            result[base_name] = {
-                "vlan": members[0] if members and not is_trunk else None,
-                "mode": port_mode,
-                "trunk_vlans": members if is_trunk and members else None,
-            }
+        sp = _extract_switchport(iface)
+        if sp:
+            result[base_name] = sp
 
-    protocols_el = next((c for c in root if _local(c.tag) == "protocols"), None)
+    protocols_el = next((el for el in root.iter() if _local(el.tag) == "protocols"), None)
     rstp_el = next((c for c in _children_local(protocols_el, "rstp")), None) if protocols_el is not None else None
     for rstp_if in _children_local(rstp_el, "interface"):
         name = _text_of(rstp_if, "name")
@@ -193,8 +236,10 @@ def parse_junos_switchport_config(raw: str | None) -> dict[str, dict]:
             continue
         physical_name = name.split(".", 1)[0]
         has_edge = any(_local(c.tag) == "edge" for c in rstp_if)
-        entry = result.setdefault(physical_name, {"vlan": None, "mode": None, "trunk_vlans": None})
-        entry["edge_port"] = has_edge
+        targets = range_members.get(physical_name, [physical_name])
+        for target in targets:
+            entry = result.setdefault(target, {"vlan": None, "mode": None, "trunk_vlans": None})
+            entry["edge_port"] = has_edge
 
     return result
 

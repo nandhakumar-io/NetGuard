@@ -6,23 +6,6 @@ import { DeviceOverview, DeviceTimelineEvent } from "../lib/types";
 import { useToast, errorMessage } from "../lib/toast";
 import StatCard from "../components/StatCard";
 
-interface DeviceChokeSummary {
-  switch: {
-    choke_score: number;
-    severity: string;
-    is_spof: boolean;
-    downstream_impacted: number;
-    bottleneck_tags: string[];
-    recommended_actions: string[];
-  };
-  constrained_links: Array<{
-    if_descr: string;
-    utilization_pct: number | null;
-    choke_score: number;
-    bottleneck_tags: string[];
-  }>;
-}
-
 interface ConnectionDiagResult {
   steps: Array<{ name: string; success: boolean; detail: string }>;
   overall_success: boolean;
@@ -138,7 +121,6 @@ export default function DeviceDetail() {
   const toast = useToast();
 
   const [overview, setOverview] = useState<DeviceOverview | null>(null);
-  const [choke, setChoke] = useState<DeviceChokeSummary | null>(null);
   const [hours, setHours] = useState(72);
   const [loading, setLoading] = useState(true);
   const [kindFilter, setKindFilter] = useState<DeviceTimelineEvent["kind"] | "all">("all");
@@ -155,6 +137,8 @@ export default function DeviceDetail() {
   const [hideTrunks, setHideTrunks] = useState(true);
   const [advisories, setAdvisories] = useState<DeviceAdvisory[]>([]);
   const [cyclingPort, setCyclingPort] = useState<string | null>(null);
+  const [portTab, setPortTab] = useState<"optical" | "normal">("optical");
+  const [macSearch, setMacSearch] = useState("");
 
   const loadOverview = useCallback(() => {
     if (!deviceId) return;
@@ -164,10 +148,6 @@ export default function DeviceDetail() {
       .then((res) => setOverview(res.data))
       .catch((err) => toast.error(errorMessage(err, "Failed to load device overview")))
       .finally(() => setLoading(false));
-    api
-      .get<DeviceChokeSummary>(`/choke-points/devices/${deviceId}`, { params: { lookback_hours: Math.min(168, hours) } })
-      .then((res) => setChoke(res.data))
-      .catch(() => setChoke(null));
     api
       .get<OpticalReading[]>(`/devices/${deviceId}/optics`)
       .then((res) => setOptics(res.data))
@@ -286,8 +266,22 @@ export default function DeviceDetail() {
   const healthColor = overview.health?.health_color || "unknown";
   const events = overview.timeline.filter((e) => kindFilter === "all" || e.kind === kindFilter);
 
+  // Separate real optical transceivers (fiber interfaces or non-zero DOM telemetry)
+  // from normal copper/unpopulated ports reporting 0 dBm / 0°C.
+  const isOpticalPort = (o: OpticalReading) => {
+    const name = (o.interface_name || "").toLowerCase();
+    const looksFiber = /^(xe|et|te|fo|hu|twe|sfp|qsfp|xge|10ge|25ge|40ge|100ge|fc)/.test(name);
+    const hasSignal =
+      (o.rx_power_dbm != null && o.rx_power_dbm !== 0) ||
+      (o.tx_power_dbm != null && o.tx_power_dbm !== 0) ||
+      (o.temperature_c != null && o.temperature_c !== 0);
+    return looksFiber || hasSignal;
+  };
+  const opticalPorts = optics.filter(isOpticalPort);
+  const normalPorts = optics.filter((o) => !isOpticalPort(o));
+
   return (
-    <div className="p-6 space-y-6 max-w-5xl mx-auto">
+    <div className="p-6 space-y-6 w-full">
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <button
@@ -455,38 +449,6 @@ export default function DeviceDetail() {
         <StatCard label={`Config Changes (${hours}h)`} value={overview.deployment_count} accent="blue" />
       </div>
 
-      {choke && (
-        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm flex items-start justify-between gap-4 flex-wrap">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-400">Choke-Point Profile</span>
-              <span className="font-mono text-xs font-bold text-navy dark:text-white">
-                Score {choke.switch.choke_score}/100 ({choke.switch.severity})
-              </span>
-              {choke.switch.is_spof && (
-                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-red-50 text-riskcrit border border-red-200 dark:bg-red-950/40 dark:border-red-800">
-                  SPOF · {choke.switch.downstream_impacted} downstream
-                </span>
-              )}
-            </div>
-            {choke.switch.bottleneck_tags.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5">
-                {choke.switch.bottleneck_tags.map((t) => (
-                  <span key={t} className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
-                    {t}
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <p className="text-xs text-slate-400">No active bottleneck tags detected on this device.</p>
-            )}
-          </div>
-          <Link to="/choke-points" className="text-xs font-semibold text-brandblue hover:underline shrink-0">
-            Choke-Point Monitor →
-          </Link>
-        </div>
-      )}
-
       {advisories.length > 0 && (
         <div className="bg-red-50 dark:bg-red-950/20 rounded-xl border border-red-200 dark:border-red-800 p-4 shadow-sm space-y-2">
           <div className="flex items-center justify-between gap-2">
@@ -515,50 +477,104 @@ export default function DeviceDetail() {
         </div>
       )}
 
-      {/* Optical Transceivers (DOM) & End-Host MAC / Switchport Tracker */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm space-y-3">
-          <div className="flex items-center justify-between gap-2">
+      {/* Optical Transceivers (DOM) — separated from normal/copper ports, full width */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-3 flex-wrap">
             <h2 className="font-semibold text-navy dark:text-white text-sm">
-              Optical Transceivers (DOM) ({optics.length})
+              Transceivers &amp; Port Telemetry
             </h2>
-            <button
-              onClick={runOpticsPoll}
-              disabled={opticsBusy}
-              className="text-xs font-semibold px-2.5 py-1 rounded border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
-            >
-              {opticsBusy ? "Polling…" : "Poll Optics"}
-            </button>
+            <div className="flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setPortTab("optical")}
+                className={`px-3 py-1 rounded-md font-semibold transition-colors ${
+                  portTab === "optical"
+                    ? "bg-white dark:bg-slate-700 text-navy dark:text-white shadow-sm"
+                    : "text-slate-500 hover:text-navy dark:hover:text-white"
+                }`}
+              >
+                Optical Transceivers ({opticalPorts.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPortTab("normal")}
+                className={`px-3 py-1 rounded-md font-semibold transition-colors ${
+                  portTab === "normal"
+                    ? "bg-white dark:bg-slate-700 text-navy dark:text-white shadow-sm"
+                    : "text-slate-500 hover:text-navy dark:hover:text-white"
+                }`}
+              >
+                Copper / Unpopulated ({normalPorts.length})
+              </button>
+            </div>
           </div>
-          {optics.length === 0 ? (
-            <p className="text-xs text-slate-400">No optical DOM readings recorded yet.</p>
-          ) : (
-            <div className="overflow-x-auto">
+          <button
+            onClick={runOpticsPoll}
+            disabled={opticsBusy}
+            className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+          >
+            {opticsBusy ? "Polling…" : "Poll Optics"}
+          </button>
+        </div>
+
+        {(() => {
+          const rows = portTab === "optical" ? opticalPorts : normalPorts;
+          if (rows.length === 0) {
+            return (
+              <p className="px-5 py-8 text-center text-xs text-slate-400">
+                {portTab === "optical"
+                  ? "No active fiber/SFP optical transceivers detected with DOM telemetry on this device."
+                  : "No normal/copper or unpopulated ports reported."}
+              </p>
+            );
+          }
+          return (
+            <div className="overflow-x-auto max-h-80 overflow-y-auto">
               <table className="w-full text-xs">
-                <thead>
-                  <tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                    <th className="py-1.5 pr-2">Port</th>
-                    <th className="py-1.5 pr-2">Rx dBm</th>
-                    <th className="py-1.5 pr-2">Tx dBm</th>
-                    <th className="py-1.5 pr-2">Temp</th>
-                    <th className="py-1.5">State</th>
+                <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 text-left text-slate-500 dark:text-slate-400 uppercase tracking-wider text-[10px]">
+                  <tr>
+                    <th className="py-2.5 px-5">Interface</th>
+                    <th className="py-2.5 px-4">Type</th>
+                    <th className="py-2.5 px-4">Rx Power (dBm)</th>
+                    <th className="py-2.5 px-4">Tx Power (dBm)</th>
+                    <th className="py-2.5 px-4">Temperature</th>
+                    <th className="py-2.5 px-5 text-right">State</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                  {optics.map((o, idx) => (
-                    <tr key={o.id || `${o.sensor_index}-${idx}`}>
-                      <td className="py-1.5 pr-2 font-semibold text-navy dark:text-white">{o.interface_name}</td>
-                      <td className="py-1.5 pr-2">{o.rx_power_dbm ?? "—"}</td>
-                      <td className="py-1.5 pr-2">{o.tx_power_dbm ?? "—"}</td>
-                      <td className="py-1.5 pr-2">{o.temperature_c != null ? `${o.temperature_c}°C` : "—"}</td>
-                      <td className="py-1.5">
+                  {rows.map((o, idx) => (
+                    <tr
+                      key={o.id || `${o.sensor_index}-${idx}`}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="py-2.5 px-5 font-semibold text-navy dark:text-white">{o.interface_name}</td>
+                      <td className="py-2.5 px-4 font-sans">
                         <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                            portTab === "optical"
+                              ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
+                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                          }`}
+                        >
+                          {portTab === "optical" ? "Optical / SFP" : "Copper / No DOM"}
+                        </span>
+                      </td>
+                      <td className={`py-2.5 px-4 ${o.rx_power_dbm != null && o.rx_power_dbm < -15 && o.rx_power_dbm !== 0 ? "text-red-600 font-bold" : ""}`}>
+                        {o.rx_power_dbm ?? "—"}
+                      </td>
+                      <td className="py-2.5 px-4">{o.tx_power_dbm ?? "—"}</td>
+                      <td className={`py-2.5 px-4 ${o.temperature_c != null && o.temperature_c >= 65 ? "text-amber-600 font-bold" : ""}`}>
+                        {o.temperature_c != null ? `${o.temperature_c}°C` : "—"}
+                      </td>
+                      <td className="py-2.5 px-5 text-right">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-sans font-bold uppercase ${
                             o.status === "critical"
-                              ? "bg-red-100 text-red-700"
+                              ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
                               : o.status === "warning"
-                                ? "bg-amber-100 text-amber-700"
-                                : "bg-green-100 text-green-700"
+                                ? "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                                : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
                           }`}
                         >
                           {o.status}
@@ -569,76 +585,140 @@ export default function DeviceDetail() {
                 </tbody>
               </table>
             </div>
-          )}
-        </div>
+          );
+        })()}
+      </div>
 
-        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4 shadow-sm space-y-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <h2 className="font-semibold text-navy dark:text-white text-sm">
-              End-Host MAC / Port Table ({macEntries.length})
-            </h2>
-            <div className="flex items-center gap-2">
-              <label className="text-[11px] text-slate-500 flex items-center gap-1 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={hideTrunks}
-                  onChange={(e) => setHideTrunks(e.target.checked)}
-                />
-                Access ports only
-              </label>
-              <button
-                onClick={runMacSync}
-                disabled={macBusy}
-                className="text-xs font-semibold px-2.5 py-1 rounded border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
-              >
-                {macBusy ? "Syncing…" : "Sync MACs"}
-              </button>
-            </div>
+      {/* End-Host MAC / Switchport Tracker — full width with search */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 flex-wrap">
+          <h2 className="font-semibold text-navy dark:text-white text-sm">
+            End-Host MAC / Port Table ({macEntries.length})
+          </h2>
+          <div className="flex items-center gap-3 flex-wrap">
+            <input
+              type="text"
+              value={macSearch}
+              onChange={(e) => setMacSearch(e.target.value)}
+              placeholder="Filter port, MAC, IP, or VLAN…"
+              className="text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 w-56 outline-none focus:ring-2 focus:ring-brandblue/40"
+            />
+            <label className="text-xs text-slate-500 flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={hideTrunks}
+                onChange={(e) => setHideTrunks(e.target.checked)}
+                className="rounded border-slate-300 accent-brandblue"
+              />
+              Access ports only
+            </label>
+            <button
+              onClick={runMacSync}
+              disabled={macBusy}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+            >
+              {macBusy ? "Syncing…" : "Sync MACs"}
+            </button>
           </div>
-          {macEntries.length === 0 ? (
-            <p className="text-xs text-slate-400">No MAC entries synced yet.</p>
-          ) : (
-            <div className="overflow-x-auto max-h-60 overflow-y-auto">
+        </div>
+        {(() => {
+          const q = macSearch.trim().toLowerCase();
+          const filteredMacs = q
+            ? macEntries.filter(
+                (m) =>
+                  (m.interface_name || "").toLowerCase().includes(q) ||
+                  (m.mac_address || "").toLowerCase().includes(q) ||
+                  (m.ip_address || "").toLowerCase().includes(q) ||
+                  String(m.vlan_id ?? "").includes(q)
+              )
+            : macEntries;
+          if (filteredMacs.length === 0) {
+            return (
+              <p className="px-5 py-8 text-center text-xs text-slate-400">
+                {macEntries.length === 0 ? "No MAC entries synced yet." : "No entries match your filter."}
+              </p>
+            );
+          }
+          return (
+            <div className="overflow-x-auto max-h-80 overflow-y-auto">
               <table className="w-full text-xs">
-                <thead>
-                  <tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                    <th className="py-1.5 pr-2">Port</th>
-                    <th className="py-1.5 pr-2">MAC</th>
-                    <th className="py-1.5 pr-2">IP</th>
-                    <th className="py-1.5 pr-2">VLAN</th>
-                    {canOperate && <th className="py-1.5 text-right">PoE</th>}
+                <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 text-left text-slate-500 dark:text-slate-400 uppercase tracking-wider text-[10px]">
+                  <tr>
+                    <th className="py-2.5 px-5">Port</th>
+                    <th className="py-2.5 px-4">Mode</th>
+                    <th className="py-2.5 px-4">MAC Address</th>
+                    <th className="py-2.5 px-4">IP Address</th>
+                    <th className="py-2.5 px-4">VLAN</th>
+                    <th className="py-2.5 px-4">PoE</th>
+                    {canOperate && <th className="py-2.5 px-5 text-right">Action</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                  {macEntries.slice(0, 50).map((m, idx) => (
-                    <tr key={m.id || `${m.mac_address}-${idx}`}>
-                      <td className="py-1.5 pr-2 font-semibold text-navy dark:text-white">
-                        {m.interface_name || m.if_index || "—"}
-                        {m.is_trunk && <span className="ml-1 text-[10px] text-slate-400">(trunk)</span>}
-                      </td>
-                      <td className="py-1.5 pr-2">{m.mac_address}</td>
-                      <td className="py-1.5 pr-2">{m.ip_address || "—"}</td>
-                      <td className="py-1.5 pr-2">{m.vlan_id ?? "—"}</td>
-                      {canOperate && (
-                        <td className="py-1.5 text-right">
-                          {m.interface_name && !m.is_trunk && (
-                            <button
-                              onClick={() => cyclePoePort(m.interface_name!)}
-                              disabled={cyclingPort === m.interface_name}
-                              className="text-[10px] font-sans font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 disabled:opacity-50"
-                            >
-                              {cyclingPort === m.interface_name ? "Cycling…" : "Cycle PoE"}
-                            </button>
-                          )}
+                  {filteredMacs.slice(0, 100).map((m, idx) => {
+                    const poeSupported = Boolean(fhrpResult?.poe);
+                    return (
+                      <tr
+                        key={m.id || `${m.mac_address}-${idx}`}
+                        className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <td className="py-2.5 px-5 font-semibold text-navy dark:text-white">
+                          {m.interface_name || m.if_index || "—"}
                         </td>
-                      )}
-                    </tr>
-                  ))}
+                        <td className="py-2.5 px-4 font-sans">
+                          <span
+                            className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                              m.is_trunk
+                                ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                : "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                            }`}
+                          >
+                            {m.is_trunk ? "Trunk" : "Access"}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4">{m.mac_address}</td>
+                        <td className="py-2.5 px-4">{m.ip_address || "—"}</td>
+                        <td className="py-2.5 px-4">{m.vlan_id ?? "—"}</td>
+                        <td className="py-2.5 px-4 font-sans">
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                              !fhrpResult
+                                ? "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                                : poeSupported && !m.is_trunk
+                                  ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                                  : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                            }`}
+                          >
+                            {!fhrpResult ? "Check FHRP/PoE" : poeSupported && !m.is_trunk ? "PoE Capable" : "Non-PoE"}
+                          </span>
+                        </td>
+                        {canOperate && (
+                          <td className="py-2.5 px-5 text-right">
+                            {m.interface_name && !m.is_trunk && poeSupported ? (
+                              <button
+                                onClick={() => cyclePoePort(m.interface_name!)}
+                                disabled={cyclingPort === m.interface_name}
+                                className="text-[10px] font-sans font-semibold px-2.5 py-1 rounded-md bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800 disabled:opacity-50"
+                              >
+                                {cyclingPort === m.interface_name ? "Cycling…" : "Cycle PoE"}
+                              </button>
+                            ) : (
+                              <span className="text-[10px] font-sans text-slate-400">—</span>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
+              {filteredMacs.length > 100 && (
+                <p className="px-5 py-2 text-[11px] text-slate-400 border-t border-slate-100 dark:border-slate-800">
+                  Showing first 100 of {filteredMacs.length} matching entries. Use the filter above to narrow results.
+                </p>
+              )}
             </div>
-          )}
-        </div>
+          );
+        })()}
       </div>
 
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm">

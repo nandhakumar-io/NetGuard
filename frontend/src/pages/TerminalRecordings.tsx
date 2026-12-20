@@ -41,14 +41,25 @@ const PROTOCOL_BADGE: Record<string, string> = {
 function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecording; onClose: () => void }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
   const [records, setRecords] = useState<TerminalRecordingRecord[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
+  const speedRef = useRef(1);
   const [cursor, setCursor] = useState(0); // index of next record to play
+  const [viewMode, setViewMode] = useState<"terminal" | "text">("terminal");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    speedRef.current = speed;
+  }, [speed]);
+
+  useEffect(() => {
+    setRecords(null);
+    setError(null);
+    setPlaying(false);
+    setCursor(0);
     api
       .get<{ id: string; records: TerminalRecordingRecord[] }>(`/terminal-recordings/${recording.id}/transcript`)
       .then((res) => setRecords(res.data.records))
@@ -56,57 +67,66 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
   }, [recording.id]);
 
   useEffect(() => {
-    if (!containerRef.current || termRef.current) return;
+    if (viewMode !== "terminal" || !containerRef.current || termRef.current) return;
     const term = new Terminal({
-      disableStdin: true, // playback only -- never send keystrokes anywhere
+      disableStdin: true,
       cursorBlink: false,
+      scrollback: 10000,
       fontFamily: 'Menlo, Monaco, "Courier New", monospace',
       fontSize: 13,
       theme: { background: "#1e1e2e", foreground: "#cdd6f4", cursor: "#f38ba8" },
     });
-    // Without a fit addon this stayed at xterm's default 80x24 cell grid
-    // sized off whatever font metrics were available at construction time
-    // (often before webfonts/layout settled), which could leave the
-    // canvas laid out at ~0 visible rows inside the 380px container --
-    // the terminal was technically receiving and buffering every write,
-    // just not rendering any of it. Matches the sizing WebTerminal.tsx
-    // (the live session view) already does for the same reason.
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(containerRef.current);
-    fitAddon.fit();
-    const handleResize = () => fitAddon.fit();
-    window.addEventListener("resize", handleResize);
     termRef.current = term;
+    fitRef.current = fitAddon;
+
+    const doFit = () => {
+      try {
+        fitAddon.fit();
+      } catch {
+        // Container may not have non-zero dimensions yet
+      }
+    };
+    const raf = requestAnimationFrame(doFit);
+    const ro = new ResizeObserver(doFit);
+    ro.observe(containerRef.current);
+
     return () => {
-      window.removeEventListener("resize", handleResize);
+      cancelAnimationFrame(raf);
+      ro.disconnect();
       term.dispose();
       termRef.current = null;
+      fitRef.current = null;
     };
-  }, []);
+  }, [viewMode]);
 
-  const writeUpTo = (idx: number) => {
+  const writeUpTo = (idx: number, list: TerminalRecordingRecord[] | null = records) => {
     const term = termRef.current;
-    if (!term || !records) return;
+    if (!term || !list) return;
     for (let i = 0; i < idx; i++) {
-      if (records[i].dir === "out") term.write(records[i].data);
+      if (list[i].dir === "out") term.write(list[i].data);
     }
   };
 
-  // Render the full session the moment its transcript loads, rather than
-  // leaving the terminal blank until the reviewer clicks Play. A reviewer
-  // opening a recording wants to see what happened -- requiring an extra
-  // click before anything appears (with no visual difference between
-  // "nothing captured" and "captured but not played yet") is exactly what
-  // reads as "playback shows an empty terminal" even though the transcript
-  // (confirmed by the raw .jsonl download) has real content. Play/Reset
-  // below still work for scrubbing through the timeline from here.
+  // Render full session cleanly on load (or when switching back to Terminal view).
   useEffect(() => {
-    if (!records || !records.length || !termRef.current) return;
-    writeUpTo(records.length);
-    setCursor(records.length);
+    if (viewMode !== "terminal" || !records || !termRef.current) return;
+    termRef.current.reset();
+    if (records.length === 0) return;
+    const target = cursor > 0 ? cursor : records.length;
+    writeUpTo(target, records);
+    if (cursor === 0) setCursor(records.length);
+    requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        // ignore
+      }
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [records]);
+  }, [records, viewMode]);
 
   const reset = () => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -115,42 +135,42 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
     setPlaying(false);
   };
 
-  const step = (from: number) => {
-    if (!records || from >= records.length) {
+  const step = (from: number, list: TerminalRecordingRecord[]) => {
+    if (from >= list.length) {
       setPlaying(false);
       return;
     }
-    const rec = records[from];
+    const rec = list[from];
     if (rec.dir === "out") termRef.current?.write(rec.data);
     const next = from + 1;
     setCursor(next);
-    if (next >= records.length) {
+    if (next >= list.length) {
       setPlaying(false);
       return;
     }
-    const gap = Math.max(0, records[next].t - rec.t);
-    timerRef.current = setTimeout(() => step(next), (gap * 1000) / speed);
+    // Cap idle pause at 2.5s real-time equivalent so long idle gaps never look frozen.
+    const rawGapMs = Math.max(0, (list[next].t - rec.t) * 1000);
+    const delayMs = Math.min(rawGapMs, 2500) / Math.max(0.25, speedRef.current);
+    timerRef.current = setTimeout(() => step(next, list), Math.max(16, delayMs));
   };
 
   const togglePlay = () => {
-    if (!records) return;
+    if (!records || records.length === 0) return;
+    if (viewMode !== "terminal") setViewMode("terminal");
     if (playing) {
       if (timerRef.current) clearTimeout(timerRef.current);
       setPlaying(false);
       return;
     }
-    // Transcript is auto-rendered up to the end on load, so cursor already
-    // sits at records.length the first time someone presses the button --
-    // without this, "Replay" would immediately no-op (from >= length) and
-    // look exactly like the "empty terminal" bug this is fixing.
     if (cursor >= records.length) {
       termRef.current?.reset();
+      setCursor(0);
       setPlaying(true);
-      step(0);
+      step(0, records);
       return;
     }
     setPlaying(true);
-    step(cursor);
+    step(cursor, records);
   };
 
   const seekFraction = (frac: number) => {
@@ -159,7 +179,7 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
     setPlaying(false);
     termRef.current?.reset();
     const idx = Math.round(frac * records.length);
-    writeUpTo(idx);
+    writeUpTo(idx, records);
     setCursor(idx);
   };
 
@@ -169,13 +189,24 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
   const currentTime = records && cursor > 0 && cursor <= records.length ? records[Math.min(cursor, records.length) - 1].t : 0;
   const progress = totalDuration > 0 ? currentTime / totalDuration : 0;
 
+  const plainTextTranscript = useMemo(() => {
+    if (!records) return "";
+    // Strip ANSI escape sequences for readable plain-text review/copy.
+    // eslint-disable-next-line no-control-regex
+    const ansiRe = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+    return records
+      .filter((r) => r.dir === "out")
+      .map((r) => r.data.replace(ansiRe, "").replace(/\r\r\n/g, "\n").replace(/\r\n/g, "\n").replace(/\r/g, ""))
+      .join("");
+  }, [records]);
+
   return (
     <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4" onClick={onClose}>
       <div
-        className="bg-navy rounded-xl w-full max-w-3xl shadow-2xl overflow-hidden"
+        className="bg-navy rounded-xl w-full max-w-4xl shadow-2xl overflow-hidden border border-white/10"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-4 py-3 bg-slate-900/40 border-b border-white/10">
+        <div className="flex items-center justify-between px-4 py-3 bg-slate-900/60 border-b border-white/10 gap-3 flex-wrap">
           <div>
             <p className="text-white font-semibold text-sm">
               {recording.device_hostname || recording.device_id} · {recording.actor_email}
@@ -185,25 +216,53 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
               {recording.redacted && <span className="ml-2 text-amber-400">Redacted content detected</span>}
             </p>
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-white text-xl leading-none px-2">
-            ×
-          </button>
+          <div className="flex items-center gap-2">
+            <div className="flex rounded-lg bg-slate-800/80 p-0.5 border border-white/10 text-xs">
+              <button
+                onClick={() => setViewMode("terminal")}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${viewMode === "terminal" ? "bg-brandblue text-white" : "text-slate-300 hover:text-white"}`}
+              >
+                Terminal
+              </button>
+              <button
+                onClick={() => {
+                  if (timerRef.current) clearTimeout(timerRef.current);
+                  setPlaying(false);
+                  setViewMode("text");
+                }}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${viewMode === "text" ? "bg-brandblue text-white" : "text-slate-300 hover:text-white"}`}
+              >
+                Plain Text
+              </button>
+            </div>
+            <button onClick={onClose} className="text-slate-400 hover:text-white text-xl leading-none px-2">
+              ×
+            </button>
+          </div>
         </div>
 
-        <div ref={containerRef} className="px-3 py-2" style={{ height: 380 }} />
-
-        {error && <p className="text-red-400 text-xs px-4 pb-2">{error}</p>}
-        {!error && !records && <p className="text-slate-400 text-xs px-4 pb-2">Loading transcript…</p>}
-
-        {records && records.length === 0 && (
-          <p className="text-slate-400 text-xs px-4 pb-3">No output captured for this session.</p>
+        {viewMode === "terminal" ? (
+          <div className="bg-[#1e1e2e] px-3 py-2">
+            <div ref={containerRef} className="w-full" style={{ height: 420 }} />
+          </div>
+        ) : (
+          <pre className="bg-[#1e1e2e] text-slate-200 font-mono text-xs p-4 overflow-auto whitespace-pre-wrap break-words" style={{ height: 436 }}>
+            {plainTextTranscript || (records ? "No output captured for this session." : "Loading transcript…")}
+          </pre>
         )}
 
-        {records && records.length > 0 && (
-          <div className="px-4 pb-3 pt-1 flex items-center gap-3">
+        {error && <p className="text-red-400 text-xs px-4 pt-2 pb-1">{error}</p>}
+        {!error && !records && <p className="text-slate-400 text-xs px-4 pt-2 pb-1">Loading transcript…</p>}
+
+        {records && records.length === 0 && (
+          <p className="text-slate-400 text-xs px-4 pt-2 pb-2">No output captured for this session.</p>
+        )}
+
+        {records && records.length > 0 && viewMode === "terminal" && (
+          <div className="px-4 py-2.5 flex items-center gap-3 border-t border-white/10 bg-slate-900/40">
             <button
               onClick={togglePlay}
-              className="bg-brandblue text-white rounded-lg px-3 py-1.5 text-xs font-semibold hover:opacity-90 min-w-[64px]"
+              className="bg-brandblue text-white rounded-lg px-3 py-1.5 text-xs font-semibold hover:opacity-90 min-w-[68px]"
             >
               {playing ? "Pause" : cursor >= records.length ? "Replay" : "Play"}
             </button>
@@ -219,7 +278,7 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
               className="flex-1 accent-brandblue"
             />
             <span className="text-slate-400 text-xs whitespace-nowrap tabular-nums">
-              {Math.round(currentTime)}s / {Math.round(totalDuration)}s
+              {currentTime.toFixed(1)}s / {totalDuration.toFixed(1)}s
             </span>
             <select
               value={speed}
@@ -235,7 +294,7 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
           </div>
         )}
 
-        <div className="px-4 pb-3">
+        <div className="px-4 py-2.5 flex items-center justify-between border-t border-white/10 bg-slate-900/60">
           <button
             onClick={async () => {
               try {
@@ -257,6 +316,11 @@ function PlaybackModal({ recording, onClose }: { recording: TerminalSessionRecor
           >
             Download raw transcript (.jsonl)
           </button>
+          {records && (
+            <span className="text-[11px] text-slate-400 tabular-nums">
+              {records.length} event{records.length === 1 ? "" : "s"}
+            </span>
+          )}
         </div>
       </div>
     </div>

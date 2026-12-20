@@ -149,10 +149,6 @@ const groups: NavGroup[] = [
         icon: <svg {...iconProps}><circle cx="12" cy="5" r="2" /><circle cx="5" cy="19" r="2" /><circle cx="19" cy="19" r="2" /><path d="M12 7v6M12 13l-5.5 4M12 13l5.5 4" /></svg>,
       },
       {
-        to: "/choke-points", label: "Choke-Point Monitor",
-        icon: <svg {...iconProps}><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" /></svg>,
-      },
-      {
         to: "/path-trace", label: "Path Trace",
         icon: <svg {...iconProps}><circle cx="5" cy="6" r="2" /><circle cx="19" cy="18" r="2" /><path d="M5 8v4a4 4 0 004 4h6" /></svg>,
       },

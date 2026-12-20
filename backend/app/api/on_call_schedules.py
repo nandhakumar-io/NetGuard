@@ -32,6 +32,29 @@ from app.services import on_call_service
 router = APIRouter(prefix="/on-call-schedules", tags=["on-call-schedules"])
 
 
+@router.get("/engineers")
+def list_available_engineers(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
+    """Return active engineers/users for on-call & escalation dropdown selectors.
+
+    Exposes only non-sensitive display/routing fields (no hashes or secrets).
+    """
+    users = (
+        db.query(User)
+        .filter(User.is_active == "true")
+        .order_by(User.full_name.asc().nullslast(), User.email.asc())
+        .all()
+    )
+    return [
+        {
+            "id": str(u.id),
+            "email": u.email,
+            "full_name": u.full_name or u.email,
+            "role": u.role.value if hasattr(u.role, "value") else str(u.role),
+        }
+        for u in users
+    ]
+
+
 @router.get("", response_model=list[OnCallScheduleRead])
 def list_schedules(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
     return db.query(OnCallSchedule).order_by(OnCallSchedule.name).all()

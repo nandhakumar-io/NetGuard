@@ -11,7 +11,6 @@ from app.api import (
     captures,
     change_requests,
     chatops,
-    choke_points,
     cloud,
     compliance_baselines,
     config_intents,
@@ -115,6 +114,5 @@ api_router.include_router(network_discovery.router)
 api_router.include_router(tenant_digest.router)
 api_router.include_router(wireless.router)
 api_router.include_router(cloud.router)
-api_router.include_router(choke_points.router)
 api_router.include_router(captures.router)
 api_router.include_router(rag_chat.router)

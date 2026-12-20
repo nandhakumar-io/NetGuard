@@ -224,12 +224,62 @@ export default function IPAMPage() {
         {canManage && (
           <button
             onClick={openNew}
-            className="px-4 py-2 bg-blue-600 text-white rounded-md text-sm font-medium hover:bg-blue-700"
+            className="px-4 py-2 bg-brandblue text-white rounded-lg text-sm font-semibold hover:bg-navy shadow-sm transition-colors"
           >
-            Add subnet
+            + Add subnet
           </button>
         )}
       </div>
+
+      {/* IPAM Summary KPIs */}
+      {(() => {
+        const totalSubnets = subnets.length;
+        const totalCapacity = subnets.reduce((acc, s) => acc + (s.usable_addresses ?? 0), 0);
+        const totalUsed = subnets.reduce((acc, s) => acc + (s.used_count ?? 0), 0);
+        const overallPct = totalCapacity > 0 ? Math.round((totalUsed / totalCapacity) * 100) : 0;
+        const conflictCount = conflicts.conflicts.length;
+        const staleCount = staleReservations.length;
+        return (
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+            <div className="rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-4 shadow-sm">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Subnets</div>
+              <div className="text-2xl font-black tabular-nums text-navy dark:text-white mt-1">{totalSubnets}</div>
+              <div className="text-[11px] text-slate-400 mt-0.5">{sites.length} site{sites.length === 1 ? "" : "s"}</div>
+            </div>
+            <div className="rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-4 shadow-sm">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Allocated / Capacity</div>
+              <div className="text-2xl font-black tabular-nums text-navy dark:text-white mt-1">
+                {totalUsed.toLocaleString()}
+                <span className="text-sm font-semibold text-slate-400"> / {totalCapacity.toLocaleString()}</span>
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">usable host IPs</div>
+            </div>
+            <div className="rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-4 shadow-sm">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Utilization</div>
+              <div className={`text-2xl font-black tabular-nums mt-1 ${overallPct >= 90 ? "text-riskcrit" : overallPct >= 75 ? "text-riskmed" : "text-risklow"}`}>
+                {overallPct}%
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-700 mt-1.5 overflow-hidden">
+                <div className={`h-full rounded-full ${utilizationColor(overallPct)}`} style={{ width: `${Math.min(100, overallPct)}%` }} />
+              </div>
+            </div>
+            <div className="rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-4 shadow-sm">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">IP Conflicts</div>
+              <div className={`text-2xl font-black tabular-nums mt-1 ${conflictCount > 0 ? "text-riskcrit" : "text-risklow"}`}>
+                {conflictCount}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">duplicate assignments</div>
+            </div>
+            <div className="rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-4 shadow-sm">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Stale Reservations</div>
+              <div className={`text-2xl font-black tabular-nums mt-1 ${staleCount > 0 ? "text-riskmed" : "text-navy dark:text-white"}`}>
+                {staleCount}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">candidates to reclaim</div>
+            </div>
+          </div>
+        );
+      })()}
 
       {conflictsError && (
         <div className="rounded-xl border border-riskcrit/30 bg-riskcrit/5 p-4 flex items-center justify-between">
@@ -751,6 +801,7 @@ function SubnetDetailModal({
               <thead>
                 <tr className="text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide border-b border-slate-200 dark:border-slate-700">
                   <th className="px-3 py-2">IP</th>
+                  <th className="px-3 py-2">MAC</th>
                   <th className="px-3 py-2">State</th>
                   <th className="px-3 py-2">Device / Note</th>
                   <th className="px-3 py-2" />
@@ -762,6 +813,16 @@ function SubnetDetailModal({
                   return (
                     <tr key={a.ip_address} className="border-b border-slate-100 dark:border-slate-700/60 last:border-0">
                       <td className="px-3 py-2 font-mono text-slate-700 dark:text-slate-200">{a.ip_address}</td>
+                      <td className="px-3 py-2 font-mono text-xs text-slate-500 dark:text-slate-400" title={a.mac_vendor || undefined}>
+                        {a.mac_address ? (
+                          <span>
+                            {a.mac_address}
+                            {a.mac_vendor && <span className="ml-1 font-sans text-[10px] text-slate-400">({a.mac_vendor})</span>}
+                          </span>
+                        ) : (
+                          a.mac_vendor ? <span className="font-sans text-[10px] text-slate-400">{a.mac_vendor}</span> : "—"
+                        )}
+                      </td>
                       <td className="px-3 py-2">
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${stateStyle[a.state]}`}>
                           {a.state}

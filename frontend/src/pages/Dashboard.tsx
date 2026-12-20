@@ -95,17 +95,18 @@ const TIMELINE_TYPE_LABEL: Record<string, string> = {
 };
 
 function groupTimelineEvents(events: TimelineEvent[]): TimelineRow[] {
+  const clean = events.filter((ev) => !(ev.title || "").startsWith("Choke Point:"));
   const counts = new Map<string, number>();
-  for (const ev of events) {
+  for (const ev of clean) {
     if (ev.hostname) counts.set(ev.hostname, (counts.get(ev.hostname) || 0) + 1);
   }
   const seen = new Set<string>();
   const rows: TimelineRow[] = [];
-  for (const ev of events) {
+  for (const ev of clean) {
     if (ev.hostname && (counts.get(ev.hostname) || 0) > TIMELINE_GROUP_THRESHOLD) {
       if (seen.has(ev.hostname)) continue;
       seen.add(ev.hostname);
-      rows.push({ kind: "group", hostname: ev.hostname, events: events.filter((e) => e.hostname === ev.hostname) });
+      rows.push({ kind: "group", hostname: ev.hostname, events: clean.filter((e) => e.hostname === ev.hostname) });
     } else {
       rows.push({ kind: "single", event: ev });
     }
@@ -184,13 +185,13 @@ function StatCard({
 }) {
   const cfg = STAT_ICONS[iconKey];
   return (
-    <Card className="p-5">
-      <div className={`w-9 h-9 rounded-lg ${cfg.bg} ${cfg.fg} flex items-center justify-center mb-4 dark:bg-opacity-20`}>
+    <Card className="p-5 hover:border-brandblue/40 hover:shadow-md transition-all">
+      <div className={`w-9 h-9 rounded-lg ${cfg.bg} ${cfg.fg} flex items-center justify-center mb-3.5 dark:bg-opacity-20`}>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">{cfg.icon}</svg>
       </div>
-      <p className={`text-2xl font-bold ${valueClass}`}>{value}</p>
+      <p className={`text-2xl font-bold tabular-nums leading-tight ${valueClass}`}>{value}</p>
       <p className="text-[11px] font-semibold text-slate-400 dark:text-slate-500 uppercase tracking-wide mt-1">{label}</p>
-      {sublabel && <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">{sublabel}</p>}
+      {sublabel && <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 truncate">{sublabel}</p>}
     </Card>
   );
 }
@@ -230,31 +231,29 @@ const WIDGET_SPAN: Record<string, string> = {
   recent_backups: "sm:col-span-3 lg:col-span-6",
   recent_protocol_operations: "sm:col-span-3 lg:col-span-6",
   group_availability: "sm:col-span-6 lg:col-span-12",
-  whats_changed: "sm:col-span-6 lg:col-span-6",
+  whats_changed: "sm:col-span-6 lg:col-span-12",
 };
 
-interface ChokeSummaryResponse {
-  summary: {
-    total_switches: number;
-    constrained_switches: number;
-    critical_switches: number;
-    spof_switches: number;
-    constrained_links: number;
-  };
-  top_switches: Array<{
-    device_id: string;
-    hostname: string;
-    choke_score: number;
-    severity: string;
-    is_spof: boolean;
-    bottleneck_tags: string[];
-  }>;
+interface DeviceMetricPoint {
+  polled_at: string;
+  cpu_utilization_pct: number | null;
+  memory_utilization_pct: number | null;
+  interface_utilization_pct: number | null;
+  interface_errors: number | null;
+  temperature_celsius: number | null;
+  health_score: number | null;
 }
+
+const HISTORY_RANGES = [
+  { label: "1h", hours: 1 },
+  { label: "6h", hours: 6 },
+  { label: "24h", hours: 24 },
+  { label: "7d", hours: 168 },
+];
 
 export default function Dashboard() {
   const { user } = useAuth();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
-  const [chokeSummary, setChokeSummary] = useState<ChokeSummaryResponse | null>(null);
   const [recentAlerts, setRecentAlerts] = useState<Alert[]>([]);
   const [groupStats, setGroupStats] = useState<GroupStat[]>([]);
   const [availability, setAvailability] = useState<FleetAvailabilitySummary | null>(null);
@@ -262,6 +261,18 @@ export default function Dashboard() {
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [loading, setLoading] = useState(true);
+
+  // --- Per-device metric history selector (replaces fleet-average graph) ---
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [historyHours, setHistoryHours] = useState<number>(24);
+  const [deviceHistory, setDeviceHistory] = useState<DeviceMetricPoint[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [visibleSeries, setVisibleSeries] = useState<{ cpu: boolean; memory: boolean; bandwidth: boolean }>({
+    cpu: true,
+    memory: true,
+    bandwidth: true,
+  });
 
   // --- Dashboard widget customization ---
   const [layout, setLayout] = useState<DashboardLayoutEntry[]>([]);
@@ -317,8 +328,16 @@ export default function Dashboard() {
       .finally(() => setLoading(false));
 
     api
-      .get<ChokeSummaryResponse>("/choke-points/summary")
-      .then((res) => setChokeSummary(res.data))
+      .get<Device[]>("/devices")
+      .then((res) => {
+        const list = res.data || [];
+        setDevices(list);
+        setSelectedDeviceId((prev) => {
+          if (prev && list.some((d) => d.id === prev)) return prev;
+          const onlineDev = list.find((d) => d.status === "online");
+          return onlineDev?.id || list[0]?.id || "";
+        });
+      })
       .catch(() => {});
 
     api.get<Alert[]>("/alerts?status=active&limit=6").then((res) => setRecentAlerts(res.data)).catch(() => {});
@@ -365,6 +384,36 @@ export default function Dashboard() {
     return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!selectedDeviceId) {
+      setDeviceHistory([]);
+      return;
+    }
+    let cancelled = false;
+    setHistoryLoading(true);
+    api
+      .get<DeviceMetricPoint[]>(`/devices/${selectedDeviceId}/metrics/history`, {
+        params: { hours: historyHours, limit: 500 },
+      })
+      .then((res) => {
+        if (!cancelled) setDeviceHistory(res.data || []);
+      })
+      .catch(() => {
+        if (!cancelled) setDeviceHistory([]);
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDeviceId, historyHours]);
+
+  const selectedDevice = useMemo(
+    () => devices.find((d) => d.id === selectedDeviceId) || null,
+    [devices, selectedDeviceId]
+  );
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
@@ -414,13 +463,6 @@ export default function Dashboard() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Link
-            to="/choke-points"
-            className="h-9 px-3 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-brandblue hover:border-brandblue/40 transition-colors"
-            title="Open Campus Choke-Point Monitor"
-          >
-            ⚡ Choke-Points
-          </Link>
           {import.meta.env.VITE_CLOUD_ENABLED === "true" && (
             <Link
               to="/cloud"
@@ -507,43 +549,6 @@ export default function Dashboard() {
         </Link>
       </div>
 
-      {chokeSummary && chokeSummary.summary.total_switches > 0 && (
-        <Card className="p-4 mb-6 flex items-center justify-between gap-4 flex-wrap">
-          <div className="flex items-center gap-4 flex-wrap">
-            <div>
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Campus Choke-Points
-              </p>
-              <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                {chokeSummary.summary.constrained_switches}/{chokeSummary.summary.total_switches} switches constrained
-                {chokeSummary.summary.critical_switches > 0 && (
-                  <span className="text-red-600 ml-2">· {chokeSummary.summary.critical_switches} critical</span>
-                )}
-                {chokeSummary.summary.spof_switches > 0 && (
-                  <span className="text-orange-600 ml-2">· {chokeSummary.summary.spof_switches} SPOF</span>
-                )}
-              </p>
-            </div>
-            {chokeSummary.top_switches.slice(0, 3).map((sw) => (
-              <Link
-                key={sw.device_id}
-                to={`/devices/${sw.device_id}`}
-                className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 hover:border-brandblue transition-colors"
-              >
-                <span className="font-semibold text-navy dark:text-white">{sw.hostname}</span>{" "}
-                <span className="font-mono font-bold text-amber-600">score {sw.choke_score}</span>
-                {sw.bottleneck_tags[0] && (
-                  <span className="ml-1.5 font-mono text-[10px] text-slate-500">{sw.bottleneck_tags[0]}</span>
-                )}
-              </Link>
-            ))}
-          </div>
-          <Link to="/choke-points" className="text-xs font-semibold text-brandblue hover:underline shrink-0">
-            Open Choke-Point Monitor →
-          </Link>
-        </Card>
-      )}
-
       {(() => {
         const widgetContent: Record<string, React.ReactNode> = {
           fleet_health: (
@@ -598,37 +603,186 @@ export default function Dashboard() {
           ),
 
           fleet_history_chart: (
-            <Card className="p-6 h-full">
-              <div className="flex items-center justify-between mb-4">
-                <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide">Fleet History — CPU / Memory / Bandwidth</p>
-                <Link to="/traffic-analysis" className="text-xs text-brandblue font-medium hover:underline">Details →</Link>
+            <Card className="p-6 h-full flex flex-col">
+              <div className="flex items-start justify-between gap-3 flex-wrap mb-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide">
+                    Device Metrics History
+                  </p>
+                  <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
+                    {selectedDevice
+                      ? `Live SNMP history for ${selectedDevice.hostname} (${selectedDevice.ip_address})`
+                      : "Select a device to inspect CPU, memory, and bandwidth over time"}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <select
+                    value={selectedDeviceId}
+                    onChange={(e) => setSelectedDeviceId(e.target.value)}
+                    aria-label="Select device for metrics history"
+                    className="h-8 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 px-2.5 max-w-[210px] outline-none focus:ring-2 focus:ring-brandblue/40"
+                  >
+                    {devices.length === 0 && <option value="">No devices</option>}
+                    {devices.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.status === "online" ? "● " : "○ "}
+                        {d.hostname}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-700">
+                    {HISTORY_RANGES.map((r) => (
+                      <button
+                        key={r.hours}
+                        type="button"
+                        onClick={() => setHistoryHours(r.hours)}
+                        className={`text-[11px] font-bold px-2 py-1 rounded-md transition-colors ${
+                          historyHours === r.hours
+                            ? "bg-white dark:bg-slate-700 text-brandblue dark:text-white shadow-sm"
+                            : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                        }`}
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                  {selectedDevice && (
+                    <Link
+                      to={`/devices/${selectedDevice.id}`}
+                      className="text-xs text-brandblue font-semibold hover:underline whitespace-nowrap"
+                    >
+                      Open →
+                    </Link>
+                  )}
+                </div>
               </div>
-              {(summary?.fleet_health_history?.length ?? 0) === 0 ? (
-                <div className="h-64 flex items-center justify-center text-sm text-slate-400">Not enough polling history yet.</div>
+
+              {/* Quick series toggles + device quick-chips */}
+              <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
+                <div className="flex items-center gap-2">
+                  {(
+                    [
+                      { key: "cpu", label: "CPU", color: "#06B6D4" },
+                      { key: "memory", label: "Memory", color: "#8B5CF6" },
+                      { key: "bandwidth", label: "Bandwidth", color: "#10B981" },
+                    ] as const
+                  ).map((s) => (
+                    <button
+                      key={s.key}
+                      type="button"
+                      onClick={() => setVisibleSeries((prev) => ({ ...prev, [s.key]: !prev[s.key] }))}
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2 py-0.5 rounded-full border transition-all ${
+                        visibleSeries[s.key]
+                          ? "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200"
+                          : "bg-slate-50 dark:bg-slate-800/40 border-transparent text-slate-400 opacity-60 line-through"
+                      }`}
+                    >
+                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: s.color }} />
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+                {devices.length > 1 && devices.length <= 12 && (
+                  <div className="flex items-center gap-1 overflow-x-auto max-w-full">
+                    {devices.slice(0, 5).map((d) => (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => setSelectedDeviceId(d.id)}
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap transition-colors ${
+                          selectedDeviceId === d.id
+                            ? "bg-brandblue/10 border-brandblue/40 text-brandblue"
+                            : "bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 hover:border-slate-300"
+                        }`}
+                      >
+                        {d.hostname}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {historyLoading && deviceHistory.length === 0 ? (
+                <div className="h-60 flex items-center justify-center text-sm text-slate-400">
+                  Loading metrics for {selectedDevice?.hostname || "device"}…
+                </div>
+              ) : deviceHistory.length === 0 ? (
+                <div className="h-60 flex items-center justify-center text-sm text-slate-400">
+                  No polling history in the last {historyHours >= 24 ? `${historyHours / 24}d` : `${historyHours}h`} for this device.
+                </div>
               ) : (
-                <div className="h-64">
+                <div className="h-60 flex-1 min-h-[220px]">
                   <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={summary?.fleet_health_history}>
+                    <AreaChart data={deviceHistory}>
                       <defs>
                         <linearGradient id="cpuFillL" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#06B6D4" stopOpacity={0.25} />
-                          <stop offset="95%" stopColor="#06B6D4" stopOpacity={0.01} />
+                          <stop offset="5%" stopColor="#06B6D4" stopOpacity={0.28} />
+                          <stop offset="95%" stopColor="#06B6D4" stopOpacity={0.02} />
                         </linearGradient>
                         <linearGradient id="memFillL" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#8B5CF6" stopOpacity={0.2} />
-                          <stop offset="95%" stopColor="#8B5CF6" stopOpacity={0.01} />
+                          <stop offset="5%" stopColor="#8B5CF6" stopOpacity={0.22} />
+                          <stop offset="95%" stopColor="#8B5CF6" stopOpacity={0.02} />
+                        </linearGradient>
+                        <linearGradient id="bwFillL" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#10B981" stopOpacity={0.2} />
+                          <stop offset="95%" stopColor="#10B981" stopOpacity={0.02} />
                         </linearGradient>
                       </defs>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" vertical={false} />
-                      <XAxis dataKey="timestamp" tickFormatter={(v) => (v ? new Date(v).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "")} tick={{ fontSize: 10, fill: "#64748B" }} minTickGap={40} axisLine={false} tickLine={false} />
-                      <YAxis tickFormatter={(v) => `${v}%`} tick={{ fontSize: 10, fill: "#64748B" }} width={34} domain={[0, 100]} axisLine={false} tickLine={false} />
-                      <Tooltip
-                        contentStyle={{ background: "#1E293B", border: "1px solid #334155", borderRadius: 8, fontSize: 12, color: "#E2E8F0" }}
-                        formatter={(v: number, name: string) => [`${v?.toFixed?.(1) ?? v}%`, name]}
-                        labelFormatter={(v) => (v ? new Date(v).toLocaleString() : "")}
+                      <CartesianGrid strokeDasharray="3 3" stroke="#94A3B8" strokeOpacity={0.22} vertical={false} />
+                      <XAxis
+                        dataKey="polled_at"
+                        tickFormatter={(v) => {
+                          if (!v) return "";
+                          const d = new Date(v);
+                          if (historyHours > 24) {
+                            return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+                          }
+                          return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+                        }}
+                        tick={{ fontSize: 10, fill: "#64748B" }}
+                        minTickGap={45}
+                        axisLine={false}
+                        tickLine={false}
                       />
-                      <Area type="monotone" dataKey="avg_cpu" name="CPU" stroke="#06B6D4" fill="url(#cpuFillL)" strokeWidth={2} connectNulls />
-                      <Area type="monotone" dataKey="avg_memory" name="Memory" stroke="#8B5CF6" fill="url(#memFillL)" strokeWidth={2} connectNulls />
+                      <YAxis
+                        tickFormatter={(v) => `${v}%`}
+                        tick={{ fontSize: 10, fill: "#64748B" }}
+                        width={36}
+                        domain={[0, 100]}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        contentStyle={{
+                          background: "#0F172A",
+                          border: "1px solid #334155",
+                          borderRadius: 10,
+                          fontSize: 12,
+                          color: "#F1F5F9",
+                        }}
+                        formatter={(v: number, name: string) => [v !== null && v !== undefined ? `${Number(v).toFixed(1)}%` : "—", name]}
+                        labelFormatter={(v) =>
+                          v
+                            ? new Date(v).toLocaleString(undefined, {
+                                weekday: "short",
+                                month: "short",
+                                day: "numeric",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                second: "2-digit",
+                              })
+                            : ""
+                        }
+                      />
+                      {visibleSeries.cpu && (
+                        <Area type="monotone" dataKey="cpu_utilization_pct" name="CPU" stroke="#06B6D4" fill="url(#cpuFillL)" strokeWidth={2} connectNulls dot={false} />
+                      )}
+                      {visibleSeries.memory && (
+                        <Area type="monotone" dataKey="memory_utilization_pct" name="Memory" stroke="#8B5CF6" fill="url(#memFillL)" strokeWidth={2} connectNulls dot={false} />
+                      )}
+                      {visibleSeries.bandwidth && (
+                        <Area type="monotone" dataKey="interface_utilization_pct" name="Bandwidth" stroke="#10B981" fill="url(#bwFillL)" strokeWidth={2} connectNulls dot={false} />
+                      )}
                     </AreaChart>
                   </ResponsiveContainer>
                 </div>

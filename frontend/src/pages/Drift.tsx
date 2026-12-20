@@ -4,6 +4,7 @@ import { BulkApproveResponse, ComplianceBaselineDetail, ComplianceBaselineSummar
 import ConfigDiff from "../components/ConfigDiff";
 import { ImpactClassificationBadge } from "../components/ImpactClassificationBadge";
 import StatCard from "../components/StatCard";
+import ScheduleConfigCard from "../components/ScheduleConfigCard";
 import { useAuth } from "../lib/auth";
 import { useToast, errorMessage } from "../lib/toast";
 import { useConfirm } from "../lib/confirm";
@@ -304,6 +305,15 @@ export default function DriftPage() {
           Detects when a device's live configuration has diverged from its golden config or last known-good backup.
           Scanned nightly, or on demand below.
         </p>
+      </div>
+
+      <div className="mt-5">
+        <ScheduleConfigCard
+          kind="drift"
+          title="Scheduled Drift Monitoring"
+          description="Automatically scan all managed devices against their baseline and raise alerts on configuration divergence."
+          canEdit={canReview}
+        />
       </div>
 
       {summary && (
