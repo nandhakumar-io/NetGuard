@@ -4376,11 +4376,16 @@ export default function Devices() {
                                       </button>
                                       <button
                                         onClick={async () => {
-                                          if (!window.confirm(`Remove ${d.hostname}?`)) return;
+                                          if (!(await confirm(`Remove ${d.hostname}?`, { confirmLabel: "Remove" }))) return;
                                           setDeletingId(d.id);
+                                          setError(null);
                                           try {
-                                            await api.delete(`/devices/${d.id}`);
-                                            setDevices((prev) => prev.filter((x) => x.id !== d.id));
+                                            const outcome = await deleteDeviceWithForceConfirm(d.id, d.hostname);
+                                            if (outcome.result === "deleted") {
+                                              setDevices((prev) => prev.filter((x) => x.id !== d.id));
+                                            } else if (outcome.result === "failed") {
+                                              setError(outcome.detail || `Failed to remove ${d.hostname}.`);
+                                            }
                                           } finally {
                                             setDeletingId(null);
                                           }
