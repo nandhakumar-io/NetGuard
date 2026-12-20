@@ -2,6 +2,7 @@
 # NetGuard One-Command Portable Deployment Script
 # Usage:
 #   ./deploy.sh                         # Generate secure .env (if missing) & start stack
+#   ./deploy.sh --lan-ip 192.168.1.50   # Expose frontend & ntfy on a LAN IP (keeps DB/API local)
 #   ./deploy.sh --domain netguard.local # Also configure URLs/CORS for your domain
 #   ./deploy.sh --env prod              # Set ENVIRONMENT=prod (default: prod)
 #   ./deploy.sh --force                 # Regenerate .env secrets (backs up old .env first)
@@ -13,6 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 DOMAIN=""
+LAN_IP=""
 ENV_NAME="prod"
 FORCE=0
 NO_START=0
@@ -21,6 +23,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --domain)
       DOMAIN="${2:-}"
+      shift 2
+      ;;
+    --lan-ip)
+      LAN_IP="${2:-}"
       shift 2
       ;;
     --env)
@@ -36,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *)
@@ -177,6 +183,69 @@ else
   gen_env
 fi
 
+apply_lan_ip() {
+  python3 - "$LAN_IP" <<'PYEOF'
+import ipaddress
+import os
+import re
+import sys
+from pathlib import Path
+
+raw_ip = sys.argv[1].strip()
+try:
+    ipaddress.ip_address(raw_ip)
+except ValueError:
+    print(f"Error: invalid IP address for --lan-ip: {raw_ip}", file=sys.stderr)
+    sys.exit(1)
+
+env_path = Path(".env")
+lines = env_path.read_text(encoding="utf-8").splitlines()
+kv = {}
+for line in lines:
+    m = re.match(r"^([A-Z0-9_]+)=(.*)$", line)
+    if m:
+        kv[m.group(1)] = m.group(2)
+
+fe_port = kv.get("FRONTEND_PORT") or "6001"
+ntfy_port = kv.get("NTFY_PORT") or "8090"
+
+updates = {
+    "FRONTEND_BIND": "0.0.0.0",
+    "NTFY_BIND": "0.0.0.0",
+    "FRONTEND_URL": f"http://{raw_ip}:{fe_port}",
+    "API_BASE_URL": f"http://{raw_ip}:{fe_port}/api",
+    "CORS_ALLOWED_ORIGINS": f"http://{raw_ip}:{fe_port}",
+    "NTFY_PUBLIC_URL": f"http://{raw_ip}:{ntfy_port}",
+}
+
+out = []
+seen = set()
+for line in lines:
+    m = re.match(r"^([A-Z0-9_]+)=(.*)$", line)
+    if m and m.group(1) in updates:
+        k = m.group(1)
+        out.append(f"{k}={updates[k]}")
+        seen.add(k)
+    else:
+        out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+
+tmp = Path(".env.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(out) + "\n")
+os.replace(tmp, env_path)
+print(f"Configured LAN IP access for {raw_ip} (frontend :{fe_port}, ntfy :{ntfy_port}).")
+print("Database, Redis, NATS, VictoriaMetrics, and API remain bound to 127.0.0.1.")
+PYEOF
+}
+
+if [[ -n "$LAN_IP" ]]; then
+  apply_lan_ip
+fi
+
 echo "Validating docker-compose configuration..."
 docker compose config --quiet
 
@@ -202,11 +271,16 @@ for i in $(seq 1 30); do
   sleep 2
 done
 
+ACCESS_URL="http://localhost:${FRONTEND_PORT}"
+if [[ -n "$LAN_IP" ]]; then
+  ACCESS_URL="http://${LAN_IP}:${FRONTEND_PORT}"
+fi
+
 cat <<EOF
 
 Deployment complete:
-  Frontend : http://localhost:${FRONTEND_PORT}
-  API      : http://localhost:${API_PORT}/health
+  Frontend : ${ACCESS_URL}
+  API      : http://localhost:${API_PORT}/health (internal)
   Secrets  : stored securely in .env (permissions 0600 — never commit to git)
 
 Next steps:

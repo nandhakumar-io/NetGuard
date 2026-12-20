@@ -700,7 +700,7 @@ services:
         VITE_CLOUD_ENABLED: ${VITE_CLOUD_ENABLED:-false}
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${FRONTEND_PORT:-6001}:8080"
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-6001}:8080"
     depends_on:
       api:
         condition: service_healthy

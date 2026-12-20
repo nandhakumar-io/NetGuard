@@ -1,52 +1,137 @@
-# NetGuard6 test-suite fixes
+# NetGuard — Network Operations & Monitoring Console
 
-Drop these files into the matching paths under `backend/`. Verified with
-`python3 -m pytest -q` from `backend/`: 291 passed, 1 pre-existing
-unrelated failure (`test_device_credential_key_scoping.py`, not touched
-by these changes).
+NetGuard is a self-hosted network operations platform combining device inventory, live telemetry, configuration backups & drift detection, IPAM, topology & path tracing, alerting (with self-hosted **ntfy** and **Browser Push**), on-call rotations & escalation policies, session recordings, executive PDF reports, and zero-API-key **Local LLM** troubleshooting (RAG).
 
-## Files
+---
 
-- `backend/requirements.txt` — added `respx==0.23.1` (was imported by
-  `tests/test_opa_service.py` but never declared; caused a pytest
-  *collection* error that aborted the whole run and cascaded into every
-  later Jenkins stage being skipped).
+## Prerequisites
 
-- `backend/tests/test_pipeline.py` — `test_pipeline_success_path`'s mock
-  for `device_job_service.submit_job_sync` only stubbed 2 Gateway calls,
-  but the code path now makes 3 (Section 13's mandatory post-deployment
-  verification re-read was added later and the test wasn't updated) —
-  caused `StopIteration`. Also mocks `event_bus.publish_event` in all 4
-  tests (previously unmocked anywhere in this file — see event_bus.py
-  below for why that matters).
+- **Docker** (with the `docker compose` v2 plugin)
+- **Python 3** (used by `deploy.sh` to generate cryptographically secure secrets; optional `cryptography` package enables automatic ES256 VAPID key generation for browser push)
+- **curl** (for post-start health checks)
 
-- `backend/tests/test_batfish_service.py` — replaced the deprecated
-  `asyncio.get_event_loop().run_until_complete(...)` pattern (3 call
-  sites) with `asyncio.run(...)`. The old pattern depends on there being
-  a "current" event loop already set for the thread, which becomes
-  unreliable depending on what other test modules ran earlier in the
-  same session — was intermittently raising
-  `RuntimeError: There is no current event loop in thread 'MainThread'`.
+---
 
-- `backend/tests/conftest.py` — **new file**. Autouse fixture that resets
-  `event_bus`'s background NATS-publisher singleton after every test, so
-  a test that forgets to mock `event_bus.publish_event` fails on its own
-  instead of leaking a daemon thread that keeps retrying a real NATS
-  connection in the background for the rest of the pytest session and
-  intermittently breaking unrelated, later-running tests.
+## Quick Start (One-Command Deployment)
 
-- `backend/app/services/event_bus.py` — added `_PublisherLoop.reset()` /
-  module-level `reset_publisher()`, used by the new conftest fixture.
-  Gracefully drains any in-flight fire-and-forget publish before tearing
-  down the loop/thread/connection.
+Use the included [`deploy.sh`](deploy.sh) script to generate a secure `.env`, validate `docker-compose.yaml`, build and start the stack, and wait for `/health`:
 
-## Known follow-up (not fixed here, out of scope of what was asked)
+```bash
+git clone <your-repo-url> NetGuard
+cd NetGuard
 
-- `test_device_credential_key_scoping.py::test_stale_unscoped_rotation_module_is_not_importable_by_the_app`
-  fails on a clean run of the full suite — pre-existing, unrelated to any
-  of the above.
-- A couple of other test files call the real (unmocked) `event_bus.publish_event`
-  and occasionally print a harmless `Task was destroyed but it is pending`
-  warning during teardown. Doesn't fail anything; worth an audit later to
-  mock `event_bus` consistently wherever `pipeline_service`/similar are
-  exercised, the same way `test_pipeline.py` now does.
+# Generate secure random secrets in .env (mode 0600) and start all services
+./deploy.sh
+```
+
+### Useful `deploy.sh` Options
+
+```bash
+# Access NetGuard directly by server IP (e.g. http://192.168.1.50:6001)
+# Keeps PostgreSQL, Redis, NATS, VictoriaMetrics, and API on 127.0.0.1
+./deploy.sh --lan-ip 192.168.1.50
+
+# Configure URLs/CORS/ntfy for your domain
+./deploy.sh --domain netguard.example.com
+
+# Set environment explicitly (default: prod)
+./deploy.sh --env dev
+
+# Only generate/validate .env and docker-compose.yaml without starting containers
+./deploy.sh --no-start
+
+# Regenerate all secrets in .env (automatically backs up the existing .env first)
+./deploy.sh --force
+```
+
+> **Note:** `deploy.sh` never prints generated secret values to stdout and always sets `.env` permissions to `0600`. Never commit `.env` to version control.
+
+---
+
+## Default Service URLs
+
+Once healthy, the core services are available at (default ports from `.env.example`):
+
+| Service | URL | Notes |
+| --- | --- | --- |
+| **Web Console (Frontend)** | `http://localhost:6001` | Main NetGuard UI |
+| **API Health Check** | `http://localhost:8000/health` | FastAPI backend |
+| **ntfy Server** | `http://localhost:8090` | Self-hosted push notifications |
+| **Grafana** | `http://localhost:3000` | Dashboards (see `GRAFANA_ADMIN_*` in `.env`) |
+
+---
+
+## Manual Setup (Alternative to `deploy.sh`)
+
+If you prefer configuring `.env` manually:
+
+```bash
+cp .env.example .env
+chmod 600 .env
+# Edit .env and replace all placeholder secrets/passwords
+docker compose config --quiet
+docker compose up -d --build
+```
+
+Verify the stack is healthy:
+
+```bash
+curl -fsS http://localhost:8000/health
+curl -fsS -o /dev/null -w "%{http_code}\n" http://localhost:6001/
+```
+
+---
+
+## Key Feature Configuration
+
+### 1. Self-Hosted `ntfy` & Browser Push Notifications
+- NetGuard includes a self-hosted `ntfy` container on port `8090` (persistent volume: `netguard_ntfydata`).
+- Browser Push uses **ES256 VAPID** keys (`VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` in `.env`, auto-generated by `./deploy.sh` when host Python has `cryptography`).
+- Navigate to **Alerting → Push Settings** in the UI to subscribe your browser (or install the ntfy mobile/desktop app and subscribe to your alert topic).
+- Browser push requires **HTTPS** in production (or `localhost` during local testing).
+
+### 2. Local LLM for RAG Troubleshooting (No API Key Required)
+- NetGuard supports attaching **Ollama** or any **OpenAI-compatible** local server (LM Studio, vLLM, llama.cpp, LocalAI) directly from **Ask Infra AI → Local LLM**.
+- Default Ollama URL from inside Docker: `http://host.docker.internal:11434`.
+- Admin-only (`NETWORK_ADMIN`) configuration is validated against SSRF (HTTP/HTTPS only; link-local/metadata endpoints blocked) and saved atomically to the persistent backups volume.
+
+### 3. Scheduled Drift Monitoring & Backups
+- Configure recurring schedules directly on **Network Visibility → Drift** and **System → Backups**.
+- Saved schedules persist in `data/backups/.maintenance_schedules.json` (mounted on the `netguard_backups` Docker volume) and are displayed in the **Active Schedule** summary bar beneath the controls.
+- Use **Run Now** to trigger an immediate sweep or fleet backup.
+
+### 4. On-Call Schedules & Escalation Policies
+- Go to **Alerting → On-Call Schedules** to create rotations by selecting active engineers from the dropdowns (no manual email typing required).
+- Go to **Alerting → Escalation Policies** to link an on-call schedule or click engineer chips to toggle fallback escalation targets.
+
+### 5. IPAM Scanning & Path Trace
+- The `api` container grants `NET_RAW` and `NET_ADMIN` capabilities so `nmap`, `traceroute`, and `mtr` work inside the hardened container runtime.
+- IPAM correlates discovered/assigned IP addresses with MAC addresses learned by switch ARP/MAC tracking.
+
+---
+
+## Common Operations
+
+```bash
+# View container status
+docker compose ps
+
+# Follow API or frontend logs
+docker compose logs -f api frontend
+
+# Rebuild and restart after code changes
+docker compose up -d --build api frontend
+
+# Stop stack (preserves named volumes & data)
+docker compose down
+```
+
+---
+
+## Production Security Checklist
+
+- Run NetGuard behind a **TLS reverse proxy** (Nginx, Caddy, or Traefik) so login sessions and browser push are served over HTTPS.
+- Restrict **ntfy (`:8090`)**, **PostgreSQL (`:5432`)**, **Redis (`:6379`)**, **NATS**, and **VictoriaMetrics** to internal networks / firewall rules — do not expose them publicly without authentication.
+- Keep `.env` permissions at `0600` and store an encrypted offline backup of `.env` (losing `SECRET_ENCRYPTION_KEY` makes encrypted device credentials unreadable).
+- Ensure the `netguard_backups`, `netguard_pgdata`, `netguard_ntfydata`, `netguard_recordings`, and `netguard_captures` Docker volumes are backed up regularly.
+- Use strong, unique credentials for `NETWORK_ADMIN` accounts and disable unused accounts promptly.
