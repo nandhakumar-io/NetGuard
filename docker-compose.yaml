@@ -1,3 +1,9 @@
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 x-security-hardening: &security-hardening
   read_only: true
   security_opt:
@@ -6,6 +12,7 @@ x-security-hardening: &security-hardening
     - ALL
   tmpfs:
     - /tmp
+  logging: *default-logging
 
 x-backend-image: &backend-image
   image: ghcr.io/nandhakumar-io/netguard-backend:${BACKEND_TAG:-local}
@@ -48,7 +55,13 @@ services:
       - -c
       - max_connections=200
       - -c
-      - shared_buffers=256MB
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-2GB}
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
@@ -76,6 +89,10 @@ services:
       - SETGID
       - SETUID
       - DAC_OVERRIDE
+    deploy:
+      resources:
+        limits:
+          memory: 2G
     networks:
       - netguard-internal
 
@@ -114,6 +131,11 @@ services:
       - SETUID
       - SETGID
       - CHOWN
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 128M
     networks:
       - netguard-internal
 
@@ -132,6 +154,10 @@ services:
       - SETUID
       - SETGID
       - CHOWN
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-internal
 
@@ -164,6 +190,10 @@ services:
       - SETUID
       - SETGID
       - CHOWN
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-internal
 
@@ -175,7 +205,8 @@ services:
     restart: unless-stopped
     command:
       - --storageDataPath=/storage
-      - --retentionPeriod=90d
+      - --retentionPeriod=${VM_RETENTION_PERIOD:-30d}
+      - --memory.allowedPercent=60
       - --httpListenAddr=:8428
     ports:
       - "127.0.0.1:${VM_PORT:-8428}:8428"
@@ -187,6 +218,10 @@ services:
       timeout: 5s
       retries: 10
     <<: *security-hardening
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
     networks:
       - netguard-internal
 
@@ -219,6 +254,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-edge
       - netguard-internal
@@ -275,6 +315,10 @@ services:
     cap_add:
       - SETUID
       - SETGID
+    deploy:
+      resources:
+        limits:
+          memory: 256M
     networks:
       - netguard-secrets
 
@@ -355,6 +399,9 @@ services:
       start_period: 15s
     deploy:
       replicas: ${API_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 1G
     networks:
       - netguard-edge
       - netguard-internal
@@ -397,6 +444,9 @@ services:
       retries: 3
     deploy:
       replicas: ${DEVICE_GATEWAY_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 1G
     networks:
       - netguard-internal
       - netguard-execution
@@ -430,6 +480,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-internal
 
@@ -463,6 +517,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-internal
 
@@ -482,12 +540,15 @@ services:
         condition: service_healthy
     deploy:
       replicas: ${BEAT_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 256M
     networks:
       - netguard-internal
 
   poller:
     <<: [*backend-image, *security-hardening]
-    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "polling", "--loglevel=info", "--concurrency=16", "--hostname=poller@%h"]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "polling", "--pool=threads", "--loglevel=info", "--concurrency=${POLLER_CONCURRENCY:-16}", "--hostname=poller@%h"]
     env_file:
       - .env
     environment:
@@ -496,12 +557,15 @@ services:
       <<: *worker-depends
     deploy:
       replicas: ${POLLER_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 768M
     networks:
       - netguard-internal
 
   deployer:
     <<: [*backend-image, *security-hardening]
-    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "deploy", "--loglevel=info", "--concurrency=8", "--hostname=deployer@%h"]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "deploy", "--pool=threads", "--loglevel=info", "--concurrency=${DEPLOYER_CONCURRENCY:-8}", "--hostname=deployer@%h"]
     env_file:
       - .env
     environment:
@@ -510,12 +574,15 @@ services:
       <<: *worker-depends
     deploy:
       replicas: ${DEPLOYER_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-internal
 
   firmware:
     <<: [*backend-image, *security-hardening]
-    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "firmware", "--loglevel=info", "--concurrency=2", "--hostname=firmware@%h"]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "firmware", "--pool=threads", "--loglevel=info", "--concurrency=${FIRMWARE_CONCURRENCY:-2}", "--hostname=firmware@%h"]
     env_file:
       - .env
     environment:
@@ -524,12 +591,15 @@ services:
       <<: *worker-depends
     deploy:
       replicas: ${FIRMWARE_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 384M
     networks:
       - netguard-internal
 
   worker:
     <<: [*backend-image, *security-hardening]
-    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "celery", "--loglevel=info", "--concurrency=4", "--hostname=worker@%h"]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "celery", "--loglevel=info", "--concurrency=${WORKER_CONCURRENCY:-2}", "--hostname=worker@%h"]
     env_file:
       - .env
     environment:
@@ -556,6 +626,9 @@ services:
         condition: service_healthy
     deploy:
       replicas: ${WORKER_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 1G
     cap_add:
       - NET_RAW
       - NET_ADMIN
@@ -564,7 +637,7 @@ services:
 
   discovery:
     <<: [*backend-image, *security-hardening]
-    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "discovery", "--loglevel=info", "--concurrency=4", "--hostname=discovery@%h"]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "discovery", "--pool=threads", "--loglevel=info", "--concurrency=${DISCOVERY_CONCURRENCY:-4}", "--hostname=discovery@%h"]
     env_file:
       - .env
     environment:
@@ -573,6 +646,9 @@ services:
       <<: *worker-depends
     deploy:
       replicas: ${DISCOVERY_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 512M
     cap_add:
       - NET_RAW
       - NET_ADMIN
@@ -581,7 +657,7 @@ services:
 
   notifier:
     <<: [*backend-image, *security-hardening]
-    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "notifications,notify", "--loglevel=info", "--concurrency=16", "--hostname=notifier@%h"]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "notifications,notify", "--pool=threads", "--loglevel=info", "--concurrency=${NOTIFIER_CONCURRENCY:-8}", "--hostname=notifier@%h"]
     env_file:
       - .env
     environment:
@@ -590,6 +666,9 @@ services:
       <<: *worker-depends
     deploy:
       replicas: ${NOTIFIER_REPLICAS:-1}
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-internal
 
@@ -619,6 +698,10 @@ services:
       - /tmp
       - /var/cache/nginx
       - /var/run
+    deploy:
+      resources:
+        limits:
+          memory: 128M
     networks:
       - netguard-edge
       - netguard-internal
@@ -653,6 +736,10 @@ services:
       - SETGID
       - SETUID
       - DAC_OVERRIDE
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - netguard-identity
 
@@ -688,6 +775,11 @@ services:
       - SETUID
       - SETGID
       - CHOWN
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 1G
     networks:
       - netguard-edge
       - netguard-identity
@@ -712,6 +804,7 @@ services:
       - CHOWN
       - SETUID
       - SETGID
+    logging: *default-logging
     networks:
       - netguard-internal
     deploy:
@@ -783,6 +876,11 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 2G
     networks:
       - netguard-edge
       - netguard-internal

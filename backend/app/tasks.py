@@ -1536,43 +1536,62 @@ def run_choke_point_monitor_task(self) -> dict[str, int | float]:
     retry_kwargs={"max_retries": 1},
 )
 def run_telemetry_retention_cleanup_task(self) -> dict[str, int]:
-    """Nightly PostgreSQL housekeeping: prunes InterfaceStatus,
-    DeviceStatusHistory, and SyslogMessage rows older than
-    settings.TELEMETRY_RETENTION_DAYS so high-churn 150+ switch event logs
-    never bloat Postgres tables or slow down choke-point flap queries.
+    """Nightly PostgreSQL & capture housekeeping enforcing the 30-day log
+    retention policy: prunes InterfaceStatus, DeviceStatusHistory,
+    SyslogMessage, FlowRecord, ProtocolOperation, and expired PCAP captures
+    so tables stay compact across 150+ switch / AP deployments.
+
+    Note: `audit_logs` is intentionally NOT deleted here because the DB
+    trigger `trg_audit_logs_prevent_tamper` enforces append-only immutability
+    at the application layer; use `scripts/archive_audit_logs.sh` (DB owner)
+    to archive and optionally prune rows older than AUDIT_LOG_RETENTION_DAYS.
     """
     from datetime import timedelta
 
     from app.core.config import settings
     from app.models.device_status_history import DeviceStatusHistory
     from app.models.interface_status import InterfaceStatus
+    from app.models.protocol_operation import ProtocolOperation
     from app.models.syslog_message import SyslogMessage
+    from app.services import capture_service, flow_service
 
-    days = max(1, int(getattr(settings, "TELEMETRY_RETENTION_DAYS", 30)))
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    now = datetime.now(timezone.utc)
+    telemetry_cutoff = now - timedelta(days=max(1, int(getattr(settings, "TELEMETRY_RETENTION_DAYS", 30))))
+    syslog_cutoff = now - timedelta(days=max(1, int(getattr(settings, "SYSLOG_RETENTION_DAYS", 30))))
+    proto_cutoff = now - timedelta(days=max(1, int(getattr(settings, "PROTOCOL_OP_RETENTION_DAYS", 30))))
 
     db = SessionLocal()
     try:
         deleted_if = (
             db.query(InterfaceStatus)
-            .filter(InterfaceStatus.changed_at < cutoff)
+            .filter(InterfaceStatus.changed_at < telemetry_cutoff)
             .delete(synchronize_session=False)
         )
         deleted_dev = (
             db.query(DeviceStatusHistory)
-            .filter(DeviceStatusHistory.changed_at < cutoff)
+            .filter(DeviceStatusHistory.changed_at < telemetry_cutoff)
             .delete(synchronize_session=False)
         )
         deleted_syslog = (
             db.query(SyslogMessage)
-            .filter(SyslogMessage.received_at < cutoff)
+            .filter(SyslogMessage.received_at < syslog_cutoff)
+            .delete(synchronize_session=False)
+        )
+        deleted_proto = (
+            db.query(ProtocolOperation)
+            .filter(ProtocolOperation.created_at < proto_cutoff)
             .delete(synchronize_session=False)
         )
         db.commit()
+        deleted_flows = flow_service.purge_expired(db)
+        deleted_captures = capture_service.prune_expired_captures()
         return {
             "interface_status_deleted": int(deleted_if or 0),
             "device_status_deleted": int(deleted_dev or 0),
             "syslog_deleted": int(deleted_syslog or 0),
+            "protocol_operations_deleted": int(deleted_proto or 0),
+            "flows_deleted": int(deleted_flows or 0),
+            "captures_deleted": int(deleted_captures or 0),
         }
     finally:
         db.close()

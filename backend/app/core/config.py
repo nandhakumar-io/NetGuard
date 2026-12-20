@@ -635,7 +635,7 @@ class Settings(BaseSettings):
     # sweep prunes them -- raw syslog volume is much higher than
     # DeviceMetric rows, so this defaults shorter than
     # SNMP_METRIC_RETENTION_DAYS.
-    SYSLOG_RETENTION_DAYS: int = 14
+    SYSLOG_RETENTION_DAYS: int = 30
 
     # NetFlow v5/v9 + IPFIX collection (traffic-flow visibility -- "top
     # talkers", top conversations, protocol mix, and traffic-aware
@@ -714,7 +714,7 @@ class Settings(BaseSettings):
     # volume (every conversation, not every poll interval), so retention
     # defaults short -- long enough for "what happened this week"
     # top-talker/conversation analysis, not for long-term archival.
-    FLOW_RETENTION_DAYS: int = 7
+    FLOW_RETENTION_DAYS: int = 30
 
     # How often the in-process loop in app.main captures a
     # TopologySnapshot for historical "what changed in the network graph
@@ -1047,6 +1047,11 @@ class Settings(BaseSettings):
     DEVICE_GATEWAY_JOB_TIMEOUT_SECONDS: float = 110.0
     SNMP_BULK_MAX_REPETITIONS: int = 25
     TELEMETRY_RETENTION_DAYS: int = 30
+    PROTOCOL_OP_RETENTION_DAYS: int = 30
+    AUDIT_LOG_RETENTION_DAYS: int = 30
+    # Routine successful SNMP polls happen every minute per device (~216k rows/day
+    # at 150 devices). Failures, rejections, and all non-poll ops stay audited.
+    DEVICE_GATEWAY_AUDIT_POLL_SUCCESS: bool = False
 
     model_config = SettingsConfigDict(env_file=(".env", "../.env"), extra="ignore")
 

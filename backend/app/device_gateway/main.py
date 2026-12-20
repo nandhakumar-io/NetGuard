@@ -123,19 +123,25 @@ async def _handle_message(
                     executed_at=datetime.now(timezone.utc).isoformat(),
                 )
 
-            try:
-                audit_service.record_event(
-                    db,
-                    actor=f"user:{job.requested_by}",
-                    action=f"device_job.{job.operation.value}",
-                    result="success" if result.success else "failure",
-                    device_hostname=device.hostname,
-                    change_request_id=job.change_request_id,
-                    detail=result.error or "",
-                    tenant_id=job.tenant_id,
-                )
-            except Exception:  # noqa: BLE001
-                logger.exception("device_gateway: audit log failed for job %s", job.job_id)
+            should_audit = (
+                job.operation != DeviceOperation.SNMP_POLL
+                or not result.success
+                or bool(getattr(settings, "DEVICE_GATEWAY_AUDIT_POLL_SUCCESS", False))
+            )
+            if should_audit:
+                try:
+                    audit_service.record_event(
+                        db,
+                        actor=f"user:{job.requested_by}",
+                        action=f"device_job.{job.operation.value}",
+                        result="success" if result.success else "failure",
+                        device_hostname=device.hostname,
+                        change_request_id=job.change_request_id,
+                        detail=result.error or "",
+                        tenant_id=job.tenant_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("device_gateway: audit log failed for job %s", job.job_id)
 
             await nc.publish(
                 f"{JOBS_RESULT_SUBJECT_PREFIX}.{job.job_id}",
