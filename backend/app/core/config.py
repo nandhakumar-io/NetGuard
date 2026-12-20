@@ -109,12 +109,14 @@ class Settings(BaseSettings):
             return
 
         problems = []
-        if self.SECRET_KEY == "change-me-to-a-long-random-string":
-            problems.append("SECRET_KEY is still the default placeholder")
+        if self.DEMO_MODE:
+            problems.append("DEMO_MODE=true is not permitted when ENVIRONMENT=production")
+        if self.SECRET_KEY == "change-me-to-a-long-random-string" or len(self.SECRET_KEY) < 32:
+            problems.append("SECRET_KEY is still the default placeholder or shorter than 32 characters")
         if not self.SECRET_ENCRYPTION_KEY:
             problems.append("SECRET_ENCRYPTION_KEY is unset (falls back to a key committed in app/core/crypto.py)")
-        if self.DEVICE_JOB_SIGNING_KEY == "change-me-device-job-signing-key":
-            problems.append("DEVICE_JOB_SIGNING_KEY is still the default placeholder")
+        if self.DEVICE_JOB_SIGNING_KEY == "change-me-device-job-signing-key" or len(self.DEVICE_JOB_SIGNING_KEY) < 32:
+            problems.append("DEVICE_JOB_SIGNING_KEY is still the default placeholder or shorter than 32 characters")
         if self.CORS_ALLOWED_ORIGINS.strip() in ("", "*"):
             problems.append("CORS_ALLOWED_ORIGINS is unset or \"*\" -- set it to your real frontend origin(s)")
         if self.FABRIC_ENABLED and not self.FABRIC_GATEWAY_URL:

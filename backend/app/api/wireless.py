@@ -6,12 +6,15 @@ on-demand poll endpoint so the UI can trigger a refresh without waiting
 for the next scheduled Celery run.
 """
 import datetime as _datetime
+import ipaddress
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.deps import get_current_user, get_tenant_scope, require_roles
+from app.models.user import User, UserRole
 from app.schemas.wireless import (
     WIRELESS_AP_VENDORS,
     UnregisteredApRead,
@@ -22,8 +25,23 @@ from app.schemas.wireless import (
     WirelessSSIDRead,
     WirelessSummary,
 )
+from app.services import audit_service
 
 router = APIRouter(prefix="/wireless", tags=["wireless"])
+WIRELESS_MANAGER_ROLES = require_roles(UserRole.NETWORK_ADMIN)
+
+
+def _validate_probe_ip(ip_str: str) -> None:
+    """Reject loopback, link-local (cloud metadata), unspecified, and multicast targets."""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="AP IP address must be a valid IPv4 or IPv6 address") from exc
+    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+        raise HTTPException(
+            status_code=422,
+            detail="Probing loopback, link-local, unspecified, or multicast addresses is not permitted",
+        )
 
 
 def _ap_to_read(ap, correlation: dict | None = None, device_match: dict | None = None) -> "WirelessAPRead":
@@ -79,15 +97,15 @@ def _ap_to_read(ap, correlation: dict | None = None, device_match: dict | None =
     )
 
 
-def _resolve_controller(db: Session, controller_id: str):
-    """Return the Device for *controller_id*, 404 if not found."""
+def _resolve_controller(db: Session, controller_id: str, tenant_id=None):
+    """Return the Device for *controller_id*, 404 if not found or outside tenant."""
     from app.models.device import Device
     try:
         cid = uuid.UUID(controller_id)
     except ValueError:
         raise HTTPException(status_code=422, detail="controller_id must be a valid UUID")
     device = db.get(Device, cid)
-    if device is None:
+    if device is None or (tenant_id is not None and device.tenant_id != tenant_id):
         raise HTTPException(status_code=404, detail="Controller device not found")
     return device
 
@@ -97,7 +115,11 @@ def _resolve_controller(db: Session, controller_id: str):
 # ---------------------------------------------------------------------------
 
 @router.get("/controllers", summary="List devices with wireless data")
-def list_controllers(db: Session = Depends(get_db)):
+def list_controllers(
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """Returns the distinct set of controller device IDs / hostnames that
     have at least one WirelessAP row -- useful for populating the UI dropdown."""
     from sqlalchemy import distinct
@@ -111,7 +133,11 @@ def list_controllers(db: Session = Depends(get_db)):
     )
     controllers = []
     for (cid,) in rows:
+        if cid is None:
+            continue
         dev = db.get(Device, cid)
+        if tenant_id is not None and (dev is None or dev.tenant_id != tenant_id):
+            continue
         controllers.append({
             "device_id": str(cid),
             "hostname": dev.hostname if dev else None,
@@ -125,9 +151,14 @@ def list_controllers(db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 
 @router.get("/summary/{controller_id}", response_model=WirelessSummary)
-def get_summary(controller_id: str, db: Session = Depends(get_db)):
+def get_summary(
+    controller_id: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     from app.services.wireless_service import get_wireless_summary
-    device = _resolve_controller(db, controller_id)
+    device = _resolve_controller(db, controller_id, tenant_id=tenant_id)
     summary = get_wireless_summary(db, device.id, controller_hostname=device.hostname)
     return summary
 
@@ -137,17 +168,23 @@ def get_summary(controller_id: str, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 
 @router.get("/aps", response_model=list[WirelessAPRead])
-def list_aps(controller_id: str | None = None, db: Session = Depends(get_db)):
+def list_aps(
+    controller_id: str | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """List access points.  Optionally filtered to a single controller."""
+    from app.models.device import Device
     from app.models.wireless import WirelessAP
     from app.services import wireless_service
     q = db.query(WirelessAP)
+    if tenant_id is not None:
+        tenant_dev_ids = db.query(Device.id).filter(Device.tenant_id == tenant_id)
+        q = q.filter(WirelessAP.controller_device_id.in_(tenant_dev_ids))
     if controller_id:
-        try:
-            cid = uuid.UUID(controller_id)
-        except ValueError:
-            raise HTTPException(status_code=422, detail="controller_id must be a valid UUID")
-        q = q.filter(WirelessAP.controller_device_id == cid)
+        device = _resolve_controller(db, controller_id, tenant_id=tenant_id)
+        q = q.filter(WirelessAP.controller_device_id == device.id)
     aps = q.order_by(WirelessAP.ap_name).all()
     # Bulk correlation (one query each, not one per AP card) for
     # switchport location and "already a managed Device" config-backup
@@ -165,22 +202,35 @@ def list_aps(controller_id: str | None = None, db: Session = Depends(get_db)):
     response_model=list[UnregisteredApRead],
     summary="Switchports with an AP-like LLDP neighbor not tracked on this page",
 )
-def list_unregistered_aps(db: Session = Depends(get_db)):
+def list_unregistered_aps(
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """See wireless_service.find_unregistered_aps -- the vendor-agnostic,
     LLDP-based substitute for Cisco AireOS's rogue-AP MIB, useful for a
     fleet without a WLC to poll rogue-AP traps from at all (e.g.
     standalone Ruckus/TP-Link Omada APs)."""
+    from app.models.device import Device
     from app.services import wireless_service
-    return wireless_service.find_unregistered_aps(db)
+    rows = wireless_service.find_unregistered_aps(db)
+    if tenant_id is not None:
+        allowed_ids = {str(r[0]) for r in db.query(Device.id).filter(Device.tenant_id == tenant_id).all()}
+        rows = [r for r in rows if str(r.get("switch_device_id") or "") in allowed_ids]
+    return rows
 
 
 @router.get("/aps/vendors", summary="List supported AP vendors")
-def list_ap_vendors():
+def list_ap_vendors(_: User = Depends(get_current_user)):
     return WIRELESS_AP_VENDORS
 
 
 @router.post("/aps", response_model=WirelessAPRead, status_code=201, summary="Manually add an access point")
-def create_ap(payload: WirelessAPCreate, db: Session = Depends(get_db)):
+def create_ap(
+    payload: WirelessAPCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(WIRELESS_MANAGER_ROLES),
+):
     """Add an AP by hand -- for standalone/unmanaged gear (TP-Link,
     Ruckus, Ubiquiti, MikroTik, etc.) that isn't behind an SNMP-polled
     WLC and therefore would never show up via poll_wireless_controller."""
@@ -210,6 +260,15 @@ def create_ap(payload: WirelessAPCreate, db: Session = Depends(get_db)):
     db.add(ap)
     db.commit()
     db.refresh(ap)
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action="wireless.ap_created",
+        result="success",
+        device_hostname=ap.ap_name,
+        detail=f"vendor={ap.vendor}",
+    )
     return _ap_to_read(ap)
 
 
@@ -219,7 +278,11 @@ def create_ap(payload: WirelessAPCreate, db: Session = Depends(get_db)):
     status_code=201,
     summary="Import a Discovery-scan host as a wireless AP",
 )
-def create_ap_from_discovery(host_id: str, db: Session = Depends(get_db)):
+def create_ap_from_discovery(
+    host_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(WIRELESS_MANAGER_ROLES),
+):
     """For a DiscoveredHost that's a standalone AP (Ruckus/TP-Link Omada/
     Ubiquiti/etc with no WLC to poll) -- pre-fills vendor and a best-effort
     model from the sysDescr/OUI guess Discovery already made, same as the
@@ -239,11 +302,25 @@ def create_ap_from_discovery(host_id: str, db: Session = Depends(get_db)):
         ap = wireless_service.import_ap_from_discovered_host(db, host)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action="wireless.ap_imported_from_discovery",
+        result="success",
+        device_hostname=ap.ap_name,
+        detail=f"host_id={hid}",
+    )
     return _ap_to_read(ap)
 
 
 @router.patch("/aps/{ap_id}", response_model=WirelessAPRead, summary="Edit an access point")
-def update_ap(ap_id: str, payload: WirelessAPUpdate, db: Session = Depends(get_db)):
+def update_ap(
+    ap_id: str,
+    payload: WirelessAPUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(WIRELESS_MANAGER_ROLES),
+):
     from app.models.wireless import WirelessAP
 
     try:
@@ -264,6 +341,15 @@ def update_ap(ap_id: str, payload: WirelessAPUpdate, db: Session = Depends(get_d
         setattr(ap, field, value)
     db.commit()
     db.refresh(ap)
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action="wireless.ap_updated",
+        result="success",
+        device_hostname=ap.ap_name,
+        detail=f"fields={','.join(sorted(data.keys()))}",
+    )
     return _ap_to_read(ap)
 
 
@@ -272,7 +358,12 @@ def update_ap(ap_id: str, payload: WirelessAPUpdate, db: Session = Depends(get_d
     response_model=WirelessAPRead,
     summary="Set a standalone AP's own SNMP credentials",
 )
-def set_ap_snmp_credentials(ap_id: str, payload: WirelessAPSnmpCredentials, db: Session = Depends(get_db)):
+def set_ap_snmp_credentials(
+    ap_id: str,
+    payload: WirelessAPSnmpCredentials,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(WIRELESS_MANAGER_ROLES),
+):
     """Lets a manually-added AP (Ruckus/TP-Link/MikroTik, source="manual")
     carry its own SNMP creds so poll_standalone_ap can poll it without
     requiring a duplicate Device entry at the same IP -- see
@@ -326,11 +417,24 @@ def set_ap_snmp_credentials(ap_id: str, payload: WirelessAPSnmpCredentials, db: 
 
     db.commit()
     db.refresh(ap)
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action="wireless.ap_snmp_credentials_updated",
+        result="success",
+        device_hostname=ap.ap_name,
+        detail=f"fields={','.join(sorted(data.keys()))}",
+    )
     return _ap_to_read(ap)
 
 
 @router.delete("/aps/{ap_id}", status_code=204, summary="Remove an access point")
-def delete_ap(ap_id: str, db: Session = Depends(get_db)):
+def delete_ap(
+    ap_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(WIRELESS_MANAGER_ROLES),
+):
     from app.models.wireless import WirelessAP
 
     try:
@@ -345,8 +449,18 @@ def delete_ap(ap_id: str, db: Session = Depends(get_db)):
             status_code=409,
             detail="This AP is managed by an SNMP-polled controller -- remove it from the WLC or wait for it to age out instead of deleting it here.",
         )
+    ap_name = ap.ap_name
     db.delete(ap)
     db.commit()
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action="wireless.ap_deleted",
+        result="success",
+        device_hostname=ap_name,
+        detail=f"ap_id={aid}",
+    )
     return None
 
 
@@ -355,16 +469,22 @@ def delete_ap(ap_id: str, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 
 @router.get("/ssids", response_model=list[WirelessSSIDRead])
-def list_ssids(controller_id: str | None = None, db: Session = Depends(get_db)):
+def list_ssids(
+    controller_id: str | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """List SSID profiles.  Optionally filtered to a single controller."""
+    from app.models.device import Device
     from app.models.wireless import WirelessSSID
     q = db.query(WirelessSSID)
+    if tenant_id is not None:
+        tenant_dev_ids = db.query(Device.id).filter(Device.tenant_id == tenant_id)
+        q = q.filter(WirelessSSID.controller_device_id.in_(tenant_dev_ids))
     if controller_id:
-        try:
-            cid = uuid.UUID(controller_id)
-        except ValueError:
-            raise HTTPException(status_code=422, detail="controller_id must be a valid UUID")
-        q = q.filter(WirelessSSID.controller_device_id == cid)
+        device = _resolve_controller(db, controller_id, tenant_id=tenant_id)
+        q = q.filter(WirelessSSID.controller_device_id == device.id)
     ssids = q.order_by(WirelessSSID.ssid_name).all()
 
     result = []
@@ -390,7 +510,11 @@ def list_ssids(controller_id: str | None = None, db: Session = Depends(get_db)):
     response_model=list[WirelessSSIDRead],
     summary="SSIDs running Open/WEP/WPA1-TKIP security",
 )
-def list_weak_security_ssids(db: Session = Depends(get_db)):
+def list_weak_security_ssids(
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """Backs the Wireless page's "Weak SSID Security" panel (paired with
     the existing rogue-AP panel) -- every currently-enabled SSID whose
     last poll classified it as Open, WEP, or WPA1/TKIP. See
@@ -400,13 +524,13 @@ def list_weak_security_ssids(db: Session = Depends(get_db)):
     reported as weak, since that would be reporting a finding this app
     can't actually confirm.
     """
+    from app.models.device import Device
     from app.models.wireless import WirelessSSID
-    ssids = (
-        db.query(WirelessSSID)
-        .filter(WirelessSSID.is_weak_security.is_(True))
-        .order_by(WirelessSSID.ssid_name)
-        .all()
-    )
+    q = db.query(WirelessSSID).filter(WirelessSSID.is_weak_security.is_(True))
+    if tenant_id is not None:
+        tenant_dev_ids = db.query(Device.id).filter(Device.tenant_id == tenant_id)
+        q = q.filter(WirelessSSID.controller_device_id.in_(tenant_dev_ids))
+    ssids = q.order_by(WirelessSSID.ssid_name).all()
     return [
         WirelessSSIDRead(
             id=str(s.id),
@@ -433,12 +557,14 @@ def list_sticky_clients(
     min_dwell_minutes: int = 30,
     util_threshold_pct: int = 70,
     db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
 ):
     """See wireless_service.get_sticky_clients for what "sticky" means
     here and its limits (dwell + AP-load proxy, not true multi-AP RSSI
     stickiness detection)."""
     from app.services import wireless_service
-    device = _resolve_controller(db, controller_id)
+    device = _resolve_controller(db, controller_id, tenant_id=tenant_id)
     return wireless_service.get_sticky_clients(
         db, device.id, min_dwell_minutes=min_dwell_minutes, util_threshold_pct=util_threshold_pct
     )
@@ -448,7 +574,12 @@ def list_sticky_clients(
     "/co-channel-report",
     summary="APs on the same switch sharing a radio channel (self-inflicted interference)",
 )
-def get_co_channel_report(controller_id: str | None = None, db: Session = Depends(get_db)):
+def get_co_channel_report(
+    controller_id: str | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """See wireless_service.get_co_channel_report -- "same switch" is
     used as the physical-adjacency proxy since NetGuard has no RF
     survey/geolocation data for APs. Omit controller_id to report across
@@ -457,7 +588,9 @@ def get_co_channel_report(controller_id: str | None = None, db: Session = Depend
     from app.services import wireless_service
     cid = None
     if controller_id:
-        cid = _resolve_controller(db, controller_id).id
+        cid = _resolve_controller(db, controller_id, tenant_id=tenant_id).id
+    elif tenant_id is not None:
+        return []
     return wireless_service.get_co_channel_report(db, cid)
 
 
@@ -465,7 +598,14 @@ def get_co_channel_report(controller_id: str | None = None, db: Session = Depend
     "/aps/{ap_id}/history",
     summary="Historical client/utilization/noise trend for one AP",
 )
-def get_ap_history(ap_id: str, hours: int = 24, limit: int = 500, db: Session = Depends(get_db)):
+def get_ap_history(
+    ap_id: str,
+    hours: int = 24,
+    limit: int = 500,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """Backed by VictoriaMetrics (wireless_service.poll_wireless_controller
     pushes every poll's AP gauges there) -- wireless_aps itself only ever
     holds the latest snapshot, so this is the only source for "was this
@@ -473,11 +613,22 @@ def get_ap_history(ap_id: str, hours: int = 24, limit: int = 500, db: Session = 
     import datetime as _dt
 
     from app.core import vm_client
+    from app.models.device import Device
+    from app.models.wireless import WirelessAP
 
     try:
         aid = uuid.UUID(ap_id)
     except ValueError:
         raise HTTPException(status_code=422, detail="ap_id must be a valid UUID")
+    ap = db.get(WirelessAP, aid)
+    if ap is None:
+        raise HTTPException(status_code=404, detail="Access point not found")
+    if tenant_id is not None:
+        if ap.controller_device_id is None:
+            raise HTTPException(status_code=404, detail="Access point not found")
+        ctrl = db.get(Device, ap.controller_device_id)
+        if ctrl is None or ctrl.tenant_id != tenant_id:
+            raise HTTPException(status_code=404, detail="Access point not found")
     end = _dt.datetime.now(_dt.timezone.utc)
     start = end - _dt.timedelta(hours=hours)
     step_seconds = max(60, int((hours * 3600) / max(limit, 1)))
@@ -486,7 +637,11 @@ def get_ap_history(ap_id: str, hours: int = 24, limit: int = 500, db: Session = 
 
 
 @router.post("/aps/{ap_id}/check", summary="Check reachability of a manually-added AP")
-def check_ap_reachability(ap_id: str, db: Session = Depends(get_db)):
+def check_ap_reachability(
+    ap_id: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(WIRELESS_MANAGER_ROLES),
+):
     """For manually-added APs (no SNMP controller polling them), checks
     the management/AP IP so the UI can show a live up/down status instead
     of a permanently-empty oper_status -- and, where supported (see
@@ -523,6 +678,7 @@ def check_ap_reachability(ap_id: str, db: Session = Depends(get_db)):
     ip = ap.management_ip or ap.ap_ip_address
     if not ip:
         raise HTTPException(status_code=422, detail="AP has no management IP or AP IP address to check")
+    _validate_probe_ip(ip)
 
     ping_reachable = is_reachable(ip)
 
@@ -580,11 +736,17 @@ def _do_poll(controller_id: str) -> None:
 
 
 @router.post("/poll/{controller_id}", summary="Trigger on-demand wireless poll")
-def trigger_poll(controller_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def trigger_poll(
+    controller_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    _: User = Depends(WIRELESS_MANAGER_ROLES),
+    tenant_id=Depends(get_tenant_scope),
+):
     """Kicks off an immediate poll for the given controller in a
     background task.  Returns immediately; the client should re-fetch
     /wireless/aps and /wireless/ssids a few seconds later."""
-    device = _resolve_controller(db, controller_id)
+    device = _resolve_controller(db, controller_id, tenant_id=tenant_id)
     background_tasks.add_task(_do_poll, str(device.id))
     return {"status": "polling", "controller_id": str(device.id), "hostname": device.hostname}
 
@@ -596,15 +758,23 @@ def _do_poll_fleet(controller_ids: list[str]) -> None:
 
 
 @router.post("/poll-fleet", summary="Trigger concurrent wireless poll across all eligible controllers")
-def trigger_fleet_poll(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def trigger_fleet_poll(
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    _: User = Depends(WIRELESS_MANAGER_ROLES),
+    tenant_id=Depends(get_tenant_scope),
+):
     """Schedule a bounded concurrent poll across all SNMP/RESTCONF/cloud wireless controllers."""
     from app.models.device import Device
 
-    controllers = db.query(Device.id).filter(
+    q = db.query(Device.id).filter(
         (Device.supports_snmp.is_(True))
         | (Device.supports_restconf.is_(True))
         | (Device.supports_cloud_api.is_(True))
-    ).all()
+    )
+    if tenant_id is not None:
+        q = q.filter(Device.tenant_id == tenant_id)
+    controllers = q.all()
     ids = [str(row[0]) for row in controllers]
     if ids:
         background_tasks.add_task(_do_poll_fleet, ids)

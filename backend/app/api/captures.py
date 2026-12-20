@@ -54,9 +54,14 @@ def _get_scoped_device(db: Session, device_id: uuid.UUID, tenant_id: uuid.UUID |
 
 
 @router.get("/status")
-def get_capture_status(_: User = Depends(get_current_user)):
+def get_capture_status(
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
     """Check whether the companion Wireshark container is running and reachable."""
-    return capture_service.check_wireshark_status()
+    return capture_service.check_wireshark_status(
+        tenant_id=str(tenant_id) if tenant_id is not None else None,
+    )
 
 
 @router.get("/filters")
@@ -120,6 +125,29 @@ def list_captures(
     )
 
 
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an UploadFile in chunks, failing fast before exhausting memory."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 64 * 1024
+    while True:
+        remaining = (max_bytes + 1) - total
+        if remaining <= 0:
+            break
+        chunk = await upload.read(min(chunk_size, remaining))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            mb = max_bytes // (1024 * 1024)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Capture exceeds the maximum allowed size of {mb} MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post("/upload", status_code=201)
 async def upload_capture(
     file: UploadFile = File(...),
@@ -134,7 +162,7 @@ async def upload_capture(
 ):
     device = _get_scoped_device(db, device_id, tenant_id) if device_id else None
     peer = _get_scoped_device(db, peer_device_id, tenant_id) if peer_device_id else None
-    data = await file.read()
+    data = await _read_upload_bounded(file, settings.CAPTURE_MAX_FILE_BYTES)
     filters = capture_service.build_capture_filters(
         vendor=device.vendor.value if device and device.vendor else None,
         device_ip=device.ip_address if device else None,
@@ -282,10 +310,15 @@ def download_capture(
     except capture_service.CaptureError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    safe_name = (meta.get("stored_filename") or path.name).replace('"', "").replace("\r", "").replace("\n", "")
     return FileResponse(
         path=str(path),
-        filename=meta.get("stored_filename") or path.name,
+        filename=safe_name,
         media_type="application/vnd.tcpdump.pcap",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+        },
     )
 
 

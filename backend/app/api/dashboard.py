@@ -772,7 +772,7 @@ def set_dashboard_preferences(
 
 
 @router.get("/summary")
-def get_summary(db: Session = Depends(get_db)):
+def get_summary(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
     return _compute_summary(db)
 
 
@@ -910,6 +910,7 @@ def get_timeline(
     limit: int = Query(TIMELINE_DEFAULT_LIMIT, ge=1, le=TIMELINE_MAX_LIMIT),
     since_hours: int | None = Query(None, ge=1, le=24 * 30, description="Only include events from the last N hours"),
     db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
 ):
     since = (
         datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=since_hours)

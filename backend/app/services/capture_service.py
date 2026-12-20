@@ -555,9 +555,9 @@ def build_capture_filters(
     }
 
 
-def check_wireshark_status() -> dict:
+def check_wireshark_status(tenant_id: str | None = None) -> dict:
     """Check whether the companion `wireshark` web-UI container is reachable."""
-    captures = list_captures()
+    captures = list_captures(tenant_id=tenant_id)
     if not settings.WIRESHARK_ENABLED:
         return {
             "enabled": False,

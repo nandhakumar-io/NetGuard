@@ -1934,7 +1934,15 @@ def discover_device(
 
 
 @router.get("/{device_id}/discovery/cached")
-def get_cached_discovery(device_id: uuid.UUID):
+def get_cached_discovery(
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    device = db.get(Device, device_id)
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
+        raise HTTPException(status_code=404, detail="Device not found")
     from app.core.config import settings
     try:
         import json

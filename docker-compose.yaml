@@ -854,17 +854,20 @@ services:
     profiles: ["capture", "full"]
     ports:
       - "127.0.0.1:${WIRESHARK_PORT:-3005}:3000"
+    entrypoint: ["/bin/sh", "-c", "test -n \"$$PASSWORD\" || { echo 'ERROR: WIRESHARK_PASSWORD must be set when capture profile is enabled' >&2; exit 1; }; exec /init"]
     environment:
       PUID: ${WIRESHARK_PUID:-1000}
       PGID: ${WIRESHARK_PGID:-1000}
       TZ: ${TZ:-Etc/UTC}
       CUSTOM_PORT: "3000"
-      CUSTOM_USER: ${WIRESHARK_USER:-}
+      CUSTOM_USER: ${WIRESHARK_USER:-netguard}
       PASSWORD: ${WIRESHARK_PASSWORD:-}
     volumes:
       - netguard_wiresharkconfig:/config
       - netguard_captures:/captures
     shm_size: "1gb"
+    security_opt:
+      - no-new-privileges:true
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -883,7 +886,6 @@ services:
           memory: 2G
     networks:
       - netguard-edge
-      - netguard-internal
 
 volumes:
   netguard_batfishdata:
