@@ -1,6 +1,8 @@
+import datetime
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -58,6 +60,85 @@ def list_audit_logs(
         }
         for log in logs
     ]
+
+
+@router.get("/search")
+def search_audit_logs(
+    search: str | None = Query(None, max_length=200),
+    actor: str | None = Query(None, max_length=200),
+    action: str | None = Query(None, max_length=200),
+    result: str | None = Query(None, max_length=100),
+    device: str | None = Query(None, max_length=200),
+    start_at: datetime.datetime | None = None,
+    end_at: datetime.datetime | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0, le=1_000_000),
+    tenant_id: uuid.UUID | None = Query(
+        None, description="MSP staff only: filter to a single tenant's audit history."
+    ),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+    scope=Depends(get_tenant_scope),
+):
+    """Search and paginate audit events without changing the legacy list endpoint."""
+    if start_at and end_at and start_at >= end_at:
+        raise HTTPException(status_code=422, detail="start_at must be earlier than end_at")
+
+    q = db.query(AuditLog)
+    if scope is not None:
+        q = q.filter(AuditLog.tenant_id == scope)
+    elif tenant_id is not None:
+        q = q.filter(AuditLog.tenant_id == tenant_id)
+
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        q = q.filter(
+            or_(
+                AuditLog.actor.ilike(term),
+                AuditLog.action.ilike(term),
+                AuditLog.device_hostname.ilike(term),
+                AuditLog.result.ilike(term),
+                AuditLog.detail.ilike(term),
+            )
+        )
+    if actor and actor.strip():
+        q = q.filter(AuditLog.actor.ilike(f"%{actor.strip()}%"))
+    if action and action.strip():
+        q = q.filter(AuditLog.action.ilike(f"%{action.strip()}%"))
+    if result and result.strip():
+        q = q.filter(AuditLog.result.ilike(f"%{result.strip()}%"))
+    if device and device.strip():
+        q = q.filter(AuditLog.device_hostname.ilike(f"%{device.strip()}%"))
+    if start_at:
+        q = q.filter(AuditLog.created_at >= start_at)
+    if end_at:
+        q = q.filter(AuditLog.created_at < end_at)
+
+    total = q.count()
+    logs = (
+        q.order_by(AuditLog.created_at.desc(), AuditLog.seq.desc().nullslast())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "id": str(log.id),
+                "time": log.created_at,
+                "user": log.actor,
+                "action": log.action,
+                "device": log.device_hostname,
+                "result": log.result,
+                "detail": log.detail,
+                "seq": log.seq,
+            }
+            for log in logs
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.get("/integrity")

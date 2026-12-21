@@ -778,6 +778,22 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
               {group.device_count} device{group.device_count === 1 ? "" : "s"}
               {group.child_group_count > 0 ? ` · ${group.child_group_count} sub-group${group.child_group_count === 1 ? "" : "s"}` : ""}
             </span>
+            {group.device_count > 0 && (
+              <span className="hidden md:flex items-center gap-2 text-[10px] font-semibold shrink-0">
+                {group.online_count > 0 && <span className="text-emerald-600 dark:text-emerald-400">● {group.online_count} online</span>}
+                {group.offline_count > 0 && <span className="text-red-600 dark:text-red-400">● {group.offline_count} offline</span>}
+                {group.degraded_count > 0 && <span className="text-amber-600 dark:text-amber-400">● {group.degraded_count} degraded</span>}
+                {group.unknown_count > 0 && <span className="text-slate-400">● {group.unknown_count} unknown</span>}
+              </span>
+            )}
+            {group.device_count > 0 && (
+              <span className="flex md:hidden items-center gap-1.5 text-[9px] font-semibold shrink-0" title="Online, offline, degraded, unknown">
+                <span className="text-emerald-600 dark:text-emerald-400">{group.online_count} up</span>
+                <span className="text-red-600 dark:text-red-400">{group.offline_count} down</span>
+                <span className="text-amber-600 dark:text-amber-400">{group.degraded_count} deg</span>
+                <span className="text-slate-400">{group.unknown_count} unk</span>
+              </span>
+            )}
             {group.description && (
               <span className="text-xs text-slate-400 dark:text-slate-500 truncate hidden sm:inline">— {group.description}</span>
             )}

@@ -249,6 +249,7 @@ const HISTORY_RANGES = [
   { label: "6h", hours: 6 },
   { label: "24h", hours: 24 },
   { label: "7d", hours: 168 },
+  { label: "30d", hours: 720 },
 ];
 
 export default function Dashboard() {
@@ -611,7 +612,7 @@ export default function Dashboard() {
                   </p>
                   <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
                     {selectedDevice
-                      ? `Live SNMP history for ${selectedDevice.hostname} (${selectedDevice.ip_address})`
+                      ? `Metric history for ${selectedDevice.hostname} (${selectedDevice.ip_address})`
                       : "Select a device to inspect CPU, memory, and bandwidth over time"}
                   </p>
                 </div>

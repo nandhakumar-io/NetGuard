@@ -37,11 +37,36 @@ def _rules_to_json(rules) -> str | None:
     return json.dumps([r.model_dump() if hasattr(r, "model_dump") else r for r in rules])
 
 
-def _to_read(db: Session, group: DeviceGroup) -> DeviceGroupRead:
+def _status_counts(db: Session, group_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, int]]:
+    counts = {
+        group_id: {"online": 0, "offline": 0, "degraded": 0, "unknown": 0}
+        for group_id in group_ids
+    }
+    if not group_ids:
+        return counts
+    rows = (
+        db.query(Device.group_id, Device.status, func.count(Device.id))
+        .filter(Device.group_id.in_(group_ids))
+        .group_by(Device.group_id, Device.status)
+        .all()
+    )
+    for group_id, status, count in rows:
+        status_value = getattr(status, "value", status)
+        if status_value in counts[group_id]:
+            counts[group_id][status_value] = count
+    return counts
+
+
+def _to_read(
+    db: Session,
+    group: DeviceGroup,
+    status_counts: dict[str, int] | None = None,
+) -> DeviceGroupRead:
     device_count = db.query(func.count(Device.id)).filter(Device.group_id == group.id).scalar() or 0
     child_group_count = (
         db.query(func.count(DeviceGroup.id)).filter(DeviceGroup.parent_group_id == group.id).scalar() or 0
     )
+    counts = status_counts or _status_counts(db, [group.id])[group.id]
     return DeviceGroupRead(
         id=group.id,
         name=group.name,
@@ -54,6 +79,10 @@ def _to_read(db: Session, group: DeviceGroup) -> DeviceGroupRead:
         updated_at=group.updated_at,
         device_count=device_count,
         child_group_count=child_group_count,
+        online_count=counts["online"],
+        offline_count=counts["offline"],
+        degraded_count=counts["degraded"],
+        unknown_count=counts["unknown"],
     )
 
 
@@ -91,7 +120,8 @@ async def import_groups_excel(
 @router.get("", response_model=list[DeviceGroupRead])
 def list_groups(db: Session = Depends(get_db), _=Depends(get_current_user)):
     groups = db.query(DeviceGroup).order_by(DeviceGroup.group_type, DeviceGroup.name).all()
-    return [_to_read(db, g) for g in groups]
+    counts = _status_counts(db, [group.id for group in groups])
+    return [_to_read(db, group, counts[group.id]) for group in groups]
 
 
 @router.post("", response_model=DeviceGroupRead, status_code=201)

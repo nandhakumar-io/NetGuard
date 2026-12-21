@@ -48,6 +48,10 @@ class DeviceGroupRead(BaseModel):
     # Computed in app.api.device_groups._to_read, not a DB column.
     device_count: int = 0
     child_group_count: int = 0
+    online_count: int = 0
+    offline_count: int = 0
+    degraded_count: int = 0
+    unknown_count: int = 0
 
 
 class DeviceGroupAssignRequest(BaseModel):

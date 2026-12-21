@@ -219,6 +219,15 @@ export interface AuditLogEntry {
   action: string;
   device?: string | null;
   result: string;
+  detail?: string | null;
+  seq?: number | null;
+}
+
+export interface AuditLogSearchPage {
+  items: AuditLogEntry[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 // --- Configuration Management ---
@@ -1381,6 +1390,10 @@ export interface DeviceGroup {
   updated_at: string | null;
   device_count: number;
   child_group_count: number;
+  online_count: number;
+  offline_count: number;
+  degraded_count: number;
+  unknown_count: number;
 }
 
 export interface DeviceGroupRuleMatch {
