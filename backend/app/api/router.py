@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api import (
+    alert_ignore_rules,
     alert_rules,
     alert_snoozes,
     alerts,
@@ -71,6 +72,7 @@ api_router.include_router(device_gateway_settings.router)
 api_router.include_router(device_groups.router)
 api_router.include_router(global_search.router)
 api_router.include_router(alert_snoozes.router)
+api_router.include_router(alert_ignore_rules.router)
 api_router.include_router(config_management.router)
 api_router.include_router(config_management.snapshot_policy_router)
 api_router.include_router(config_search.router)

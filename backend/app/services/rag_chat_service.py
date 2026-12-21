@@ -349,7 +349,13 @@ def retrieve_infra_context(
         return query.filter(model_cls.device_id.in_(dev_ids))
 
     open_alerts = (
-        _scope_by_device(db.query(Alert).filter(Alert.resolved.is_(False)), Alert)
+        _scope_by_device(
+            db.query(Alert).filter(
+                Alert.resolved.is_(False),
+                Alert.ignored_by_rule_id.is_(None),
+            ),
+            Alert,
+        )
         .order_by(desc(Alert.last_seen_at), desc(Alert.created_at))
         .limit(40)
         .all()

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.models.alert import Alert, AlertSeverity, AlertSource
 from app.services import (
     alert_correlation_service,
+    alert_ignore_service,
     alert_snooze_service,
     event_bus,
     maintenance_window_service,
@@ -86,6 +87,7 @@ def create_alert(
 
     window = maintenance_window_service.find_active_window(db, device_id)
     snooze = alert_snooze_service.find_active_snooze(db, device_id, category)
+    ignore_rule = alert_ignore_service.find_matching_rule(db, device_id, category)
 
     alert = Alert(
         device_id=device_id,
@@ -95,17 +97,15 @@ def create_alert(
         message=message,
         suppressed_by_window_id=window.id if window else None,
         muted_by_snooze_id=snooze.id if snooze else None,
+        ignored_by_rule_id=ignore_rule.id if ignore_rule else None,
     )
     db.add(alert)
     db.commit()
     db.refresh(alert)
 
-    # A window-suppressed or snoozed alert is still persisted
-    # (queryable/auditable after the fact) but doesn't fan out
-    # realtime/notification events -- that's the whole point of both
-    # scheduling planned work and muting a known-noisy rule, so neither
-    # pages on-call or lights up the Alert Center.
-    if window is None and snooze is None:
+    # Suppressed, snoozed, and ignored alerts remain persisted for audit
+    # history but don't fan out realtime or notification events.
+    if window is None and snooze is None and ignore_rule is None:
         event_bus.publish_event(
             "alert_created",
             alert_id=str(alert.id),
@@ -170,6 +170,7 @@ def raise_alert(
     now = datetime.now(timezone.utc)
     window = maintenance_window_service.find_active_window(db, device_id, now=now)
     snooze = alert_snooze_service.find_active_snooze(db, device_id, category, now=now)
+    ignore_rule = alert_ignore_service.find_matching_rule(db, device_id, category)
 
     existing = (
         db.query(Alert)
@@ -200,10 +201,11 @@ def raise_alert(
         # immediately, and one that lapses should naturally stop hiding
         # it the next time this alert is touched.
         existing.muted_by_snooze_id = snooze.id if snooze else None
+        existing.ignored_by_rule_id = ignore_rule.id if ignore_rule else None
         db.commit()
         db.refresh(existing)
 
-        if window is None and snooze is None:
+        if window is None and snooze is None and ignore_rule is None:
             event_bus.publish_event(
                 "alert_updated",
                 alert_id=str(existing.id),
@@ -231,12 +233,13 @@ def raise_alert(
         occurrence_count=1,
         suppressed_by_window_id=window.id if window else None,
         muted_by_snooze_id=snooze.id if snooze else None,
+        ignored_by_rule_id=ignore_rule.id if ignore_rule else None,
     )
     db.add(alert)
     db.commit()
     db.refresh(alert)
 
-    if window is None and snooze is None:
+    if window is None and snooze is None and ignore_rule is None:
         event_bus.publish_event(
             "alert_created",
             alert_id=str(alert.id),
@@ -247,7 +250,8 @@ def raise_alert(
         event_bus.publish_event("alert_created", alert_id=str(alert.id))
         _dispatch_notification(alert)
 
-    alert_correlation_service.correlate_downstream(db, alert)
+    if ignore_rule is None:
+        alert_correlation_service.correlate_downstream(db, alert)
 
     return alert, True
 
@@ -475,7 +479,7 @@ def clear_alerts(db: Session, user_email: str, *, device_id: uuid.UUID | None = 
 # ------------------------------------------------------------------
 def get_alert_summary(db: Session) -> dict:
     """Returns counts of active (non-resolved) alerts grouped by severity."""
-    base = db.query(Alert).filter(Alert.resolved == False)
+    base = db.query(Alert).filter(Alert.resolved == False, Alert.ignored_by_rule_id.is_(None))
     critical = base.filter(Alert.severity == AlertSeverity.CRITICAL).count()
     warning = base.filter(Alert.severity == AlertSeverity.WARNING).count()
     info = base.filter(Alert.severity == AlertSeverity.INFO).count()

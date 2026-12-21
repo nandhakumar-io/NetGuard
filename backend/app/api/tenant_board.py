@@ -90,7 +90,11 @@ def get_tenant_board(
     alert_rows = (
         db.query(Device.tenant_id, Alert.severity, func.count(Alert.id))
         .join(Alert, Alert.device_id == Device.id)
-        .filter(Alert.resolved.is_(False), Alert.suppressed.is_(False))
+        .filter(
+            Alert.resolved.is_(False),
+            Alert.suppressed.is_(False),
+            Alert.ignored_by_rule_id.is_(None),
+        )
         .group_by(Device.tenant_id, Alert.severity)
         .all()
     )
@@ -106,6 +110,7 @@ def get_tenant_board(
         .filter(
             Alert.resolved.is_(False),
             Alert.suppressed.is_(False),
+            Alert.ignored_by_rule_id.is_(None),
             Alert.severity == AlertSeverity.CRITICAL,
         )
         .order_by(Device.tenant_id, Alert.last_seen_at.desc())

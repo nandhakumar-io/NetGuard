@@ -85,7 +85,7 @@ def correlate_downstream(db: Session, root_alert: Alert) -> list[uuid.UUID]:
     Returns the list of alert ids that were suppressed (for logging/tests;
     callers don't need to do anything with it).
     """
-    if root_alert.device_id is None:
+    if root_alert.ignored_by_rule_id is not None or root_alert.device_id is None:
         return []
     if root_alert.severity != AlertSeverity.CRITICAL:
         return []
@@ -122,6 +122,7 @@ def correlate_downstream(db: Session, root_alert: Alert) -> list[uuid.UUID]:
             Alert.device_id.in_(impacted_device_ids),
             Alert.resolved == False,
             Alert.id != root_alert.id,
+            Alert.ignored_by_rule_id.is_(None),
         )
         .all()
     )

@@ -105,6 +105,7 @@ def _uplink_availability(db: Session) -> dict:
         .filter(
             Alert.device_id.in_(ids),
             Alert.category.like("Interface Down:%"),
+            Alert.ignored_by_rule_id.is_(None),
             (Alert.resolved_at.is_(None)) | (Alert.resolved_at >= window_start),
             Alert.created_at <= now,
         )
@@ -243,7 +244,7 @@ def _compute_summary(db: Session) -> dict:
     ).count()
 
     # Alert counts for dashboard stat cards
-    active_alerts = db.query(Alert).filter(Alert.resolved == False)
+    active_alerts = db.query(Alert).filter(Alert.resolved == False, Alert.ignored_by_rule_id.is_(None))
     critical_alerts = active_alerts.filter(Alert.severity == AlertSeverity.CRITICAL).count()
     warning_alerts = active_alerts.filter(Alert.severity == AlertSeverity.WARNING).count()
 

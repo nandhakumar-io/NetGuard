@@ -179,7 +179,11 @@ def build_device_overview(db: Session, device: Device, hours: int = 72) -> dict:
 
     active_alert_count = (
         db.query(Alert)
-        .filter(Alert.device_id == device.id, Alert.resolved.is_(False))
+        .filter(
+            Alert.device_id == device.id,
+            Alert.resolved.is_(False),
+            Alert.ignored_by_rule_id.is_(None),
+        )
         .count()
     )
     drift_count = (

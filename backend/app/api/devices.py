@@ -275,7 +275,11 @@ def list_devices(db: Session = Depends(get_db), _=Depends(get_current_user), ten
 
     alert_rows = (
         db.query(Alert.device_id, Alert.severity, _func.count(Alert.id))
-        .filter(Alert.resolved.is_(False), Alert.device_id.isnot(None))
+        .filter(
+            Alert.resolved.is_(False),
+            Alert.ignored_by_rule_id.is_(None),
+            Alert.device_id.isnot(None),
+        )
         .group_by(Alert.device_id, Alert.severity)
         .all()
     )

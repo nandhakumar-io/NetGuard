@@ -109,6 +109,15 @@ class Alert(Base):
     # migration 0034.
     muted_by_snooze_id = Column(UUID(as_uuid=True), ForeignKey("alert_snoozes.id"), nullable=True, index=True)
 
+    # Admin-managed permanent ignore rule. The referenced rule is retained
+    # when disabled so ignored alert history stays attributable.
+    ignored_by_rule_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("alert_ignore_rules.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
     # Escalation Policies (app.models.escalation_policy +
     # app.services.escalation_service): set the first time this alert
     # breaches an enabled policy's unack_minutes threshold while still

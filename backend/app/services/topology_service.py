@@ -646,6 +646,7 @@ def _active_alert_severity_by_device(db: Session) -> dict[str, str]:
             Alert.resolved.is_(False),
             Alert.suppressed.is_(False),
             Alert.suppressed_by_window_id.is_(None),
+            Alert.ignored_by_rule_id.is_(None),
             Alert.device_id.isnot(None),
         )
         .all()

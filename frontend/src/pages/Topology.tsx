@@ -3147,6 +3147,44 @@ export default function Topology() {
                       </div>
                     </div>
 
+                    {e.members && e.members.length > 0 ? (
+                      <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3">
+                        <div className="flex items-center justify-between gap-2 mb-2">
+                          <p className="text-[10px] font-bold uppercase tracking-wide text-slate-600">
+                            Discovered physical links ({e.members.length})
+                          </p>
+                          {e.members.length > 1 && (
+                            <span className="rounded-full bg-white px-2 py-0.5 text-[9px] font-bold text-brandblue">
+                              {e.members.length} parallel members
+                            </span>
+                          )}
+                        </div>
+                        <ul className="space-y-1.5">
+                          {e.members.map((member, index) => (
+                            <li key={`${member.local_port || "unknown"}-${member.neighbor_port || "unknown"}-${index}`} className="flex items-center justify-between gap-2 rounded-md border border-blue-100 bg-white px-2.5 py-2">
+                              <span className="min-w-0 truncate font-mono text-xs font-semibold text-slate-700">
+                                {member.local_port || "port not reported"} <span className="text-slate-400">↔</span> {member.neighbor_port || "port not reported"}
+                              </span>
+                              <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-500">
+                                {member.protocol.toUpperCase()}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                        {e.members.length > 1 && (
+                          <p className="mt-2 text-[10px] leading-relaxed text-slate-500">
+                            Members are listed separately. The LLDP/CDP data does not identify whether they use EtherChannel, LACP, or PAgP.
+                          </p>
+                        )}
+                      </div>
+                    ) : (!e.local_port || !e.neighbor_port) && (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-relaxed text-amber-900">
+                        {e.link_source === "subnet" || e.link_source === "mgmt_subnet"
+                          ? "This connection is inferred from a shared subnet; subnet discovery has no physical interface or port numbers. Run LLDP/CDP neighbor discovery on both devices to populate them."
+                          : "No endpoint port names were reported by this link discovery. Run LLDP/CDP neighbor discovery on both devices to refresh the physical link details."}
+                      </div>
+                    )}
+
                     {src && (
                       <button
                         type="button"

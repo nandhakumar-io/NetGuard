@@ -70,6 +70,10 @@ def list_alerts(
         description="Filter by an active (non-expired) snooze: true=only currently-muted alerts, "
         "false=only alerts with no active mute. Omit to include both.",
     ),
+    ignored: bool | None = Query(
+        None,
+        description="Filter by permanent admin ignore rules: true=ignored alerts, false=alerts not ignored.",
+    ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -101,6 +105,8 @@ def list_alerts(
         q = q.filter(Alert.resolved == True)
     if device_id:
         q = q.filter(Alert.device_id == device_id)
+    if ignored is not None:
+        q = q.filter(Alert.ignored_by_rule_id.isnot(None) if ignored else Alert.ignored_by_rule_id.is_(None))
     results = q.order_by(desc(Alert.created_at)).offset(offset).limit(limit).all()
 
     # muted_until is computed (not trusted straight off the possibly-
@@ -149,7 +155,12 @@ def list_correlated_groups(db: Session = Depends(get_db), _: User = Depends(get_
     """
     suppressed = (
         db.query(Alert)
-        .filter(Alert.suppressed == True, Alert.resolved == False, Alert.root_cause_alert_id.isnot(None))
+        .filter(
+            Alert.suppressed == True,
+            Alert.resolved == False,
+            Alert.root_cause_alert_id.isnot(None),
+            Alert.ignored_by_rule_id.is_(None),
+        )
         .all()
     )
     if not suppressed:
@@ -288,7 +299,13 @@ def purge_alerts(
 # ------------------------------------------------------------------
 def _serialize_recent(db: Session, n: int = 10) -> list[dict]:
     """Return the N most recent alerts as dicts for the initial WS push."""
-    rows = db.query(Alert).order_by(desc(Alert.created_at)).limit(n).all()
+    rows = (
+        db.query(Alert)
+        .filter(Alert.ignored_by_rule_id.is_(None))
+        .order_by(desc(Alert.created_at))
+        .limit(n)
+        .all()
+    )
     result = []
     for a in rows:
         result.append({

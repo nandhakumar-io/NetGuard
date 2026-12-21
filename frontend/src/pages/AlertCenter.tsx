@@ -2,8 +2,8 @@ import { Fragment, useEffect, useRef, useState, useCallback, FormEvent } from "r
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useNavigate } from "react-router-dom";
 import { api, getAccessToken, getWebSocketUrl } from "../lib/api";
-import { useAuth } from "../lib/auth";
-import { Alert, AlertSummary, AlertRule, AlertRunbook, WebhookEndpoint, WebhookTestResult, WebhookDeliveryAttempt, AlertSnooze, EscalationPolicy, EscalatedAlertEntry, PushSubscription } from "../lib/types";
+import { isAdmin, useAuth } from "../lib/auth";
+import { Alert, AlertIgnoreRule, AlertSummary, AlertRule, AlertRunbook, Device, WebhookEndpoint, WebhookTestResult, WebhookDeliveryAttempt, AlertSnooze, EscalationPolicy, EscalatedAlertEntry, PushSubscription } from "../lib/types";
 import { useToast, errorMessage } from "../lib/toast";
 import { useConfirm } from "../lib/confirm";
 import SavedViews from "../components/SavedViews";
@@ -61,7 +61,182 @@ const METRIC_LABELS: Record<string, string> = {
   ospf_neighbor_down: "OSPF Neighbors Down", bgp_session_down: "BGP Sessions Down", lacp_member_down: "LACP Channels Degraded",
 };
 
-type Tab = "alerts" | "rules" | "escalations" | "webhooks" | "push";
+type Tab = "alerts" | "ignored" | "rules" | "escalations" | "webhooks" | "push";
+
+const COMMON_IGNORE_CATEGORIES = [
+  "Interface Down",
+  "Power Failure",
+  "Fan Failure",
+  "Temperature Critical",
+  "Device Unreachable",
+  "Authentication Failure",
+  "Optical DOM Degradation",
+  "Topology Changed",
+];
+
+function AlertIgnoreRulesPanel({ onChanged }: { onChanged: () => void }) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [rules, setRules] = useState<AlertIgnoreRule[]>([]);
+  const [deviceId, setDeviceId] = useState("");
+  const [category, setCategory] = useState("Interface Down");
+  const [interfaceName, setInterfaceName] = useState("");
+  const [reason, setReason] = useState("");
+  const [showDisabled, setShowDisabled] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [deviceError, setDeviceError] = useState<string | null>(null);
+
+  const fetchRules = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const response = await api.get<AlertIgnoreRule[]>("/alert-ignore-rules");
+      setRules(response.data);
+    } catch (err) {
+      setError(errorMessage(err, "Failed to load alert ignore rules."));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    api.get<Device[]>("/devices")
+      .then((response) => {
+        setDevices(response.data);
+        setDeviceId((current) => current || response.data[0]?.id || "");
+      })
+      .catch((err) => setDeviceError(errorMessage(err, "Failed to load devices.")));
+    void fetchRules();
+  }, [fetchRules]);
+
+  const saveRule = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!deviceId || !category.trim() || !reason.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.post("/alert-ignore-rules", {
+        device_id: deviceId,
+        category: category.trim(),
+        interface_name: category.trim() === "Interface Down" ? interfaceName.trim() || null : null,
+        reason: reason.trim(),
+      });
+      setReason("");
+      setInterfaceName("");
+      toast.success("Alert ignore rule created.");
+      await fetchRules();
+      onChanged();
+    } catch (err) {
+      setError(errorMessage(err, "Failed to create alert ignore rule."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const disableRule = async (rule: AlertIgnoreRule) => {
+    if (!(await confirm(
+      `Stop ignoring "${rule.category}" on ${rule.device_hostname || "this device"}? Matching active alerts will become visible again.`,
+      { title: "Disable ignore rule", confirmLabel: "Disable" }
+    ))) return;
+    try {
+      await api.delete(`/alert-ignore-rules/${rule.id}`);
+      toast.success("Alert ignore rule disabled.");
+      await fetchRules();
+      onChanged();
+    } catch (err) {
+      setError(errorMessage(err, "Failed to disable alert ignore rule."));
+    }
+  };
+
+  const visibleRules = rules.filter((rule) => showDisabled || rule.enabled);
+
+  return (
+    <section className="mt-6 space-y-5">
+      <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+        Permanent ignores are device-scoped and apply to new and currently active alerts. Rules record who created or disabled them and why. Use a temporary snooze when you only need a time-limited mute.
+      </div>
+
+      <form onSubmit={saveRule} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-800">
+        <h2 className="text-sm font-bold text-navy dark:text-white">Add alert ignore rule</h2>
+        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">For administratively disabled ports, choose Interface Down and optionally enter the exact interface name. Leave it blank to ignore all interface-down alerts on that device.</p>
+        <div className="mt-4 grid gap-3 md:grid-cols-2">
+          <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+            Device
+            <select value={deviceId} onChange={(event) => setDeviceId(event.target.value)} required className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900">
+              <option value="" disabled>Select a device</option>
+              {devices.map((device) => <option key={device.id} value={device.id}>{device.hostname} ({device.ip_address})</option>)}
+            </select>
+          </label>
+          <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+            Alert category
+            <input value={category} onChange={(event) => setCategory(event.target.value)} list="alert-ignore-category-options" required maxLength={128} placeholder="Exact alert category" className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900" />
+            <datalist id="alert-ignore-category-options">
+              {COMMON_IGNORE_CATEGORIES.map((item) => <option key={item} value={item} />)}
+            </datalist>
+          </label>
+          {category.trim() === "Interface Down" && (
+            <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Interface name <span className="font-normal text-slate-400">(optional)</span>
+              <input value={interfaceName} onChange={(event) => setInterfaceName(event.target.value)} maxLength={128} placeholder="e.g. GigabitEthernet1/0/24" className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900" />
+            </label>
+          )}
+          <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 md:col-span-2">
+            Reason
+            <textarea value={reason} onChange={(event) => setReason(event.target.value)} required maxLength={2000} rows={2} placeholder="Why is this alert expected or intentionally ignored?" className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900" />
+          </label>
+        </div>
+        {(deviceError || error) && <p role="alert" className="mt-3 text-xs font-medium text-red-600">{deviceError || error}</p>}
+        <button type="submit" disabled={saving || !deviceId} className="mt-4 rounded-lg bg-brandblue px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-navy disabled:cursor-not-allowed disabled:opacity-50">
+          {saving ? "Saving…" : "Create ignore rule"}
+        </button>
+      </form>
+
+      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-800">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-4 dark:border-slate-700">
+          <div>
+            <h2 className="text-sm font-bold text-navy dark:text-white">Managed ignore rules</h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{rules.filter((rule) => rule.enabled).length} active</p>
+          </div>
+          <button type="button" onClick={() => setShowDisabled((value) => !value)} className="text-xs font-semibold text-brandblue hover:text-navy dark:text-blue-300">
+            {showDisabled ? "Hide disabled" : "Show disabled"}
+          </button>
+        </div>
+        {loading ? (
+          <p className="p-5 text-sm text-slate-500">Loading ignore rules…</p>
+        ) : visibleRules.length === 0 ? (
+          <p className="p-5 text-sm text-slate-500">No {showDisabled ? "" : "active "}ignore rules.</p>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-700">
+            {visibleRules.map((rule) => (
+              <div key={rule.id} className="flex flex-col gap-3 px-5 py-4 md:flex-row md:items-start md:justify-between">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-navy dark:text-white">{rule.category}{rule.interface_name ? `: ${rule.interface_name}` : ""}</span>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${rule.enabled ? "bg-amber-100 text-amber-800" : "bg-slate-100 text-slate-500"}`}>{rule.enabled ? "Ignoring" : "Disabled"}</span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{rule.device_hostname || rule.device_id}</p>
+                  <p className="mt-2 text-sm text-slate-700 dark:text-slate-300">{rule.reason}</p>
+                  <p className="mt-2 text-[10px] text-slate-400">
+                    Created by {rule.created_by}{rule.created_at ? ` · ${new Date(rule.created_at).toLocaleString()}` : ""}
+                    {rule.disabled_by ? ` · disabled by ${rule.disabled_by}${rule.disabled_at ? ` · ${new Date(rule.disabled_at).toLocaleString()}` : ""}` : ""}
+                  </p>
+                </div>
+                {rule.enabled && (
+                  <button type="button" onClick={() => void disableRule(rule)} className="shrink-0 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700">
+                    Disable
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
 
 export default function AlertCenter() {
   const navigate = useNavigate();
@@ -199,6 +374,7 @@ export default function AlertCenter() {
   const [severityFilter, setSeverityFilter] = useState<string>("");
   const [sourceFilter, setSourceFilter] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<string>("active");
+  const [showIgnoredAlerts, setShowIgnoredAlerts] = useState(false);
 
   // Realtime
   const [connection, setConnection] = useState<"live" | "polling" | "connecting">("connecting");
@@ -258,13 +434,14 @@ export default function AlertCenter() {
     if (severityFilter) params.set("severity", severityFilter);
     if (sourceFilter) params.set("source", sourceFilter);
     if (statusFilter) params.set("status", statusFilter);
+    params.set("ignored", showIgnoredAlerts ? "true" : "false");
     params.set("limit", "100");
 
     api.get<Alert[]>(`/alerts?${params.toString()}`).then((res) => {
       setAlerts(res.data);
       setLoading(false);
     }).catch(() => setLoading(false));
-  }, [severityFilter, sourceFilter, statusFilter]);
+  }, [severityFilter, sourceFilter, statusFilter, showIgnoredAlerts]);
 
   const fetchSummary = useCallback(() => {
     api.get<AlertSummary>("/alerts/summary").then((res) => setSummary(res.data)).catch(() => {});
@@ -853,7 +1030,10 @@ export default function AlertCenter() {
             this button list -- so the Push Notifications tab existed and
             worked, it just had no way to be clicked into. Webhooks was the
             only delivery-channel tab visible as a result. */}
-        {(["alerts", "rules", "escalations", "webhooks", "push"] as Tab[]).map((t) => (
+        {((isAdmin(user)
+          ? ["alerts", "ignored", "rules", "escalations", "webhooks", "push"]
+          : ["alerts", "rules", "escalations", "webhooks", "push"]
+        ) as Tab[]).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -865,6 +1045,8 @@ export default function AlertCenter() {
           >
             {t === "alerts"
               ? "🔔 Alerts"
+              : t === "ignored"
+              ? "🚫 Ignore Rules"
               : t === "rules"
               ? "⚙️ Alert Rules"
               : t === "escalations"
@@ -942,9 +1124,9 @@ export default function AlertCenter() {
               <option value="resolved">Resolved</option>
             </select>
 
-            {(severityFilter || sourceFilter || statusFilter !== "active") && (
+            {(severityFilter || sourceFilter || statusFilter !== "active" || showIgnoredAlerts) && (
               <button
-                onClick={() => { setSeverityFilter(""); setSourceFilter(""); setStatusFilter("active"); }}
+                onClick={() => { setSeverityFilter(""); setSourceFilter(""); setStatusFilter("active"); setShowIgnoredAlerts(false); }}
                 className="text-xs text-brandblue hover:text-navy dark:text-white font-medium transition-colors"
               >
                 Reset
@@ -992,6 +1174,19 @@ export default function AlertCenter() {
                 ☰ Table
               </button>
             </div>
+
+            <button
+              onClick={() => setShowIgnoredAlerts((value) => !value)}
+              aria-pressed={showIgnoredAlerts}
+              title={showIgnoredAlerts ? "Return to alerts not covered by ignore rules" : "Show alerts currently suppressed by admin ignore rules"}
+              className={`text-xs font-bold px-3 py-1.5 rounded-lg transition-colors ${
+                showIgnoredAlerts
+                  ? "bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200"
+                  : "text-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/30 dark:text-amber-300"
+              }`}
+            >
+              {showIgnoredAlerts ? "🚫 Showing ignored" : "🚫 Ignored"}
+            </button>
 
             <button
               onClick={() => setShowSnoozeManager((v) => !v)}
@@ -1143,6 +1338,11 @@ export default function AlertCenter() {
                                     className="text-[11px] font-medium text-purple-600 bg-purple-50 dark:bg-purple-950/40 dark:text-purple-300 px-2 py-0.5 rounded-full"
                                   >
                                     🔕 Muted until {new Date(alert.muted_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                                  </span>
+                                )}
+                                {alert.ignored_by_rule_id && (
+                                  <span title="Suppressed by an admin-managed ignore rule" className="text-[11px] font-medium text-amber-800 bg-amber-100 dark:bg-amber-950/50 dark:text-amber-200 px-2 py-0.5 rounded-full">
+                                    🚫 Ignored
                                   </span>
                                 )}
                                 {alert.escalated && (
@@ -1337,6 +1537,7 @@ export default function AlertCenter() {
                       <td className={`py-1.5 pr-3 min-w-0 ${nested ? "pl-6" : ""}`}>
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="font-semibold text-navy dark:text-white text-xs truncate">{alert.category}</span>
+                          {alert.ignored_by_rule_id && <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-800 dark:bg-amber-950/50 dark:text-amber-200">IGNORED</span>}
                           <span className="text-slate-400 dark:text-slate-500 text-xs truncate">— {alert.message}</span>
                           {alert.runbook && (
                             <a
@@ -1416,6 +1617,11 @@ export default function AlertCenter() {
                           {alert.muted_until && (
                             <span className="text-[10px] font-medium text-purple-600 bg-purple-50 dark:bg-purple-950/40 dark:text-purple-300 px-1.5 py-0.5 rounded-full" aria-label="Snoozed" title="Snoozed">
                               <span aria-hidden="true">🔕</span>
+                            </span>
+                          )}
+                          {alert.ignored_by_rule_id && (
+                            <span className="text-[10px] font-medium text-amber-800 bg-amber-100 dark:bg-amber-950/50 dark:text-amber-200 px-1.5 py-0.5 rounded-full" aria-label="Ignored by admin rule" title="Ignored by admin rule">
+                              <span aria-hidden="true">🚫</span>
                             </span>
                           )}
                           {alert.escalated && (
@@ -1632,6 +1838,10 @@ export default function AlertCenter() {
             </div>
           </div>
         </div>
+      )}
+
+      {tab === "ignored" && isAdmin(user) && (
+        <AlertIgnoreRulesPanel onChanged={() => { fetchAlerts(); fetchSummary(); }} />
       )}
 
       {/* ===== ALERT RULES TAB ===== */}

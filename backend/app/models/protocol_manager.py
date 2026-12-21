@@ -30,7 +30,6 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from app.models.alert import Alert, AlertSeverity, AlertSource
 from app.models.device import Device
 from app.models.protocol_operation import ProtocolName, ProtocolOperation
 from app.services import (
@@ -169,15 +168,16 @@ class ProtocolManager:
         )
 
         if not success:
-            alert = Alert(
+            from app.services.alert_service import raise_alert
+
+            raise_alert(
+                self.db,
                 device_id=self.device.id,
-                severity=AlertSeverity.WARNING,
-                source=AlertSource.PROTOCOL_FAILURE,
+                severity="warning",
+                source="protocol_failure",
                 category=f"Protocol {operation.replace('_', ' ').title()} Failed",
                 message=f"{protocol.upper()} {operation} failed on {self.device.hostname}: {error or 'unknown error'}",
             )
-            self.db.add(alert)
-            self.db.commit()
 
         return ProtocolResult(
             success=success,

@@ -1,5 +1,6 @@
 from app.core.database import Base  # noqa: F401
 from app.models.alert import Alert, AlertSeverity, AlertSource  # noqa: F401
+from app.models.alert_ignore_rule import AlertIgnoreRule  # noqa: F401
 from app.models.alert_rule import (  # noqa: F401
     AlertRule,
     AlertRuleMetric,

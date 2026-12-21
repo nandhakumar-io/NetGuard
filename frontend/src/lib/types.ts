@@ -747,6 +747,7 @@ export interface Alert {
   suppressed: boolean;
   suppressed_by_window_id?: string | null;
   muted_until?: string | null;
+  ignored_by_rule_id?: string | null;
   escalated?: boolean;
   escalated_at?: string | null;
   last_escalated_at?: string | null;
@@ -1146,11 +1147,9 @@ export interface TopologyEdge {
   // duplex_mismatch is, so the map can badge the link itself without
   // walking every member.
   vlan_mismatch?: boolean;
-  // Physical members of this logical link. >1 means this line represents
-  // a real multi-cable trunk (e.g. LACP port-channel) -- every LLDP/CDP-
-  // confirmed port pair between the same two devices, previously
-  // collapsed into a single member and silently dropped. Empty for
-  // subnet/mgmt_subnet-inferred edges (no per-port data at all).
+  // Physical members discovered between this device pair. Multiple
+  // members may form a link aggregation, but LLDP/CDP data does not
+  // identify the aggregation protocol. Empty for inferred subnet edges.
   members?: LinkMember[];
 }
 
@@ -1240,6 +1239,20 @@ export interface AlertSnooze {
   expires_at: string;
   created_by: string;
   created_at: string | null;
+}
+
+export interface AlertIgnoreRule {
+  id: string;
+  device_id: string;
+  device_hostname: string | null;
+  category: string;
+  interface_name: string | null;
+  reason: string;
+  enabled: boolean;
+  created_by: string;
+  created_at: string | null;
+  disabled_by: string | null;
+  disabled_at: string | null;
 }
 
 export interface Subnet {

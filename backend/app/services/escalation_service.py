@@ -191,6 +191,7 @@ def run_escalation_sweep(db: Session) -> int:
             Alert.acknowledged == False,
             Alert.suppressed == False,
             Alert.suppressed_by_window_id.is_(None),
+            Alert.ignored_by_rule_id.is_(None),
         )
         .all()
     )

@@ -309,7 +309,13 @@ def _status(db: Session, arg: str) -> ChatOpsResult:
     health_color = (latest_metric or {}).get("health_color") or "unknown"
 
     active_alerts = (
-        db.query(Alert).filter(Alert.device_id == device.id, Alert.resolved.is_(False)).count()
+        db.query(Alert)
+        .filter(
+            Alert.device_id == device.id,
+            Alert.resolved.is_(False),
+            Alert.ignored_by_rule_id.is_(None),
+        )
+        .count()
     )
     from app.services.drift_service import HAS_DRIFT_CHANGES
 
@@ -396,7 +402,11 @@ def _alerts(db: Session, arg: str) -> ChatOpsResult:
 
     alerts = (
         db.query(Alert)
-        .filter(Alert.device_id == device.id, Alert.resolved.is_(False))
+        .filter(
+            Alert.device_id == device.id,
+            Alert.resolved.is_(False),
+            Alert.ignored_by_rule_id.is_(None),
+        )
         .order_by(severity_order, Alert.last_seen_at.desc())
         .limit(20)
         .all()
