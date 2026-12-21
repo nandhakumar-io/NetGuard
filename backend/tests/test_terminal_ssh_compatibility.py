@@ -13,6 +13,7 @@ from app.device_gateway import terminal_executor
         ("cisco", "IOS-XE", "No matching encryption algorithm found", True, True),
         ("cisco", "IOS-XE", "Permission denied", False, False),
         ("juniper", "Junos", "No matching key exchange algorithm found", False, False),
+        ("juniper", "Junos", "Permission denied", False, False),
     ],
 )
 @pytest.mark.asyncio
@@ -58,3 +59,30 @@ async def test_ssh_legacy_algorithm_retry_is_cisco_only_and_negotiation_only(
     expected_calls = 2 if retries_with_legacy_algorithms else 1
     assert calls[0]["password"] == "secret"
     assert len(calls) == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_juniper_retries_cipher_negotiation_with_only_legacy_aes_cbc(monkeypatch):
+    calls = []
+
+    async def fake_connect(**options):
+        calls.append(options)
+        if len(calls) == 1:
+            raise asyncssh.Error(2, "No matching encryption algorithm found")
+        return object()
+
+    monkeypatch.setattr(terminal_executor.asyncssh, "connect", fake_connect)
+    device = SimpleNamespace(
+        hostname="old-juniper",
+        ip_address="192.0.2.11",
+        vendor=SimpleNamespace(value="juniper"),
+        platform="Junos",
+    )
+
+    await terminal_executor._connect_ssh(device, "operator", object(), password="secret", client_keys=None)
+
+    assert len(calls) == 2
+    assert "kex_algs" not in calls[1]
+    assert "server_host_key_algs" not in calls[1]
+    assert calls[1]["encryption_algs"] == "+aes256-cbc,aes192-cbc,aes128-cbc"
+    assert calls[1]["password"] == "secret"

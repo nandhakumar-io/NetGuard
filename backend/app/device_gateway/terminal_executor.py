@@ -42,7 +42,7 @@ _CISCO_LEGACY_SSH_OPTIONS = {
     "server_host_key_algs": "+ssh-rsa",
     "signature_algs": "+ssh-rsa",
 }
-_CISCO_LEGACY_ENCRYPTION_ALGS = "+aes256-cbc,aes192-cbc,aes128-cbc"
+_LEGACY_CBC_ENCRYPTION_ALGS = "+aes256-cbc,aes192-cbc,aes128-cbc"
 
 
 def _in_subject(session_id: str) -> str:
@@ -241,12 +241,25 @@ def _is_cisco_device(device: Device) -> bool:
     return platform.startswith(("cisco", "ios", "nx-os", "nxos", "nexus", "asa"))
 
 
+def _is_juniper_device(device: Device) -> bool:
+    vendor = getattr(device.vendor, "value", device.vendor)
+    if str(vendor or "").strip().lower().startswith("juniper"):
+        return True
+
+    return str(device.platform or "").strip().lower().startswith("junos")
+
+
 def _is_ssh_algorithm_negotiation_error(exc: asyncssh.Error) -> bool:
     message = str(exc).lower()
     return (
         any(marker in message for marker in ("no matching", "no acceptable", "unable to negotiate"))
         and any(marker in message for marker in ("algorithm", "key exchange", "host key", "signature"))
     )
+
+
+def _is_ssh_encryption_negotiation_error(exc: asyncssh.Error) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in ("no matching encryption algorithm", "no matching cipher"))
 
 
 async def _connect_ssh(device, username, db, *, password, client_keys):
@@ -263,6 +276,16 @@ async def _connect_ssh(device, username, db, *, password, client_keys):
     try:
         return await asyncssh.connect(**options)
     except asyncssh.Error as exc:
+        if _is_juniper_device(device) and _is_ssh_encryption_negotiation_error(exc):
+            logger.warning(
+                "Retrying Juniper SSH connection to %s with legacy AES-CBC compatibility",
+                device.hostname,
+            )
+            return await asyncssh.connect(
+                **options,
+                encryption_algs=_LEGACY_CBC_ENCRYPTION_ALGS,
+            )
+
         if not _is_cisco_device(device) or not _is_ssh_algorithm_negotiation_error(exc):
             raise
 
@@ -272,7 +295,7 @@ async def _connect_ssh(device, username, db, *, password, client_keys):
         )
         legacy_options = dict(_CISCO_LEGACY_SSH_OPTIONS)
         if any(marker in str(exc).lower() for marker in ("encryption", "cipher")):
-            legacy_options["encryption_algs"] = _CISCO_LEGACY_ENCRYPTION_ALGS
+            legacy_options["encryption_algs"] = _LEGACY_CBC_ENCRYPTION_ALGS
         return await asyncssh.connect(**options, **legacy_options)
 
 

@@ -416,6 +416,7 @@ export default function Topology() {
   const [hoveredEdgeTip, setHoveredEdgeTip] = useState<{ edge: TopologyEdge; x: number; y: number } | null>(null);
   const diagramContainerRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection>(null);
+  const inspectorRef = useRef<HTMLDivElement>(null);
   const [tagDraft, setTagDraft] = useState("");
   const [tagSaveError, setTagSaveError] = useState<string | null>(null);
   const [savingTags, setSavingTags] = useState(false);
@@ -1008,6 +1009,46 @@ export default function Topology() {
 
   const selectedNodeId = selection?.kind === "node" ? selection.node.id : null;
   const selectedEdgeKey = selection?.kind === "edge" ? edgeKey(selection.edge) : null;
+  const inspectorOpen = selection !== null;
+
+  useEffect(() => {
+    if (!inspectorOpen) return;
+    const panel = inspectorRef.current;
+    const previouslyFocused = document.activeElement;
+    panel?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSelection(null);
+        return;
+      }
+      if (event.key !== "Tab" || !panel) return;
+
+      const focusable = panel.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]'
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        panel.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === panel)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      if (previouslyFocused instanceof HTMLElement) previouslyFocused.focus();
+    };
+  }, [inspectorOpen]);
 
   // Clear any blast-radius result whenever the selection changes so a
   // stale highlight from a previously-inspected device doesn't linger.
@@ -2544,12 +2585,37 @@ export default function Topology() {
           )}
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl shadow-sm p-5 h-fit sticky top-4">
+          {selection && (
+            <button
+              type="button"
+              aria-label="Close topology inspector"
+              onClick={() => setSelection(null)}
+              className="fixed inset-0 z-[55] cursor-default bg-slate-950/35 backdrop-blur-sm transition-opacity"
+            />
+          )}
+
+          <div
+            ref={inspectorRef}
+            role={selection ? "dialog" : undefined}
+            aria-modal={selection ? true : undefined}
+            aria-labelledby={selection ? "topology-inspector-title" : undefined}
+            tabIndex={selection ? -1 : undefined}
+            className={`bg-white border border-slate-200 rounded-xl ${
+              selection
+                ? "fixed inset-y-4 right-4 z-[60] w-[420px] max-w-[calc(100vw-2rem)] overflow-y-auto overscroll-contain p-5 shadow-2xl"
+                : "shadow-sm p-5 h-fit sticky top-4"
+            }`}
+          >
+            {selection && (
+              <p className="mb-3 text-[10px] font-medium text-slate-400">
+                Focus view · press Esc or click outside to return to the map
+              </p>
+            )}
             {selection?.kind === "node" && (
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between">
                   <div className="min-w-0">
-                    <h3 className="truncate font-bold text-navy">{selection.node.hostname}</h3>
+                    <h3 id="topology-inspector-title" className="truncate font-bold text-navy">{selection.node.hostname}</h3>
                     <div className="mt-1 flex flex-wrap gap-1">
                       <span
                         className={`rounded-full px-2 py-0.5 text-[9px] font-bold uppercase ${
@@ -3056,7 +3122,7 @@ export default function Topology() {
                 return (
                   <div className="flex flex-col gap-3">
                     <div className="flex items-center justify-between">
-                      <h3 className="font-bold text-navy">Link Detail</h3>
+                      <h3 id="topology-inspector-title" className="font-bold text-navy">Link Detail</h3>
                       <button onClick={() => setSelection(null)} className="text-slate-400 hover:text-slate-600 text-sm">
                         ✕
                       </button>
