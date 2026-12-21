@@ -68,12 +68,12 @@ function HealthBar({ devices }: { devices: GroupDevice[] }) {
       className="flex items-center gap-2"
       title={`${c.online} online · ${c.degraded} degraded · ${c.offline} offline · ${c.unknown} unknown`}
     >
-      <div className="flex h-2 w-20 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700">
+      <div className="flex h-2.5 w-24 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700">
         <div className="bg-emerald-500" style={{ width: pct(c.online) }} />
         <div className="bg-amber-500" style={{ width: pct(c.degraded) }} />
         <div className="bg-red-500" style={{ width: pct(c.offline) }} />
       </div>
-      <span className="text-[10px] font-bold tabular-nums text-emerald-600 dark:text-emerald-400">{c.online}/{total}</span>
+      <span className="text-xs font-bold tabular-nums text-emerald-600 dark:text-emerald-400">{c.online}/{total}</span>
     </div>
   );
 }
@@ -82,7 +82,7 @@ function HealthBadge({ devices }: { devices: GroupDevice[] }) {
   const c = healthRollup(devices);
   if (devices.length === 0) return null;
   return (
-    <div className="flex items-center gap-2 text-[11px] font-semibold">
+    <div className="flex items-center gap-2 text-xs font-semibold">
       {c.online > 0 && <span className="text-emerald-600 dark:text-emerald-400 flex items-center gap-1">● {c.online} up</span>}
       {c.degraded > 0 && <span className="text-amber-500 flex items-center gap-1">● {c.degraded} degraded</span>}
       {c.offline > 0 && <span className="text-slate-400 dark:text-slate-500 flex items-center gap-1">● {c.offline} down</span>}
@@ -142,28 +142,28 @@ function RackCard({
       }}
     >
       {/* Rack header */}
-      <div className="px-3 py-2 flex items-center gap-2 bg-gradient-to-r from-slate-100 to-slate-50 dark:from-slate-900 dark:to-slate-800/60 border-b border-slate-200 dark:border-slate-700">
+      <div className="px-4 py-2.5 flex items-center gap-2.5 bg-gradient-to-r from-slate-100 to-slate-50 dark:from-slate-900 dark:to-slate-800/60 border-b border-slate-200 dark:border-slate-700">
         <button onClick={() => setCollapsed(c => !c)} className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 shrink-0">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"
             className={`transition-transform duration-200 ${collapsed ? "-rotate-90" : ""}`}>
             <path d="M6 9l6 6 6-6" />
           </svg>
         </button>
-        <span className="text-[11px] font-mono font-bold text-slate-500 dark:text-slate-400 shrink-0">🗄</span>
-        <span className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate flex-1">{rack.name}</span>
+        <span className="text-xs font-mono font-bold text-slate-500 dark:text-slate-400 shrink-0">🗄</span>
+        <span className="text-sm font-bold text-slate-700 dark:text-slate-200 truncate flex-1">{rack.name}</span>
         <HealthBar devices={rack.devices} />
-        <span className="text-[10px] text-slate-400 shrink-0">{total}U</span>
+        <span className="text-xs text-slate-400 shrink-0">{total}U</span>
         {canManage && rack.name !== "Unassigned" && (
           <>
             <button onClick={() => onRename(rack.name, "rack", blockName, dcName)} title="Rename"
-              className="text-[11px] text-slate-400 hover:text-blue-500 shrink-0 leading-none">✎</button>
+              className="text-xs text-slate-400 hover:text-blue-500 shrink-0 leading-none">✎</button>
             <button onClick={() => onDelete(rack.name, "rack", blockName, dcName)} title="Delete"
-              className="text-[11px] text-slate-400 hover:text-red-500 shrink-0 leading-none">✕</button>
+              className="text-xs text-slate-400 hover:text-red-500 shrink-0 leading-none">✕</button>
           </>
         )}
         {canManage && (
           <button onClick={() => onAddDevice(blockName, dcName, rack.name)}
-            className="text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:text-blue-800 shrink-0 border border-blue-300 dark:border-blue-700 rounded px-1.5 py-0.5 transition-colors">
+            className="text-xs font-bold text-blue-600 dark:text-blue-400 hover:text-blue-800 shrink-0 border border-blue-300 dark:border-blue-700 rounded-md px-2 py-1 transition-colors">
             + Add
           </button>
         )}
@@ -186,7 +186,7 @@ function RackCard({
               <svg width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.5" viewBox="0 0 24 24" className="text-slate-300 dark:text-slate-600">
                 <rect x="2" y="3" width="20" height="18" rx="2"/><path d="M8 7h8M8 12h4"/>
               </svg>
-              <p className="text-[11px] text-slate-400 italic">
+              <p className="text-xs text-slate-400 italic">
                 {canManage ? "Empty — drag a device here or use + Add" : "Empty rack"}
               </p>
             </div>
@@ -194,33 +194,33 @@ function RackCard({
             rack.devices.map((d) => (
               <div key={d.id} draggable={canManage}
                 onDragStart={(e) => e.dataTransfer.setData("text/device-id", d.id)}
-                className="flex items-center gap-2 px-3 py-1.5 hover:bg-slate-50 dark:hover:bg-slate-700/40 transition-colors group cursor-default">
+                className="flex items-center gap-2.5 px-4 py-2 hover:bg-slate-50 dark:hover:bg-slate-700/40 transition-colors group cursor-default">
                 {canManage && (
                   <input type="checkbox" checked={selected.has(d.id)}
                     onChange={() => onToggleSelect(d.id)} onClick={(e) => e.stopPropagation()}
                     className="shrink-0 accent-blue-600" />
                 )}
                 {d.rack_position != null && (
-                  <span className="text-[9px] font-mono text-slate-400 w-5 text-right shrink-0">U{d.rack_position}</span>
+                  <span className="text-xs font-mono text-slate-400 w-7 text-right shrink-0">U{d.rack_position}</span>
                 )}
-                <span className={`w-2 h-2 rounded-full ring-2 shrink-0 ${statusColor[d.status] || statusColor.unknown} ${statusRing[d.status] || statusRing.unknown}`} />
+                <span className={`w-2.5 h-2.5 rounded-full ring-2 shrink-0 ${statusColor[d.status] || statusColor.unknown} ${statusRing[d.status] || statusRing.unknown}`} />
                 <Link to={`/devices/${d.id}`}
-                  className="text-xs font-semibold text-slate-800 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate flex-1">
+                  className="text-sm font-semibold text-slate-800 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate flex-1">
                   {d.hostname}
                 </Link>
                 {d.device_type && (
-                  <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400 shrink-0">
+                  <span className="text-[11px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400 shrink-0">
                     {d.device_type}
                   </span>
                 )}
                 {canManage && (
                   <div className="hidden group-hover:flex items-center gap-1.5 shrink-0">
                     <button onClick={() => onDeviceAction("edit", d, blockName, dcName, rack.name)} title="Edit placement"
-                      className="text-[11px] text-slate-400 hover:text-blue-500 leading-none">✎</button>
+                      className="text-xs text-slate-400 hover:text-blue-500 leading-none">✎</button>
                     <button onClick={() => onDeviceAction("replace", d, blockName, dcName, rack.name)} title="Replace device"
-                      className="text-[11px] text-slate-400 hover:text-indigo-500 leading-none">⇄</button>
+                      className="text-xs text-slate-400 hover:text-indigo-500 leading-none">⇄</button>
                     <button onClick={() => onDeviceAction("remove", d, blockName, dcName, rack.name)} title="Remove from rack"
-                      className="text-[11px] text-slate-400 hover:text-red-500 leading-none">✕</button>
+                      className="text-xs text-slate-400 hover:text-red-500 leading-none">✕</button>
                   </div>
                 )}
               </div>
@@ -287,7 +287,7 @@ function DataCenterCard({
       }}
     >
       {/* Header */}
-      <div className="px-4 py-2.5 flex items-center gap-2 bg-gradient-to-r from-indigo-50 to-transparent dark:from-indigo-950/30 dark:to-transparent border-b border-slate-200 dark:border-slate-700">
+      <div className="px-4 py-3 flex items-center gap-2.5 bg-gradient-to-r from-indigo-50 to-transparent dark:from-indigo-950/30 dark:to-transparent border-b border-slate-200 dark:border-slate-700">
         <button onClick={() => setCollapsed(c => !c)}
           className="text-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 shrink-0" title={collapsed ? "Expand" : "Collapse"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"
@@ -300,37 +300,37 @@ function DataCenterCard({
             <rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9h20M2 15h20"/>
           </svg>
         </div>
-        <span className={`text-sm font-bold ${isUnassigned ? "text-slate-400 dark:text-slate-500 italic" : "text-slate-800 dark:text-slate-100"} truncate flex-1`}>
+        <span className={`text-base font-bold ${isUnassigned ? "text-slate-400 dark:text-slate-500 italic" : "text-slate-800 dark:text-slate-100"} truncate flex-1`}>
           {dataCenter.name}
         </span>
         <HealthBar devices={allDevices} />
-        <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+        <span className="text-xs text-slate-400 dark:text-slate-500 shrink-0">
           {dataCenter.racks.length} rack{dataCenter.racks.length !== 1 ? "s" : ""} · {dataCenter.device_count} dev
         </span>
         {canManage && !isUnassigned && (
           <>
             <button onClick={() => onRename(dataCenter.name, "data_center", blockName)}
-              className="text-[11px] text-slate-400 hover:text-blue-500 shrink-0" title="Rename">✎</button>
+              className="text-xs text-slate-400 hover:text-blue-500 shrink-0" title="Rename">✎</button>
             <button onClick={() => onDelete(dataCenter.name, "data_center", blockName)}
-              className="text-[11px] text-slate-400 hover:text-red-500 shrink-0" title="Delete">✕</button>
+              className="text-xs text-slate-400 hover:text-red-500 shrink-0" title="Delete">✕</button>
           </>
         )}
         {canManage && !isUnassigned && blockName !== "Unassigned" && (
           <button onClick={() => onCreateRack(blockName, dataCenter.name)}
-            className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-700 rounded px-1.5 py-0.5 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 transition-colors shrink-0">
+            className="text-xs font-bold text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-700 rounded-md px-2 py-1 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 transition-colors shrink-0">
             + New rack
           </button>
         )}
         {canManage && (
           <button onClick={() => onAddDevice(blockName, dataCenter.name, "")}
-            className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-700 rounded px-1.5 py-0.5 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 transition-colors shrink-0">
+            className="text-xs font-bold text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-700 rounded-md px-2 py-1 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 transition-colors shrink-0">
             + Add
           </button>
         )}
       </div>
 
       {!collapsed && (
-        <div className="p-3">
+        <div className="p-4">
           {dataCenter.racks.length === 0 ? (
             <div className="flex flex-col items-center py-5 gap-2 border border-dashed border-slate-200 dark:border-slate-700 rounded-lg">
               <svg width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.5" viewBox="0 0 24 24" className="text-slate-300 dark:text-slate-600">
@@ -341,7 +341,7 @@ function DataCenterCard({
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,19rem),1fr))] gap-4">
               {dataCenter.racks.map((rack) => (
                 <RackCard key={rack.name} rack={rack} dcName={dataCenter.name} blockName={blockName}
                   canManage={canManage}
@@ -442,10 +442,10 @@ function BlockCard({
           </svg>
         </div>
         <div className="flex-1 min-w-0">
-          <h2 className={`text-base font-bold truncate ${isUnassigned ? "text-slate-500 dark:text-slate-400 italic" : "text-white"}`}>
+          <h2 className={`text-lg font-bold truncate ${isUnassigned ? "text-slate-500 dark:text-slate-400 italic" : "text-white"}`}>
             {block.name}
           </h2>
-          <p className={`text-[11px] mt-0.5 ${isUnassigned ? "text-slate-400" : "text-blue-200"}`}>
+          <p className={`text-xs mt-1 ${isUnassigned ? "text-slate-400" : "text-blue-200"}`}>
             {block.data_centers.length} DC{block.data_centers.length !== 1 ? "s" : ""} &middot; {rackCount} rack{rackCount !== 1 ? "s" : ""} &middot; {block.device_count} device{block.device_count !== 1 ? "s" : ""}
           </p>
         </div>
@@ -460,13 +460,13 @@ function BlockCard({
         )}
         {canManage && !isUnassigned && (
           <button onClick={() => onCreateDataCenter(block.name)}
-            className="text-[11px] font-bold shrink-0 border border-white/40 text-white hover:bg-white/20 rounded-full px-2.5 py-1 transition-colors">
+            className="text-xs font-bold shrink-0 border border-white/40 text-white hover:bg-white/20 rounded-full px-3 py-1.5 transition-colors">
             + New DC
           </button>
         )}
         {canManage && (
           <button onClick={() => onAddDevice(block.name, "", "")}
-            className={`text-[11px] font-bold shrink-0 border rounded-full px-2.5 py-1 transition-colors ${
+            className={`text-xs font-bold shrink-0 border rounded-full px-3 py-1.5 transition-colors ${
               isUnassigned
                 ? "border-slate-300 dark:border-slate-600 text-slate-500 hover:text-slate-800"
                 : "border-white/40 text-white hover:bg-white/20"
@@ -765,7 +765,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
     return (
       <div key={group.id}>
         <div
-          className="flex items-center gap-2 py-2 pr-2 border-b border-slate-100 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900/40"
+          className="flex items-center gap-2.5 py-2.5 pr-3 border-b border-slate-100 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900/40"
           style={{ paddingLeft: 12 + depth * 20 }}
         >
           <button
@@ -774,12 +774,12 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
           >
             <span className="text-slate-400 text-xs">{isExpanded ? "▾" : "▸"}</span>
             <span className="text-sm font-semibold text-navy dark:text-white truncate">📁 {group.name}</span>
-            <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+            <span className="text-xs text-slate-400 dark:text-slate-500 shrink-0">
               {group.device_count} device{group.device_count === 1 ? "" : "s"}
               {group.child_group_count > 0 ? ` · ${group.child_group_count} sub-group${group.child_group_count === 1 ? "" : "s"}` : ""}
             </span>
             {group.device_count > 0 && (
-              <span className="hidden md:flex items-center gap-2 text-[10px] font-semibold shrink-0">
+              <span className="hidden md:flex items-center gap-2.5 text-xs font-semibold shrink-0">
                 {group.online_count > 0 && <span className="text-emerald-600 dark:text-emerald-400">● {group.online_count} online</span>}
                 {group.offline_count > 0 && <span className="text-red-600 dark:text-red-400">● {group.offline_count} offline</span>}
                 {group.degraded_count > 0 && <span className="text-amber-600 dark:text-amber-400">● {group.degraded_count} degraded</span>}
@@ -787,7 +787,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
               </span>
             )}
             {group.device_count > 0 && (
-              <span className="flex md:hidden items-center gap-1.5 text-[9px] font-semibold shrink-0" title="Online, offline, degraded, unknown">
+              <span className="flex md:hidden items-center gap-1.5 text-[11px] font-semibold shrink-0" title="Online, offline, degraded, unknown">
                 <span className="text-emerald-600 dark:text-emerald-400">{group.online_count} up</span>
                 <span className="text-red-600 dark:text-red-400">{group.offline_count} down</span>
                 <span className="text-amber-600 dark:text-amber-400">{group.degraded_count} deg</span>
@@ -798,7 +798,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
               <span className="text-xs text-slate-400 dark:text-slate-500 truncate hidden sm:inline">— {group.description}</span>
             )}
             {group.is_dynamic && (
-              <span className="text-[10px] font-bold text-brandblue bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-full px-2 py-0.5 shrink-0">
+              <span className="text-[11px] font-bold text-brandblue bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-full px-2 py-0.5 shrink-0">
                 dynamic
               </span>
             )}
@@ -821,7 +821,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
         {isExpanded && (
           <div className="bg-slate-50 dark:bg-slate-900/40 py-2" style={{ paddingLeft: 12 + depth * 20 + 20 }}>
             {rollups[group.id] && rollups[group.id].device_count > 0 && (
-              <div className="flex items-center gap-3 text-[11px] font-semibold mb-2">
+              <div className="flex items-center gap-3 text-xs font-semibold mb-2">
                 {rollups[group.id].green_count > 0 && <span className="text-risklow">● {rollups[group.id].green_count} green</span>}
                 {rollups[group.id].yellow_count > 0 && <span className="text-riskmed">● {rollups[group.id].yellow_count} yellow</span>}
                 {rollups[group.id].red_count > 0 && <span className="text-riskcrit">● {rollups[group.id].red_count} red</span>}
@@ -861,7 +861,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
                         {rulePreview.matches.map((m) => (
                           <li key={m.device_id} className="flex items-center justify-between gap-2">
                             <span>{m.hostname}</span>
-                            <span className="text-[10px] text-slate-400">
+                            <span className="text-[11px] text-slate-400">
                               {m.matched_rule.field}:{m.matched_rule.pattern}
                               {m.already_member ? " (already member)" : ""}
                             </span>
@@ -884,11 +884,11 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
                     <Link to={`/devices?q=${encodeURIComponent(d.hostname)}`} className="text-navy dark:text-white hover:text-brandblue">
                       {d.hostname}
                     </Link>
-                    <span className="text-[10px] text-slate-400 font-mono">{d.ip_address}</span>
+                    <span className="text-xs text-slate-400 font-mono">{d.ip_address}</span>
                     {canManage && (
                       <button
                         onClick={() => removeDeviceFromGroup(group.id, d.id)}
-                        className="text-[10px] text-slate-400 hover:text-riskcrit ml-1"
+                        className="text-xs text-slate-400 hover:text-riskcrit ml-1"
                       >
                         remove
                       </button>
@@ -1599,7 +1599,7 @@ export default function Groups() {
           <button
             type="button"
             onClick={() => setActiveTab("hierarchy")}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${
+            className={`px-4 py-2 rounded-lg text-sm font-bold transition-all ${
               activeTab === "hierarchy"
                 ? "bg-white dark:bg-slate-900 text-navy dark:text-white shadow-sm"
                 : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
@@ -1610,7 +1610,7 @@ export default function Groups() {
           <button
             type="button"
             onClick={() => setActiveTab("groups")}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${
+            className={`px-4 py-2 rounded-lg text-sm font-bold transition-all ${
               activeTab === "groups"
                 ? "bg-white dark:bg-slate-900 text-navy dark:text-white shadow-sm"
                 : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
@@ -1620,7 +1620,7 @@ export default function Groups() {
           </button>
         </div>
         {activeTab === "hierarchy" && (
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
             <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-navy dark:text-white">Org / Site</span>
             <span>→</span>
             <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300">Block</span>
@@ -1667,7 +1667,7 @@ export default function Groups() {
             </div>
             <div>
               <p className="text-2xl font-bold text-slate-900 dark:text-white leading-none">{value}</p>
-              <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">{label}</p>
+              <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">{label}</p>
             </div>
           </div>
         ))}
@@ -1675,7 +1675,7 @@ export default function Groups() {
 
       <div className="flex items-center gap-3 flex-wrap">
         <input
-          className="border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm rounded-full px-4 py-2 text-sm flex-1 max-w-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-shadow"
+          className="border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm rounded-full px-4 py-2.5 text-base flex-1 max-w-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-shadow"
           placeholder="Search hostname, block, data center, or rack…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -1745,27 +1745,27 @@ export default function Groups() {
         <div className="flex flex-col gap-4">
           {/* Company root banner */}
           <div className="rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-700 shadow-sm">
-            <div className="px-5 py-4 flex items-center gap-4 bg-gradient-to-r from-slate-800 to-slate-700 dark:from-slate-950 dark:to-slate-900">
+            <div className="px-5 py-5 flex items-center gap-4 bg-gradient-to-r from-slate-800 to-slate-700 dark:from-slate-950 dark:to-slate-900">
               <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0 text-white">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>
                 </svg>
               </div>
               <div className="flex-1 min-w-0">
-                <h2 className="text-lg font-bold text-white">Company</h2>
-                <p className="text-[11px] text-slate-400">
+                <h2 className="text-xl font-bold text-white">Company</h2>
+                <p className="text-xs text-slate-300">
                   {totals.blockCount} block{totals.blockCount !== 1 ? "s" : ""} &middot; {totals.dcCount} data center{totals.dcCount !== 1 ? "s" : ""} &middot; {totals.rackCount} rack{totals.rackCount !== 1 ? "s" : ""} &middot; {totals.deviceCount} device{totals.deviceCount !== 1 ? "s" : ""}
                 </p>
               </div>
               <HealthBadge devices={filteredGroups.flatMap(b => b.data_centers.flatMap(dc => dc.racks.flatMap(r => r.devices)))} />
               {canManage && (
                 <button onClick={handleCreateBlock}
-                  className="text-[11px] font-bold shrink-0 border border-white/30 text-white hover:bg-white/10 rounded-full px-2.5 py-1 transition-colors">
+                  className="text-xs font-bold shrink-0 border border-white/30 text-white hover:bg-white/10 rounded-full px-3 py-1.5 transition-colors">
                   + New block
                 </button>
               )}
             </div>
-            <div className="p-4 bg-slate-50 dark:bg-slate-900/50 flex flex-col gap-4">
+            <div className="p-5 bg-slate-50 dark:bg-slate-900/50 flex flex-col gap-5">
               {filteredGroups.map((block) => (
                 <BlockCard
                   key={block.name}
