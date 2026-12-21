@@ -75,6 +75,8 @@ celery_app.conf.update(
         "app.tasks.snmp_poll_task": {"queue": "polling"},
         "app.tasks.reachability_task": {"queue": "polling"},
         "app.tasks.backfill_device_facts_task": {"queue": "polling"},
+        "app.tasks.drift_detection_task": {"queue": "drift"},
+        "app.tasks.run_nightly_drift_sweep_task": {"queue": "drift"},
         # Network Discovery / IPAM scanning: split off the continuous
         # "polling" queue into its own "discovery" queue, consumed by
         # its own `discovery` service (see docker-compose.yaml). These

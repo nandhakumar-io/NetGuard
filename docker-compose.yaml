@@ -549,7 +549,24 @@ services:
     depends_on:
       <<: *worker-depends
     deploy:
-      replicas: ${POLLER_REPLICAS:-1}
+      replicas: ${POLLER_REPLICAS:-2}
+      resources:
+        limits:
+          memory: 768M
+    networks:
+      - netguard-internal
+
+  drift-worker:
+    <<: [*backend-image, *security-hardening]
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "-Q", "drift", "--pool=threads", "--loglevel=info", "--concurrency=${DRIFT_WORKER_CONCURRENCY:-8}", "--hostname=drift@%h"]
+    env_file:
+      - .env
+    environment:
+      <<: *backend-app-env
+    depends_on:
+      <<: *worker-depends
+    deploy:
+      replicas: ${DRIFT_WORKER_REPLICAS:-1}
       resources:
         limits:
           memory: 768M
