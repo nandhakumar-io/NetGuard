@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, false, func
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.core.database import Base
@@ -49,3 +49,9 @@ class TerminalSessionRecording(Base):
     started_at = Column(DateTime(timezone=True), server_default=func.now())
     ended_at = Column(DateTime(timezone=True), nullable=True)
     close_reason = Column(String, nullable=True)
+
+    # Retention & archival (app.services.retention_archive_service).
+    # byte_count stays the original size; compressed_bytes is on-disk size.
+    compressed = Column(Boolean, nullable=False, default=False, server_default=false())
+    compressed_bytes = Column(Integer, nullable=True)
+    archived_at = Column(DateTime(timezone=True), nullable=True)  # first off-site copy

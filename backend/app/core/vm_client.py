@@ -25,10 +25,11 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import re
 import threading
 import time
 import uuid
-from typing import Iterable
+from typing import BinaryIO, Iterable
 
 import httpx
 
@@ -100,6 +101,22 @@ INTERFACE_METRIC_FIELDS = (
     "errors",
     "utilization_pct",
     "error_delta",
+    # Per-direction traffic (added for the per-interface traffic detail
+    # view). in/out_octets are cumulative HC counters; in/out_bps are the
+    # rates derived from consecutive samples; in/out_utilization_pct are
+    # each direction's rate over the link's one-way speed. Older samples
+    # written before these existed simply lack the series.
+    "in_octets",
+    "out_octets",
+    "in_bps",
+    "out_bps",
+    "in_utilization_pct",
+    "out_utilization_pct",
+    # Congestion drops (ifIn/OutDiscards, cumulative) and the change since
+    # the previous poll.
+    "in_discards",
+    "out_discards",
+    "discard_delta",
 )
 _INTERFACE_METRIC_NAME = "netguard_interface_{field}".format
 
@@ -314,6 +331,30 @@ def _instant_query(promql: str) -> list[dict]:
         return []
 
 
+def _latest_series(selector: str) -> list[dict]:
+    """last_over_time() for every series matching `selector`, with each
+    result's timestamp replaced by the newest *real* sample time. An
+    instant query stamps results with its own evaluation time, which made
+    every reading look brand new: rate maths divided by ~0s and staleness
+    was never detected."""
+    results = _instant_query(f"last_over_time({selector}[{_LATEST_LOOKBACK}])")
+    if not results:
+        return results
+
+    def _key(series: dict) -> frozenset:
+        return frozenset(series.get("metric", {}).items())
+
+    sampled_at = {
+        _key(series): series["value"][1]
+        for series in _instant_query(f"tlast_over_time({selector}[{_LATEST_LOOKBACK}]) keep_metric_names")
+    }
+    for series in results:
+        real = sampled_at.get(_key(series))
+        if real is not None:
+            series["value"] = [float(real), series["value"][1]]
+    return results
+
+
 def _range_query(promql: str, start: datetime.datetime, end: datetime.datetime, step_seconds: int) -> list[dict]:
     if time.monotonic() < _vm_down_until:
         return []
@@ -338,7 +379,7 @@ def _range_query(promql: str, start: datetime.datetime, end: datetime.datetime, 
 
 
 DEVICE_INT_FIELDS = {"interface_errors", "uptime_seconds", "health_score"}
-INTERFACE_INT_FIELDS = {"octets_total", "speed_bps", "errors", "error_delta"}
+INTERFACE_INT_FIELDS = {"octets_total", "speed_bps", "errors", "error_delta", "in_octets", "out_octets", "in_bps", "out_bps", "in_discards", "out_discards", "discard_delta"}
 
 
 def _cast_int_fields(row: dict, int_fields: set[str]) -> None:
@@ -360,8 +401,8 @@ def latest_device_metrics(device_id: uuid.UUID) -> dict | None:
     except Exception:  # noqa: BLE001
         pass
 
-    promql = f'last_over_time({{__name__=~"netguard_device_.*",device_id="{_label_escape(str(device_id))}"}}[{_LATEST_LOOKBACK}])'
-    results = _instant_query(promql)
+    promql = f'{{__name__=~"netguard_device_.*",device_id="{_label_escape(str(device_id))}"}}'
+    results = _latest_series(promql)
     if not results:
         return None
 
@@ -410,7 +451,7 @@ def fleet_latest_health() -> dict[uuid.UUID, dict]:
     {"health_score": ..., "health_color": ...}}."""
     out: dict[uuid.UUID, dict] = {}
     ts_by_device: dict[uuid.UUID, datetime.datetime] = {}
-    for series in _instant_query(f"last_over_time(netguard_device_health_score[{_LATEST_LOOKBACK}])"):
+    for series in _latest_series(f"netguard_device_health_score"):
         dev_id = series["metric"].get("device_id")
         if not dev_id:
             continue
@@ -422,7 +463,7 @@ def fleet_latest_health() -> dict[uuid.UUID, dict]:
     # several results per device_id. Keep only the one with the newest
     # sample timestamp per device, same fix as latest_device_metrics,
     # or a stale color can silently win depending on response ordering.
-    for series in _instant_query(f"last_over_time(netguard_device_health_color[{_LATEST_LOOKBACK}])"):
+    for series in _latest_series(f"netguard_device_health_color"):
         dev_id_str = series["metric"].get("device_id")
         if not dev_id_str:
             continue
@@ -456,7 +497,7 @@ def fleet_latest_metrics() -> dict[uuid.UUID, dict]:
     # ordering.
     field_ts: dict[tuple[uuid.UUID, str], datetime.datetime] = {}
 
-    for series in _instant_query(f'last_over_time({{__name__=~"netguard_device_.*"}}[{_LATEST_LOOKBACK}])'):
+    for series in _latest_series(f'{{__name__=~"netguard_device_.*"}}'):
         labels = series["metric"]
         dev_id_str = labels.get("device_id")
         if not dev_id_str:
@@ -518,11 +559,11 @@ def fleet_latest_interface_metrics() -> dict[uuid.UUID, list[dict]]:
     single PromQL query. Used by the campus choke-point monitor so evaluating
     hundreds of switches never falls back to N per-device TSDB round-trips.
     """
-    promql = f'last_over_time({{__name__=~"netguard_interface_.*"}}[{_LATEST_LOOKBACK}])'
+    promql = f'{{__name__=~"netguard_interface_.*"}}'
     by_device: dict[uuid.UUID, dict[str, dict]] = {}
     field_ts: dict[tuple[uuid.UUID, str, str], datetime.datetime] = {}
 
-    for series in _instant_query(promql):
+    for series in _latest_series(promql):
         labels = series["metric"]
         dev_id_str = labels.get("device_id")
         if_index = labels.get("if_index")
@@ -573,9 +614,9 @@ def latest_interface_metrics(device_id: uuid.UUID) -> list[dict]:
     """Latest reading per (if_index) for one device, merged across all
     netguard_interface_* series -- the per-link counterpart of
     latest_device_metrics."""
-    promql = f'last_over_time({{__name__=~"netguard_interface_.*",device_id="{_label_escape(str(device_id))}"}}[{_LATEST_LOOKBACK}])'
+    promql = f'{{__name__=~"netguard_interface_.*",device_id="{_label_escape(str(device_id))}"}}'
     by_index: dict[str, dict] = {}
-    for series in _instant_query(promql):
+    for series in _latest_series(promql):
         labels = series["metric"]
         if_index = labels.get("if_index")
         if not if_index:
@@ -657,6 +698,26 @@ def ap_metric_history(
         row["id"] = uuid.uuid5(uuid.NAMESPACE_URL, f"netguard-ap-metric:{ap_id}:{ts_ms}")
         rows.append(row)
     return rows
+
+
+def interface_window_stats(device_id: uuid.UUID, if_descr: str, hours: int) -> dict[str, float]:
+    """Avg / peak / 95th percentile of Rx/Tx bps over the window, computed
+    from every raw sample. The charted series is resampled to a coarse step
+    on long windows, which silently drops short bursts."""
+    labels = f'device_id="{_label_escape(str(device_id))}",if_descr="{_label_escape(if_descr)}"'
+    out: dict[str, float] = {}
+    for direction in ("in", "out"):
+        selector = f"{_INTERFACE_METRIC_NAME(field=direction + '_bps')}{{{labels}}}[{hours}h]"
+        for stat, promql in (
+            ("avg", f"avg_over_time({selector})"),
+            ("peak", f"max_over_time({selector})"),
+            ("p95", f"quantile_over_time(0.95, {selector})"),
+        ):
+            # SNMP and gNMI can both report one port: take the higher series.
+            values = [float(series["value"][1]) for series in _instant_query(promql)]
+            if values:
+                out[f"{stat}_{direction}_bps"] = max(values)
+    return out
 
 
 def interface_metric_history(
@@ -741,3 +802,64 @@ def delete_device_series(device_id: uuid.UUID) -> None:
         resp.raise_for_status()
     except Exception:  # noqa: BLE001 - best-effort cleanup, don't block device deletion
         logger.warning("vm_client: delete_series failed for device %s", device_id, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Export (retention/archival)
+# ---------------------------------------------------------------------------
+EXPORT_SELECTOR = '{__name__=~"netguard_(device|interface|ap|cloud)_.+"}'
+
+
+class VMExportError(Exception):
+    """An export failed. Unlike writes/reads this never fails open: a
+    partial archive must not be mistaken for a complete one."""
+
+
+def parse_retention_period_days(value: str | None) -> int | None:
+    """VictoriaMetrics -retentionPeriod syntax -> whole days. A bare number
+    means months. None if unparseable."""
+    match = re.fullmatch(r"\s*(\d+)\s*([hdwy]?)\s*", value or "")
+    if not match:
+        return None
+    number, unit = int(match.group(1)), match.group(2)
+    days = {"h": 1 / 24, "d": 1, "w": 7, "y": 365, "": 31}[unit]
+    return max(1, int(number * days))
+
+
+def export_range(
+    start: datetime.datetime, end: datetime.datetime, sink: BinaryIO, *, slice_hours: int = 6
+) -> tuple[int, int, int]:
+    """Streams VictoriaMetrics' native JSON-lines export of [start, end)
+    into `sink`, one time slice per request. The output can be restored via
+    /api/v1/import. Returns (series lines, samples, uncompressed bytes)."""
+    series = samples = raw_bytes = 0
+    step = datetime.timedelta(hours=max(1, slice_hours))
+    cursor = start
+    timeout = httpx.Timeout(timeout=120.0, connect=5.0)
+    while cursor < end:
+        upper = min(cursor + step, end)
+        params = {
+            "match[]": EXPORT_SELECTOR,
+            "start": f"{_to_ms(cursor) / 1000:.3f}",
+            "end": f"{(_to_ms(upper) - 1) / 1000:.3f}",  # bounds are inclusive
+        }
+        try:
+            with _get_client().stream("GET", "/api/v1/export", params=params, timeout=timeout) as resp:
+                if resp.status_code != 200:
+                    raise VMExportError(f"VictoriaMetrics export failed: HTTP {resp.status_code}")
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        count = len(json.loads(line)["values"])
+                    except (ValueError, KeyError, TypeError) as exc:
+                        raise VMExportError("VictoriaMetrics export returned a malformed line") from exc
+                    data = line.encode("utf-8") + b"\n"
+                    sink.write(data)
+                    series += 1
+                    samples += count
+                    raw_bytes += len(data)
+        except httpx.HTTPError as exc:
+            raise VMExportError(f"VictoriaMetrics export failed: {exc}") from exc
+        cursor = upper
+    return series, samples, raw_bytes

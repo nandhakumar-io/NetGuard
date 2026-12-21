@@ -40,6 +40,7 @@ const Insights = lazy(() => import("./pages/Insights"));
 const IntegrationsPage = lazy(() => import("./pages/Integrations"));
 const Users = lazy(() => import("./pages/Users"));
 const Backups = lazy(() => import("./pages/Backups"));
+const Retention = lazy(() => import("./pages/Retention"));
 const Discovery = lazy(() => import("./pages/Discovery"));
 const WallBoard = lazy(() => import("./pages/WallBoard"));
 const OnCallSchedules = lazy(() => import("./pages/OnCallSchedules"));
@@ -102,6 +103,7 @@ export default function App() {
           <Route path="/integrations" element={withSuspense(<IntegrationsPage />)} />
           <Route path="/users" element={withSuspense(<Users />)} />
           <Route path="/backups" element={withSuspense(<Backups />)} />
+          <Route path="/retention" element={withSuspense(<Retention />)} />
           <Route path="/discovery" element={withSuspense(<Discovery />)} />
           <Route
             path="/cloud"

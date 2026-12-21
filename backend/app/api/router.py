@@ -52,6 +52,7 @@ from app.api import (
     tenant_digest,
     terminal,
     terminal_recordings,
+    retention,
     topology,
     user_management,
     webhooks,
@@ -93,6 +94,7 @@ api_router.include_router(secrets_rotation.router)
 api_router.include_router(topology.router)
 api_router.include_router(terminal.router)
 api_router.include_router(terminal_recordings.router)
+api_router.include_router(retention.router)
 api_router.include_router(compliance_baselines.router)
 api_router.include_router(config_templates.router)
 api_router.include_router(syslog.router)

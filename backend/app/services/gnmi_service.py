@@ -44,8 +44,11 @@ via last_gnmi_error) rather than crashing the whole app at import time.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import logging
+import re
+import time
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -67,6 +70,12 @@ _SUBSCRIBE_PATHS: list[str] = [
     "/interfaces/interface/state/counters/out-octets",
     "/interfaces/interface/state/counters/in-errors",
     "/interfaces/interface/state/counters/out-errors",
+    # Link speed so per-port utilization can be computed straight from the
+    # stream. high-speed (Mbps) is the OpenConfig leaf Junos/EOS/IOS-XE
+    # expose; ethernet port-speed (an identity like SPEED_10GB) is the
+    # fallback for platforms that only publish that one.
+    "/interfaces/interface/state/high-speed",
+    "/interfaces/interface/ethernet/state/port-speed",
     "/interfaces/interface/state/admin-status",
     "/interfaces/interface/state/oper-status",
     "/system/cpus/cpu/state/total/avg",
@@ -85,25 +94,90 @@ class _IfaceAccumulator:
     in_octets: int | None = None
     out_octets: int | None = None
     errors: int | None = None
+    in_errors: int | None = None
+    out_errors: int | None = None
     speed_bps: int | None = None
     admin_status: str | None = None
     oper_status: str | None = None
 
 
+_IFACE_RE = re.compile(r"interface\[name=(.+?)\](?=/|$)")
+_SPEED_RE = re.compile(r"SPEED_(\d+)(MB|GB|TB)", re.IGNORECASE)
+_ALLOWED_TAILS = (("state",), ("ethernet", "state"))
+
+
+def parse_interface_path(gnmi_path) -> tuple[str | None, str | None]:
+    """(interface_name, leaf) for an OpenConfig interface leaf, or
+    (None, None) for anything else (subinterfaces, other models).
+
+    pygnmi's subscribe_stream hands back *string* paths like
+    ``interfaces/interface[name=ge-0/0/0]/state/counters/in-octets`` (note
+    the ``/`` inside the key -- Junos names contain them), while a raw
+    protobuf Path exposes ``.elem``. Both are accepted. Only leaves
+    directly under the interface's ``state`` (or ``ethernet/state``) are
+    returned so a subinterface counter can never overwrite the parent
+    port's.
+    """
+    if gnmi_path is None:
+        return None, None
+    if hasattr(gnmi_path, "elem"):
+        names = [e.name for e in gnmi_path.elem]
+        if "interface" not in names:
+            return None, None
+        idx = names.index("interface")
+        key = gnmi_path.elem[idx].key
+        iface = key["name"] if "name" in key else None
+        tail = names[idx + 1 :]
+    else:
+        text = str(gnmi_path)
+        m = _IFACE_RE.search(text)
+        if not m:
+            return None, None
+        iface = m.group(1)
+        tail = [t for t in text[m.end() :].split("/") if t]
+    if not iface:
+        return None, None
+    direct_state = len(tail) >= 2 and tail[0] == "state"
+    eth_state = len(tail) >= 3 and tail[0] == "ethernet" and tail[1] == "state"
+    if not (direct_state or eth_state):
+        return None, None
+    return iface, tail[-1]
+
+
 def _extract_interface_name(gnmi_path) -> str | None:
-    """Pulls the `name` key off the `interface[name=X]` path element --
-    every leaf under /interfaces/interface/... carries it, so this is
-    shared by every update regardless of which counter it's for."""
-    for elem in gnmi_path.elem:
-        if elem.name == "interface" and "name" in elem.key:
-            return elem.key["name"]
-    return None
+    return parse_interface_path(gnmi_path)[0]
 
 
 def _leaf_name(gnmi_path) -> str | None:
-    if not gnmi_path.elem:
+    return parse_interface_path(gnmi_path)[1]
+
+
+def parse_speed_bps(leaf: str, value) -> int | None:
+    """high-speed is Mbps; port-speed is an identity such as
+    ``openconfig-if-ethernet:SPEED_10GB``. Returns bits/second."""
+    try:
+        if leaf == "high-speed":
+            mbps = int(float(value))
+            return mbps * 1_000_000 if mbps > 0 else None
+        if leaf == "port-speed":
+            m = _SPEED_RE.search(str(value))
+            if not m:
+                return None
+            unit = {"MB": 10**6, "GB": 10**9, "TB": 10**12}[m.group(2).upper()]
+            return int(m.group(1)) * unit
+    except (TypeError, ValueError):
         return None
-    return gnmi_path.elem[-1].name
+    return None
+
+
+def _as_int(value) -> int | None:
+    """json_ietf encodes uint64 as a string; scalars only."""
+    if isinstance(value, bool) or isinstance(value, (dict, list)):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class _DeviceSubscription:
@@ -117,6 +191,12 @@ class _DeviceSubscription:
         self._stop = asyncio.Event()
         self._accumulators: dict[str, _IfaceAccumulator] = {}
         self._lock = asyncio.Lock()
+        # (timestamp, in_octets, out_octets) at the previous flush, per
+        # interface -- the baseline for deriving Rx/Tx bits-per-second.
+        self._last_flushed: dict[str, tuple[datetime.datetime, int | None, int | None]] = {}
+        self._last_heartbeat_write = 0.0
+        self._dirty = False
+        self._last_errors: dict[str, int] = {}
 
     def stop(self) -> None:
         self._stop.set()
@@ -204,22 +284,32 @@ class _DeviceSubscription:
         if not notification:
             return
         down_transitions: list[str] = []
+        prefix = notification.get("prefix") if isinstance(notification, dict) else getattr(notification, "prefix", None)
         for u in getattr(notification, "update", []) or notification.get("update", []):
             path = u.path if hasattr(u, "path") else u.get("path")
             value = u.val if hasattr(u, "val") else u.get("val")
-            iface = _extract_interface_name(path)
-            leaf = _leaf_name(path)
+            if isinstance(path, str) and prefix and isinstance(prefix, str) and "interface[" not in path:
+                path = f"{prefix.rstrip('/')}/{path.lstrip('/')}"
+            iface, leaf = parse_interface_path(path)
             if not iface or leaf is None or value is None:
                 continue
 
             async with self._lock:
                 acc = self._accumulators.setdefault(iface, _IfaceAccumulator(if_descr=iface))
+                self._dirty = True
                 if leaf == "in-octets":
-                    acc.in_octets = int(value)
+                    acc.in_octets = _as_int(value)
                 elif leaf == "out-octets":
-                    acc.out_octets = int(value)
-                elif leaf in ("in-errors", "out-errors"):
-                    acc.errors = (acc.errors or 0) + int(value)
+                    acc.out_octets = _as_int(value)
+                elif leaf == "in-errors":
+                    acc.in_errors = _as_int(value)
+                elif leaf == "out-errors":
+                    acc.out_errors = _as_int(value)
+                elif leaf in ("high-speed", "port-speed"):
+                    speed = parse_speed_bps(leaf, value)
+                    # high-speed wins when both are published
+                    if speed and (leaf == "high-speed" or acc.speed_bps is None):
+                        acc.speed_bps = speed
                 elif leaf == "admin-status":
                     acc.admin_status = str(value).lower()
                 elif leaf == "oper-status":
@@ -227,6 +317,15 @@ class _DeviceSubscription:
                     if acc.oper_status and acc.oper_status != new_status and "down" in new_status:
                         down_transitions.append(iface)
                     acc.oper_status = new_status
+
+        # Heartbeat timestamp: at most one DB write per few seconds unless a
+        # port just went down (that must raise its alert immediately) --
+        # a 1s sample interval across a whole device would otherwise be a
+        # commit per update.
+        now_mono = time.monotonic()
+        if not down_transitions and now_mono - self._last_heartbeat_write < 5:
+            return
+        self._last_heartbeat_write = now_mono
 
         db = SessionLocal()
         try:
@@ -262,15 +361,15 @@ class _DeviceSubscription:
         async with self._lock:
             if not self._accumulators:
                 return
-            snapshot = dict(self._accumulators)
-            if not final:
-                # Errors reset to 0 between flushes (delta-style, matching
-                # InterfaceMetric.error_delta's SNMP semantics) so a
-                # steady trickle of errors isn't double-counted across
-                # flush windows; octets_total is cumulative and carried
-                # forward untouched.
-                for acc in self._accumulators.values():
-                    acc.errors = None
+            # Nothing streamed since the last flush (session dropped,
+            # device silent): writing again would repeat stale counters and
+            # derive a false 0 bps rate, so skip until fresh data arrives.
+            if not self._dirty and not final:
+                return
+            self._dirty = False
+            # Copies, so updates arriving while the write runs in a worker
+            # thread can't mutate what is being written.
+            snapshot = {k: dataclasses.replace(v) for k, v in self._accumulators.items()}
 
         from app.core import vm_client
 
@@ -281,13 +380,48 @@ class _DeviceSubscription:
                 octets_total = None
                 if acc.in_octets is not None or acc.out_octets is not None:
                     octets_total = (acc.in_octets or 0) + (acc.out_octets or 0)
+                in_bps = out_bps = None
+                last = self._last_flushed.get(iface)
+                if last is not None:
+                    elapsed = (timestamp - last[0]).total_seconds()
+                    if elapsed >= 1:
+                        # Negative delta = counter reset -> no rate, not 0.
+                        if acc.in_octets is not None and last[1] is not None and acc.in_octets >= last[1]:
+                            in_bps = int(round((acc.in_octets - last[1]) * 8 / elapsed))
+                        if acc.out_octets is not None and last[2] is not None and acc.out_octets >= last[2]:
+                            out_bps = int(round((acc.out_octets - last[2]) * 8 / elapsed))
+                self._last_flushed[iface] = (timestamp, acc.in_octets, acc.out_octets)
+                errors_total = None
+                if acc.in_errors is not None or acc.out_errors is not None:
+                    errors_total = (acc.in_errors or 0) + (acc.out_errors or 0)
+                error_delta = None
+                prev_err = self._last_errors.get(iface)
+                if errors_total is not None:
+                    if prev_err is not None and errors_total >= prev_err:
+                        error_delta = errors_total - prev_err
+                    self._last_errors[iface] = errors_total
+                in_util = out_util = None
+                if acc.speed_bps:
+                    if in_bps is not None:
+                        in_util = max(0.0, min(100.0, round(in_bps / acc.speed_bps * 100, 2)))
+                    if out_bps is not None:
+                        out_util = max(0.0, min(100.0, round(out_bps / acc.speed_bps * 100, 2)))
                 entries.append(
                     {
                         "if_index": iface,
                         "if_descr": acc.if_descr,
                         "octets_total": octets_total,
-                        "errors": acc.errors,
-                        "error_delta": acc.errors,
+                        "speed_bps": acc.speed_bps,
+                        "errors": errors_total,
+                        "error_delta": error_delta,
+                        "in_octets": acc.in_octets,
+                        "out_octets": acc.out_octets,
+                        "in_bps": in_bps,
+                        "out_bps": out_bps,
+                        "in_utilization_pct": in_util,
+                        "out_utilization_pct": out_util,
+                        # same convention as the SNMP path: the busier direction
+                        "utilization_pct": max((u for u in (in_util, out_util) if u is not None), default=None),
                     }
                 )
 

@@ -14,6 +14,7 @@ import {
 } from "../lib/types";
 import Sparkline from "../components/Sparkline";
 import PacketCapturePanel, { PacketCaptureTarget } from "../components/PacketCapturePanel";
+import InterfaceTrafficPanel from "../components/InterfaceTrafficPanel";
 
 const STATUS_COLOR: Record<string, string> = {
   online: "#16a34a",
@@ -300,6 +301,7 @@ export default function Topology() {
   const diagramContainerRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection>(null);
   const [captureTarget, setCaptureTarget] = useState<PacketCaptureTarget | null>(null);
+  const [trafficTarget, setTrafficTarget] = useState<{ deviceId: string; hostname: string; ifDescr: string } | null>(null);
   // Blast-radius highlighting: fetched on demand for the selected node
   // (see the "Blast Radius" panel in the node detail sidebar). Reuses the
   // same GET /change-requests/blast-radius endpoint the New Change
@@ -2267,6 +2269,21 @@ export default function Topology() {
                                 type="button"
                                 onClick={(evt) => {
                                   evt.stopPropagation();
+                                  setTrafficTarget({
+                                    deviceId: selection.node.id,
+                                    hostname: selection.node.hostname,
+                                    ifDescr: iface.if_descr,
+                                  });
+                                }}
+                                title="Bandwidth utilization and traffic history for this interface"
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-accent/50 text-cyan-700 bg-white hover:bg-cyan-50 transition-colors"
+                              >
+                                Traffic
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(evt) => {
+                                  evt.stopPropagation();
                                   setCaptureTarget({
                                     label: `${selection.node.hostname} · ${iface.if_descr}`,
                                     deviceId: selection.node.id,
@@ -2642,6 +2659,14 @@ export default function Topology() {
         </div>
       )}
 
+      {trafficTarget && (
+        <InterfaceTrafficPanel
+          deviceId={trafficTarget.deviceId}
+          hostname={trafficTarget.hostname}
+          ifDescr={trafficTarget.ifDescr}
+          onClose={() => setTrafficTarget(null)}
+        />
+      )}
       {captureTarget && (
         <PacketCapturePanel target={captureTarget} onClose={() => setCaptureTarget(null)} />
       )}

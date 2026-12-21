@@ -103,6 +103,9 @@ IFTABLE_OIDS = {
     "ifHCInOctets": "1.3.6.1.2.1.31.1.1.1.6",  # 64-bit counters (ifXTable)
     "ifHCOutOctets": "1.3.6.1.2.1.31.1.1.1.10",
     "ifHighSpeed": "1.3.6.1.2.1.31.1.1.1.15",  # Mbps
+    "ifSpeed": "1.3.6.1.2.1.2.2.1.5",  # bps, fallback when ifHighSpeed is absent
+    "ifInDiscards": "1.3.6.1.2.1.2.2.1.13",
+    "ifOutDiscards": "1.3.6.1.2.1.2.2.1.19",
 }
 MAX_INTERFACES_WALKED = 256  # guard against a runaway walk on a chassis with hundreds of interfaces
 
@@ -763,13 +766,16 @@ def walk_interface_stats(ip_address: str, auth: "SnmpAuthConfig", timeout: float
     if not oper_status:
         return {"errors": None, "octets_total": None, "speed_bps": None, "interface_count": None, "per_interface": []}
 
-    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="snmp-if") as pool:
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="snmp-if") as pool:
         f_descr = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifDescr"], timeout)
         f_in_err = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifInErrors"], timeout)
         f_out_err = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifOutErrors"], timeout)
         f_in_oct = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifHCInOctets"], timeout)
         f_out_oct = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifHCOutOctets"], timeout)
         f_speed = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifHighSpeed"], timeout)
+        f_speed_low = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifSpeed"], timeout)
+        f_in_disc = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifInDiscards"], timeout)
+        f_out_disc = pool.submit(_walk, ip_address, auth, IFTABLE_OIDS["ifOutDiscards"], timeout)
 
         descr = f_descr.result()
         in_errors = f_in_err.result()
@@ -777,6 +783,25 @@ def walk_interface_stats(ip_address: str, auth: "SnmpAuthConfig", timeout: float
         in_octets = f_in_oct.result()
         out_octets = f_out_oct.result()
         speed = f_speed.result()
+        speed_low = f_speed_low.result()
+        in_discards = f_in_disc.result()
+        out_discards = f_out_disc.result()
+
+    def _counter(table: dict, index: str) -> int | None:
+        # A row missing from a walk (timeout, truncation, no 64-bit support)
+        # is unknown, not 0: a fake 0 becomes a huge spike on the next poll.
+        try:
+            return int(table[index])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _speed_bps(index: str) -> int | None:
+        high = _counter(speed, index)
+        if high:
+            return high * 1_000_000  # ifHighSpeed is Mbps per RFC 2863
+        low = _counter(speed_low, index)
+        # ifSpeed saturates at 2^32-1 on links it cannot express.
+        return low if low and low < 4_294_967_295 else None
 
     from app.core.config import settings
 
@@ -790,30 +815,32 @@ def walk_interface_stats(ip_address: str, auth: "SnmpAuthConfig", timeout: float
     for index, status in oper_status.items():
         is_up = _parse_snmp_enum_int(status) == 1
         if_descr = (descr.get(index) or f"if{index}").strip()
+        if_speed_bps = _speed_bps(index)
 
         if not is_up:
             if len(per_interface) < max_ifaces:
-                if_speed_bps = int(float(speed.get(index, 0) or 0) * 1_000_000)
                 per_interface.append(
                     {
                         "if_index": index,
                         "if_descr": if_descr,
                         "status": "down",
                         "octets_total": None,
-                        "speed_bps": if_speed_bps or None,
+                        "speed_bps": if_speed_bps,
                         "errors": None,
                     }
                 )
             continue
 
         up_count += 1
-        if_errors = int(in_errors.get(index, 0) or 0) + int(out_errors.get(index, 0) or 0)
-        if_octets = int(in_octets.get(index, 0) or 0) + int(out_octets.get(index, 0) or 0)
-        if_speed_bps = int(float(speed.get(index, 0) or 0) * 1_000_000)  # ifHighSpeed is Mbps per RFC 2863
+        errors = [_counter(in_errors, index), _counter(out_errors, index)]
+        if_errors = None if all(e is None for e in errors) else sum(e or 0 for e in errors)
+        if_in_octets = _counter(in_octets, index)
+        if_out_octets = _counter(out_octets, index)
+        if_octets = None if if_in_octets is None or if_out_octets is None else if_in_octets + if_out_octets
 
-        total_errors += if_errors
-        total_octets += if_octets
-        total_speed_bps += if_speed_bps
+        total_errors += if_errors or 0
+        total_octets += if_octets or 0
+        total_speed_bps += if_speed_bps or 0
 
         if len(per_interface) < max_ifaces:
             per_interface.append(
@@ -822,8 +849,15 @@ def walk_interface_stats(ip_address: str, auth: "SnmpAuthConfig", timeout: float
                     "if_descr": if_descr,
                     "status": "up",
                     "octets_total": if_octets,
-                    "speed_bps": if_speed_bps or None,
+                    # Per-direction counters (ifHCInOctets / ifHCOutOctets)
+                    # so the interface detail view can show Rx and Tx rates
+                    # separately instead of only the combined total.
+                    "in_octets": if_in_octets,
+                    "out_octets": if_out_octets,
+                    "speed_bps": if_speed_bps,
                     "errors": if_errors,
+                    "in_discards": _counter(in_discards, index),
+                    "out_discards": _counter(out_discards, index),
                 }
             )
 

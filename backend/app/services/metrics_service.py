@@ -10,6 +10,7 @@ notifications for anything critical -- then exposes the read-side queries
 (latest, history, fleet/device health summaries) the Metrics APIs use.
 """
 import datetime
+import math
 import uuid
 
 from sqlalchemy import func
@@ -448,35 +449,32 @@ def _sync_interface_metrics(db: Session, device: Device, metrics: SnmpMetrics, p
         if_index = str(entry.get("if_index"))
         if_descr = entry.get("if_descr") or f"if{if_index}"
         octets_total = entry.get("octets_total")
+        in_octets = entry.get("in_octets")
+        out_octets = entry.get("out_octets")
         speed_bps = entry.get("speed_bps")
         errors = entry.get("errors")
 
         previous = previous_by_index.get(if_index)
         utilization_pct = None
         error_delta = None
+        in_bps, out_bps, in_util, out_util = _directional_rates(
+            previous, in_octets, out_octets, speed_bps, now, poll_interval_seconds
+        )
 
-        if (
-            octets_total is not None
-            and speed_bps
-            and previous is not None
-            and previous.get("octets_total") is not None
-            and poll_interval_seconds > 0
-        ):
-            delta_octets = octets_total - previous["octets_total"]
-            if delta_octets >= 0:  # negative delta = counter reset/reboot -- not a valid rate
-                bps = (delta_octets * 8) / poll_interval_seconds
-                # `octets_total` is ifHCInOctets + ifHCOutOctets -- combined
-                # bidirectional traffic. `speed_bps` is ifHighSpeed × 1_000_000:
-                # a port's single-direction nominal speed (a 1 Gbps switchport
-                # can send 1 Gbps in AND 1 Gbps out simultaneously on full
-                # duplex). Dividing combined in+out bits by the unidirectional
-                # speed silently doubles every utilization reading -- a healthy
-                # port at 30% in / 30% out was reported as 60%, dragging
-                # compute_health_score() into DEGRADED even though neither
-                # direction was actually stressed. Use speed_bps × 2 (full-
-                # duplex combined capacity) to match what the numerator counts.
-                # Mirrors the identical fix in _compute_interface_utilization.
-                utilization_pct = max(0.0, min(100.0, round((bps / (speed_bps * 2)) * 100, 1)))
+        # A full-duplex link saturates per direction, so a port's figure is
+        # its busier direction. (Averaging Rx+Tx over 2x speed showed a
+        # link maxed one way as only 50%.)
+        directions = [u for u in (in_util, out_util) if u is not None]
+        utilization_pct = max(directions) if directions else None
+
+        discard_delta = None
+        deltas = [
+            entry[key] - previous[key]
+            for key in ("in_discards", "out_discards")
+            if previous is not None and entry.get(key) is not None and previous.get(key) is not None
+        ]
+        if deltas and min(deltas) >= 0:
+            discard_delta = sum(deltas)
 
         if errors is not None and previous is not None and previous.get("errors") is not None:
             delta_errors = errors - previous["errors"]
@@ -492,10 +490,71 @@ def _sync_interface_metrics(db: Session, device: Device, metrics: SnmpMetrics, p
                 "errors": errors,
                 "utilization_pct": utilization_pct,
                 "error_delta": error_delta,
+                "in_octets": in_octets,
+                "out_octets": out_octets,
+                "in_bps": in_bps,
+                "out_bps": out_bps,
+                "in_utilization_pct": in_util,
+                "out_utilization_pct": out_util,
+                "in_discards": entry.get("in_discards"),
+                "out_discards": entry.get("out_discards"),
+                "discard_delta": discard_delta,
             }
         )
 
     vm_client.write_interface_polls(device.id, device.hostname, now, write_entries)
+
+
+_MAX_RATE_GAP_SECONDS = 3600
+
+
+def _directional_rates(
+    previous: dict | None,
+    in_octets: int | None,
+    out_octets: int | None,
+    speed_bps: int | None,
+    now: datetime.datetime,
+    fallback_interval_seconds: float,
+) -> tuple[int | None, int | None, float | None, float | None]:
+    """Rx/Tx bits-per-second (and each direction's % of the one-way link
+    speed) from two consecutive cumulative HC octet counters.
+
+    Elapsed time comes from the previous sample's own timestamp when it
+    has one -- more accurate than the nominal poll interval, which drifts
+    with jitter and on-demand polls. Any direction whose counter is
+    missing, went backwards (reboot / counter reset) or has no usable time
+    base yields None for that direction, never a fabricated 0.
+    """
+    if previous is None:
+        return None, None, None, None
+
+    elapsed = fallback_interval_seconds
+    prev_ts = previous.get("polled_at")
+    if isinstance(prev_ts, datetime.datetime):
+        measured = (now - prev_ts).total_seconds()
+        if measured > 0:
+            elapsed = measured
+    # Don't average across a long outage: it would flatten whatever happened.
+    if not elapsed or elapsed < 1 or elapsed > _MAX_RATE_GAP_SECONDS:
+        return None, None, None, None
+
+    def _rate(cur: int | None, prev: int | None) -> int | None:
+        if cur is None or prev is None:
+            return None
+        delta = cur - prev
+        if delta < 0:
+            return None
+        return int(round((delta * 8) / elapsed))
+
+    in_bps = _rate(in_octets, previous.get("in_octets"))
+    out_bps = _rate(out_octets, previous.get("out_octets"))
+
+    def _util(bps: int | None) -> float | None:
+        if bps is None or not speed_bps or speed_bps <= 0:
+            return None
+        return max(0.0, min(100.0, round(bps / speed_bps * 100, 2)))
+
+    return in_bps, out_bps, _util(in_bps), _util(out_bps)
 
 
 def _check_device_restart(db: Session, device: Device, metrics: SnmpMetrics, previous: dict | None) -> None:
@@ -1111,6 +1170,178 @@ def interface_metric_history(
     step_seconds = max(60, int((hours * 3600) / max(limit, 1)))
     rows = vm_client.interface_metric_history(device_id, if_descr, start, end, step_seconds)
     return rows[-limit:]
+
+
+def merge_interface_rows_by_descr(rows: list[dict]) -> list[dict]:
+    """A device streaming gNMI *and* polled over SNMP has two series per
+    port (gNMI keys by interface name, SNMP by numeric ifIndex), so the
+    latest-reading query returns two rows for one port -- the gNMI one with
+    fresh rates but possibly no speed, the SNMP one the reverse. Collapse
+    them to one row per port, taking each field from whichever reading is
+    newest that actually has it."""
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row.get("if_descr") or row.get("if_index"), []).append(row)
+    merged: list[dict] = []
+    for _, group in grouped.items():
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        group = sorted(group, key=lambda r: r["polled_at"], reverse=True)
+        out = dict(group[0])
+        for row in group[1:]:
+            for key, value in row.items():
+                if out.get(key) is None and value is not None:
+                    out[key] = value
+        # prefer the numeric SNMP ifIndex over the gNMI name-as-index
+        numeric = next((r["if_index"] for r in group if str(r.get("if_index", "")).isdigit()), None)
+        if numeric:
+            out["if_index"] = numeric
+        merged.append(out)
+    merged.sort(key=lambda r: r.get("if_descr") or "")
+    return merged
+
+
+def _percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    # Nearest-rank, the convention used for "95th percentile billing".
+    rank = max(1, math.ceil(pct / 100 * len(ordered)))
+    return ordered[min(rank, len(ordered)) - 1]
+
+
+def interface_traffic(
+    db: Session,
+    device_id: uuid.UUID,
+    if_descr: str,
+    hours: int = 24,
+    limit: int = 500,
+    min_step_seconds: int = 60,
+) -> dict:
+    """Everything the per-interface traffic detail view needs in one call:
+    the newest reading, Rx/Tx rate + utilization series for the window, and
+    window aggregates (avg / peak / 95th percentile, bytes moved, errors).
+
+    Samples that predate the per-direction fields (only the combined
+    ``octets_total`` was stored) carry no Rx/Tx split and are left out of
+    the series rather than invented, so the chart simply starts where
+    per-direction data begins.
+    """
+    end = datetime.datetime.now(datetime.timezone.utc)
+    start = end - datetime.timedelta(hours=hours)
+    step_seconds = max(min_step_seconds, int((hours * 3600) / max(limit, 1)))
+    rows = vm_client.interface_metric_history(device_id, if_descr, start, end, step_seconds)[-limit:]
+
+    latest_rows = merge_interface_rows_by_descr(
+        [r for r in vm_client.latest_interface_metrics(device_id) if r.get("if_descr") == if_descr]
+    )
+    current = latest_rows[0] if latest_rows else None
+    speed_bps = (current or {}).get("speed_bps")
+    if speed_bps is None:
+        for row in reversed(rows):
+            if row.get("speed_bps"):
+                speed_bps = int(row["speed_bps"])
+                break
+
+    points: list[dict] = []
+    in_vals: list[float] = []
+    out_vals: list[float] = []
+    util_vals: list[float] = []
+    total_in = total_out = 0
+    have_in = have_out = False
+    prev_row: dict | None = None
+    total_errors = 0
+    have_errors = False
+
+    for row in rows:
+        in_bps = row.get("in_bps")
+        out_bps = row.get("out_bps")
+        in_util = row.get("in_utilization_pct")
+        out_util = row.get("out_utilization_pct")
+        # Utilization may be missing on rows from gNMI (no speed written);
+        # derive it from the link speed we do know.
+        if speed_bps:
+            if in_util is None and in_bps is not None:
+                in_util = round(min(100.0, in_bps / speed_bps * 100), 2)
+            if out_util is None and out_bps is not None:
+                out_util = round(min(100.0, out_bps / speed_bps * 100), 2)
+
+        if in_bps is not None or out_bps is not None:
+            points.append(
+                {
+                    "ts": row["polled_at"],
+                    "in_bps": float(in_bps) if in_bps is not None else None,
+                    "out_bps": float(out_bps) if out_bps is not None else None,
+                    "in_utilization_pct": in_util,
+                    "out_utilization_pct": out_util,
+                    "errors_delta": row.get("error_delta"),
+                }
+            )
+            if in_bps is not None:
+                in_vals.append(float(in_bps))
+            if out_bps is not None:
+                out_vals.append(float(out_bps))
+            peak_dir = max(v for v in (in_util, out_util) if v is not None) if (in_util is not None or out_util is not None) else None
+            if peak_dir is not None:
+                util_vals.append(peak_dir)
+
+        # Bytes moved: sum of positive counter deltas between consecutive
+        # samples, so a reboot mid-window (counter reset) doesn't produce a
+        # huge negative/garbage total.
+        if prev_row is not None:
+            if row.get("in_octets") is not None and prev_row.get("in_octets") is not None:
+                d = row["in_octets"] - prev_row["in_octets"]
+                if d >= 0:
+                    total_in += d
+                    have_in = True
+            if row.get("out_octets") is not None and prev_row.get("out_octets") is not None:
+                d = row["out_octets"] - prev_row["out_octets"]
+                if d >= 0:
+                    total_out += d
+                    have_out = True
+        prev_row = row
+
+        if row.get("error_delta") is not None:
+            total_errors += int(row["error_delta"])
+            have_errors = True
+
+    discards = [int(r["discard_delta"]) for r in rows if r.get("discard_delta") is not None]
+
+    stats = {
+        "samples": len(points),
+        "avg_in_bps": (sum(in_vals) / len(in_vals)) if in_vals else None,
+        "avg_out_bps": (sum(out_vals) / len(out_vals)) if out_vals else None,
+        "peak_in_bps": max(in_vals) if in_vals else None,
+        "peak_out_bps": max(out_vals) if out_vals else None,
+        "p95_in_bps": _percentile(in_vals, 95),
+        "p95_out_bps": _percentile(out_vals, 95),
+        "peak_utilization_pct": max(util_vals) if util_vals else None,
+        "avg_utilization_pct": (sum(util_vals) / len(util_vals)) if util_vals else None,
+        "total_in_bytes": total_in if have_in else None,
+        "total_out_bytes": total_out if have_out else None,
+        "total_errors": total_errors if have_errors else None,
+        "total_discards": sum(discards) if discards else None,
+    }
+    if points:
+        # Exact figures from the raw samples replace those from the resampled series.
+        stats.update(vm_client.interface_window_stats(device_id, if_descr, hours))
+        if speed_bps:
+            peaks = [stats[k] for k in ("peak_in_bps", "peak_out_bps") if stats[k] is not None]
+            if peaks:
+                stats["peak_utilization_pct"] = round(min(100.0, max(peaks) / speed_bps * 100), 2)
+
+    return {
+        "device_id": device_id,
+        "if_index": (current or {}).get("if_index"),
+        "if_descr": if_descr,
+        "speed_bps": speed_bps,
+        "hours": hours,
+        "step_seconds": step_seconds,
+        "current": current,
+        "stats": stats,
+        "points": points,
+    }
 
 
 def purge_old_metrics(db: Session, retention_days: int) -> int:

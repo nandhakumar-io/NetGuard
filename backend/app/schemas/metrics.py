@@ -43,7 +43,58 @@ class InterfaceMetricRead(BaseModel):
     errors: int | None = None
     utilization_pct: float | None = None
     error_delta: int | None = None
+    in_discards: int | None = None
+    out_discards: int | None = None
+    discard_delta: int | None = None
+    # Per-direction traffic. None for samples that predate these fields
+    # or for the first poll of an interface (no prior counter to diff).
+    in_octets: int | None = None
+    out_octets: int | None = None
+    in_bps: int | None = None
+    out_bps: int | None = None
+    in_utilization_pct: float | None = None
+    out_utilization_pct: float | None = None
     polled_at: datetime.datetime
+
+
+class InterfaceTrafficPoint(BaseModel):
+    ts: datetime.datetime
+    in_bps: float | None = None
+    out_bps: float | None = None
+    in_utilization_pct: float | None = None
+    out_utilization_pct: float | None = None
+    errors_delta: int | None = None
+
+
+class InterfaceTrafficStats(BaseModel):
+    """Aggregates over the requested window. Rates are bits/second."""
+
+    samples: int = 0
+    avg_in_bps: float | None = None
+    avg_out_bps: float | None = None
+    peak_in_bps: float | None = None
+    peak_out_bps: float | None = None
+    p95_in_bps: float | None = None
+    p95_out_bps: float | None = None
+    peak_utilization_pct: float | None = None
+    avg_utilization_pct: float | None = None
+    total_in_bytes: int | None = None
+    total_out_bytes: int | None = None
+    total_errors: int | None = None
+    total_discards: int | None = None
+
+
+class InterfaceTrafficRead(BaseModel):
+    device_id: uuid.UUID
+    if_index: str | None = None
+    if_descr: str
+    speed_bps: int | None = None
+    hours: int
+    step_seconds: int
+    # Newest reading for the interface (merged across SNMP/gNMI series).
+    current: InterfaceMetricRead | None = None
+    stats: InterfaceTrafficStats
+    points: list[InterfaceTrafficPoint]
 
 
 class MetricFreshness(BaseModel):

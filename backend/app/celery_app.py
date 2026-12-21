@@ -323,6 +323,12 @@ celery_app.conf.update(
         # Telemetry housekeeping: nightly pruning of old InterfaceStatus,
         # DeviceStatusHistory, and SyslogMessage rows so Postgres stays compact
         # across 150+ switch / AP deployments.
+        # Retention & archival: ticks often; each policy's own schedule
+        # decides whether it is due. See app.services.retention_archive_service.
+        "retention-archive-sweep": {
+            "task": "app.tasks.run_retention_sweep_task",
+            "schedule": float(settings.RETENTION_SWEEP_INTERVAL_SECONDS),
+        },
         "telemetry-retention-cleanup": {
             "task": "app.tasks.run_telemetry_retention_cleanup_task",
             "schedule": crontab(hour=3, minute=0),

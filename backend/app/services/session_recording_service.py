@@ -21,9 +21,13 @@ community strings and PSKs are stored in the clear.
 from __future__ import annotations
 
 import datetime
+import gzip
 import json
 import uuid
+import zipfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import IO, Iterator
 
 from sqlalchemy.orm import Session
 
@@ -112,6 +116,42 @@ class SessionRecorder:
                 self.db.rollback()
 
 
+def resolve_recording_path(recording: TerminalSessionRecording) -> Path | None:
+    """The transcript file on disk (plain, .gz or .zip), or None if gone."""
+    if not recording.file_path:
+        return None
+    path = Path(recording.file_path)
+    if path.exists():
+        return path
+    # Fallback if the DB stores a relative path and the process cwd differs
+    alt = Path(settings.TERMINAL_RECORDING_DIR) / path.name
+    return alt if alt.exists() else None
+
+
+@contextmanager
+def _open_binary(path: Path) -> Iterator[IO[bytes]]:
+    """Opens a transcript for reading, decompressing on the fly."""
+    if path.suffix == ".gz":
+        with gzip.open(path, "rb") as fh:
+            yield fh
+    elif path.suffix == ".zip":
+        with zipfile.ZipFile(path) as zf, zf.open(zf.namelist()[0]) as fh:
+            yield fh
+    else:
+        with open(path, "rb") as fh:
+            yield fh
+
+
+def iter_raw_bytes(recording: TerminalSessionRecording, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+    """The original JSON-Lines bytes, whether or not stored compressed."""
+    path = resolve_recording_path(recording)
+    if path is None:
+        return
+    with _open_binary(path) as fh:
+        while chunk := fh.read(chunk_size):
+            yield chunk
+
+
 def read_transcript(recording: TerminalSessionRecording) -> list[dict]:
     """Reads a completed (or in-progress) recording's JSON-Lines file
     back into a list of {"t", "dir", "data"} records, for the playback/
@@ -119,20 +159,13 @@ def read_transcript(recording: TerminalSessionRecording) -> list[dict]:
     still open, or the process died mid-write) by skipping any line that
     fails to parse rather than raising.
     """
-    if not recording.file_path:
+    path = resolve_recording_path(recording)
+    if path is None:
         return []
-    path = Path(recording.file_path)
-    if not path.exists():
-        # Fallback if the DB stores a relative path and the process cwd differs
-        alt = Path(settings.TERMINAL_RECORDING_DIR) / path.name
-        if alt.exists():
-            path = alt
-        else:
-            return []
     records: list[dict] = []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
+    with _open_binary(path) as f:
+        for raw in f:
+            line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
@@ -153,9 +186,10 @@ def delete_recordings(db: Session, rows: list[TerminalSessionRecording]) -> int:
     """
     deleted = 0
     for row in rows:
-        if row.file_path:
+        path = resolve_recording_path(row)
+        if path is not None:
             try:
-                Path(row.file_path).unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
         db.delete(row)
@@ -181,9 +215,10 @@ def purge_expired(db: Session) -> int:
     )
     deleted = 0
     for row in rows:
-        if row.file_path:
+        path = resolve_recording_path(row)
+        if path is not None:
             try:
-                Path(row.file_path).unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
         db.delete(row)

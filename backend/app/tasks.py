@@ -1657,3 +1657,32 @@ def run_fhrp_poe_optics_sweep_task(self) -> dict[str, int]:
 
 
 
+
+
+# Archive exports/uploads can far exceed the app-wide 300s soft limit.
+_RETENTION_TIME_LIMITS = {"soft_time_limit": 3300, "time_limit": 3600}
+
+
+@celery_app.task(name="app.tasks.run_retention_job_task", **_RETENTION_TIME_LIMITS)
+def run_retention_job_task(job_id: str) -> str:
+    """Executes a "Run now" archive job registered by app.api.retention."""
+    from app.services import retention_archive_service
+
+    db = SessionLocal()
+    try:
+        return retention_archive_service.execute_job(db, job_id).status
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.tasks.run_retention_sweep_task", **_RETENTION_TIME_LIMITS)
+def run_retention_sweep_task() -> dict[str, str]:
+    """Celery beat entry point (see celery_app "retention-archive-sweep"):
+    runs whichever retention policies are due."""
+    from app.services import retention_archive_service
+
+    db = SessionLocal()
+    try:
+        return retention_archive_service.run_due_policies(db)
+    finally:
+        db.close()

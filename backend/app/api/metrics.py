@@ -22,6 +22,7 @@ from app.schemas.metrics import (
     FleetAvailabilitySummary,
     FleetHealthSummary,
     InterfaceMetricRead,
+    InterfaceTrafficRead,
     UnstableDevice,
 )
 from app.services import metrics_service
@@ -155,6 +156,32 @@ def get_interface_metric_history(
     return metrics_service.interface_metric_history(db, device.id, if_descr, hours=hours, limit=limit)
 
 
+@router.get("/devices/{device_id}/interfaces/traffic", response_model=InterfaceTrafficRead)
+def get_interface_traffic(
+    device_id: uuid.UUID,
+    if_descr: str = Query(..., min_length=1, description="The interface's if_descr (SNMP ifDescr)"),
+    hours: int = Query(24, ge=1, le=24 * 30),
+    limit: int = Query(500, ge=10, le=2000),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Per-interface traffic detail: current Rx/Tx rate and utilization,
+    a time series for the window, and avg/peak/95th-percentile/total
+    aggregates -- what the Interfaces tab shows when an interface is
+    clicked. Returns an empty series (not 404) for an interface that has
+    no recorded samples yet.
+    """
+    device = _get_device(db, device_id, tenant_id)
+    # A gNMI-streaming device has sub-minute samples worth showing; SNMP-only
+    # devices poll about once a minute, so a finer step would only repeat
+    # the same reading.
+    min_step = 15 if getattr(device, "supports_gnmi", False) else 60
+    return metrics_service.interface_traffic(
+        db, device.id, if_descr, hours=hours, limit=limit, min_step_seconds=min_step
+    )
+
+
 @router.get("/devices/{device_id}/metrics/interfaces", response_model=list[InterfaceMetricRead])
 def get_latest_interface_metrics(device_id: uuid.UUID, db: Session = Depends(get_db), _=Depends(get_current_user), tenant_id=Depends(get_tenant_scope)):
     """Latest per-interface bandwidth/error reading for every interface
@@ -170,7 +197,7 @@ def get_latest_interface_metrics(device_id: uuid.UUID, db: Session = Depends(get
     """
     device = _get_device(db, device_id, tenant_id)
     rows = vm_client.latest_interface_metrics(device.id)
-    return rows
+    return metrics_service.merge_interface_rows_by_descr(rows)
 
 
 @router.post("/devices/{device_id}/metrics/poll", response_model=DeviceMetricRead)

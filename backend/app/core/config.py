@@ -847,6 +847,15 @@ class Settings(BaseSettings):
     TERMINAL_RECORDING_DIR: str = "./data/terminal-recordings"
     TERMINAL_RECORDING_RETENTION_DAYS: int = 365
 
+    # --- Retention & archival (app.services.retention_archive_service) ----
+    ARCHIVE_STORAGE_DIR: str = "./data/archives"
+    # Must match VictoriaMetrics' --retentionPeriod (docker-compose passes
+    # the same variable to both).
+    VM_RETENTION_PERIOD: str = "30d"
+    ARCHIVE_EXPORT_LAG_MINUTES: int = 5
+    ARCHIVE_MAX_WINDOW_DAYS: int = 7
+    RETENTION_SWEEP_INTERVAL_SECONDS: int = 300
+
     GNS3_ENABLED: bool = False
     GNS3_BASE_URL: str = "http://localhost:3080"
     GNS3_USERNAME: str | None = None

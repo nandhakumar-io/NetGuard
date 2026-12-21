@@ -28,6 +28,7 @@ x-backend-app-env: &backend-app-env
   CELERY_RESULT_BACKEND: redis://redis:6379/2
   NATS_URL: nats://${NATS_API_USER:-api}:${NATS_API_PASSWORD}@nats:4222
   VICTORIAMETRICS_URL: http://victoriametrics:8428
+  VM_RETENTION_PERIOD: ${VM_RETENTION_PERIOD:-30d}
   SKIP_MIGRATIONS: "true"
   AUTO_MIGRATE_ON_STARTUP: "false"
 
@@ -369,6 +370,7 @@ services:
     volumes:
       - netguard_backups:/app/data/backups
       - netguard_recordings:/app/data/terminal-recordings
+      - netguard_archives:/app/data/archives
       - netguard_captures:/app/data/captures
       - ./opa/data:/app/opa/data:ro
     cap_add:
@@ -603,6 +605,8 @@ services:
       CLOUD_FEATURES_ENABLED: ${CLOUD_FEATURES_ENABLED:-false}
     volumes:
       - ./opa/data:/app/opa/data:ro
+      - netguard_recordings:/app/data/terminal-recordings
+      - netguard_archives:/app/data/archives
     depends_on:
       <<: *worker-depends
       opa:
@@ -837,6 +841,7 @@ volumes:
   netguard_grafanadata:
   netguard_backups:
   netguard_recordings:
+  netguard_archives:
   netguard_captures:
   netguard_openbaodata:
   netguard_keycloakdata:

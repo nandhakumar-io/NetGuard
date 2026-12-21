@@ -17,6 +17,7 @@ import {
   ProtocolOperationRecord,
   DeploymentRecord,
   InterfacesResponse,
+  InterfaceMetricReading,
   DeviceDiscoveryResult,
   HealthCheckCatalogEntry,
   FleetHealthSummary,
@@ -37,6 +38,7 @@ import ConfigDiff from "../components/ConfigDiff";
 import ConfigViewer from "../components/ConfigViewer";
 import { useTerminalSessions } from "../lib/terminalSessions";
 import SnmpCredentialsModal from "../components/SnmpCredentialsModal";
+import InterfaceTrafficPanel, { formatBitrate } from "../components/InterfaceTrafficPanel";
 import SshCredentialsModal from "../components/SshCredentialsModal";
 import BulkRotateCredentialsModal from "../components/BulkRotateCredentialModal";
 import { ImpactClassificationBadge, ImpactClassification } from "../components/ImpactClassificationBadge";
@@ -496,7 +498,62 @@ function DeviceInlineDetails({
   // needless load on the device and the poller both. The operator opts in
   // with the "Run Discovery" button below; once fetched it's cached in
   // state for the rest of this session same as everything else here.
+  // Latest polled Rx/Tx rate + utilization per interface (from the
+  // VictoriaMetrics-backed poll history), keyed by lower-cased ifDescr so it
+  // can be joined onto the live-read interface rows above. Clicking a row
+  // opens the full traffic detail panel for that interface.
+  const [ifaceTraffic, setIfaceTraffic] = useState<Record<string, InterfaceMetricReading>>({});
+  const [trafficIface, setTrafficIface] = useState<string | null>(null);
+
+  const loadInterfaceTraffic = () => {
+    api
+      .get<InterfaceMetricReading[]>(`/devices/${device.id}/metrics/interfaces`)
+      .then((res) => {
+        const map: Record<string, InterfaceMetricReading> = {};
+        res.data.forEach((m) => {
+          map[m.if_descr.trim().toLowerCase()] = m;
+        });
+        setIfaceTraffic(map);
+      })
+      .catch(() => setIfaceTraffic({}));
+  };
+
+  // Port-wise filtering/sorting for the interface table.
+  const [ifaceSearch, setIfaceSearch] = useState("");
+  const [ifaceTrafficOnly, setIfaceTrafficOnly] = useState(false);
+  const [ifaceUpOnly, setIfaceUpOnly] = useState(false);
+  const [ifaceMinUtil, setIfaceMinUtil] = useState(0);
+  const [ifaceSort, setIfaceSort] = useState<"name" | "util" | "in" | "out">("name");
+
+  const peakUtilOf = (t?: InterfaceMetricReading): number | null =>
+    t && (t.in_utilization_pct != null || t.out_utilization_pct != null)
+      ? Math.max(t.in_utilization_pct ?? 0, t.out_utilization_pct ?? 0)
+      : null;
+
+  const getVisibleInterfaces = () => {
+    const q = ifaceSearch.trim().toLowerCase();
+    const rows = (interfaces?.interfaces ?? []).filter((i) => {
+      const t = ifaceTraffic[i.name.trim().toLowerCase()];
+      if (q && !(i.name.toLowerCase().includes(q) || (i.description || "").toLowerCase().includes(q))) return false;
+      if (ifaceUpOnly && i.oper_status !== "up") return false;
+      if (ifaceTrafficOnly && !((t?.in_bps ?? 0) > 0 || (t?.out_bps ?? 0) > 0)) return false;
+      if (ifaceMinUtil > 0 && (peakUtilOf(t) ?? -1) < ifaceMinUtil) return false;
+      return true;
+    });
+    if (ifaceSort !== "name") {
+      const key = (i: { name: string }) => {
+        const t = ifaceTraffic[i.name.trim().toLowerCase()];
+        if (ifaceSort === "util") return peakUtilOf(t) ?? -1;
+        if (ifaceSort === "in") return t?.in_bps ?? -1;
+        return t?.out_bps ?? -1;
+      };
+      rows.sort((a, b) => key(b) - key(a));
+    }
+    return rows;
+  };
+
   const loadInterfaces = () => {
+    loadInterfaceTraffic();
     setInterfacesLoading(true);
     setInterfacesError(null);
     api
@@ -770,6 +827,15 @@ function DeviceInlineDetails({
       .catch(() => setDeploymentsError("Failed to load deployment history for this device."))
       .finally(() => setDeploymentsLoading(false));
   };
+
+  // Keep the per-port rate/utilization columns live while the Interfaces
+  // tab is open (a cheap latest-reading query, not a device round-trip).
+  useEffect(() => {
+    if (activeTab !== "Interfaces") return;
+    const timer = window.setInterval(loadInterfaceTraffic, 10_000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, device.id]);
 
   useEffect(() => {
     if (
@@ -1434,6 +1500,51 @@ function DeviceInlineDetails({
                   No interfaces reported by the device.
                 </p>
               ) : (
+                <>
+                <div className="flex flex-wrap items-center gap-2 mb-2 text-xs">
+                  <input
+                    value={ifaceSearch}
+                    onChange={(e) => setIfaceSearch(e.target.value)}
+                    placeholder="Filter port or description…"
+                    className="border border-slate-300 dark:border-slate-600 rounded-md px-2 py-1 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 w-52"
+                  />
+                  <label className="flex items-center gap-1 text-slate-500 dark:text-slate-400 cursor-pointer">
+                    <input type="checkbox" checked={ifaceUpOnly} onChange={(e) => setIfaceUpOnly(e.target.checked)} /> Up only
+                  </label>
+                  <label className="flex items-center gap-1 text-slate-500 dark:text-slate-400 cursor-pointer">
+                    <input type="checkbox" checked={ifaceTrafficOnly} onChange={(e) => setIfaceTrafficOnly(e.target.checked)} /> Active traffic
+                  </label>
+                  <label className="flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                    Util ≥
+                    <select
+                      value={ifaceMinUtil}
+                      onChange={(e) => setIfaceMinUtil(Number(e.target.value))}
+                      className="border border-slate-300 dark:border-slate-600 rounded-md px-1 py-0.5 bg-white dark:bg-slate-800"
+                    >
+                      {[0, 1, 10, 50, 80].map((v) => (
+                        <option key={v} value={v}>
+                          {v}%
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                    Sort
+                    <select
+                      value={ifaceSort}
+                      onChange={(e) => setIfaceSort(e.target.value as "name" | "util" | "in" | "out")}
+                      className="border border-slate-300 dark:border-slate-600 rounded-md px-1 py-0.5 bg-white dark:bg-slate-800"
+                    >
+                      <option value="name">Name</option>
+                      <option value="util">Utilization</option>
+                      <option value="in">Inbound rate</option>
+                      <option value="out">Outbound rate</option>
+                    </select>
+                  </label>
+                  <span className="text-slate-400 ml-auto">
+                    {getVisibleInterfaces().length} of {interfaces.interfaces.length} ports
+                  </span>
+                </div>
                 <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-lg">
                   <table className="w-full text-xs">
                     <thead className="bg-slate-100 dark:bg-slate-700">
@@ -1442,6 +1553,8 @@ function DeviceInlineDetails({
                         <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">Description</th>
                         <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">Admin</th>
                         <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">Oper</th>
+                        <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">In / Out</th>
+                        <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">Util</th>
                         <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">IP Address(es)</th>
                         <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">MTU</th>
                         <th className="text-left px-3 py-2 font-bold text-slate-500 dark:text-slate-400 uppercase">Port Mode</th>
@@ -1451,8 +1564,16 @@ function DeviceInlineDetails({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {interfaces.interfaces.map((iface) => (
-                        <tr key={iface.name} className="bg-white dark:bg-slate-800">
+                      {getVisibleInterfaces().map((iface) => {
+                        const traffic = ifaceTraffic[iface.name.trim().toLowerCase()];
+                        const peakUtil = peakUtilOf(traffic);
+                        return (
+                        <tr
+                          key={iface.name}
+                          onClick={() => setTrafficIface(iface.name)}
+                          title="Click to view bandwidth utilization and traffic for this interface"
+                          className="bg-white dark:bg-slate-800 cursor-pointer hover:bg-blue-50/60 dark:hover:bg-slate-700/60"
+                        >
                           <td className="px-3 py-1.5 font-mono font-semibold text-navy dark:text-white">{iface.name}</td>
                           <td className="px-3 py-1.5 text-slate-500 dark:text-slate-400">{iface.description || "—"}</td>
                           <td className="px-3 py-1.5">
@@ -1480,6 +1601,35 @@ function DeviceInlineDetails({
                             >
                               {iface.oper_status || "unknown"}
                             </span>
+                          </td>
+                          <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            {traffic && (traffic.in_bps != null || traffic.out_bps != null)
+                              ? `${formatBitrate(traffic.in_bps)} / ${formatBitrate(traffic.out_bps)}`
+                              : "—"}
+                            {(!!traffic?.error_delta || !!traffic?.discard_delta) && (
+                              <span className="block text-[10px] text-riskcrit">
+                                {traffic?.error_delta ?? 0} errors · {traffic?.discard_delta ?? 0} discards
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-1.5 whitespace-nowrap">
+                            {peakUtil === null ? (
+                              <span className="text-slate-400 dark:text-slate-500">—</span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5">
+                                <span className="w-14 h-1.5 rounded-full bg-slate-100 dark:bg-slate-700 overflow-hidden">
+                                  <span
+                                    className={`block h-full rounded-full ${
+                                      peakUtil >= 80 ? "bg-riskcrit" : peakUtil >= 50 ? "bg-riskmed" : "bg-risklow"
+                                    }`}
+                                    style={{ width: `${Math.min(100, peakUtil)}%` }}
+                                  />
+                                </span>
+                                <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                  {peakUtil.toFixed(peakUtil < 10 ? 1 : 0)}%
+                                </span>
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-1.5 font-mono text-slate-600 dark:text-slate-300">
                             {iface.ip_addresses.length ? iface.ip_addresses.join(", ") : "—"}
@@ -1522,7 +1672,10 @@ function DeviceInlineDetails({
                           </td>
                           <td className="px-3 py-1.5">
                             <button
-                              onClick={() => setInterfaceAlertsEnabled(iface.name, !iface.alerts_enabled)}
+                              onClick={(evt) => {
+                                evt.stopPropagation();
+                                setInterfaceAlertsEnabled(iface.name, !iface.alerts_enabled);
+                              }}
                               disabled={alertConfigSaving === iface.name}
                               title={
                                 iface.alerts_enabled
@@ -1539,13 +1692,23 @@ function DeviceInlineDetails({
                             </button>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
+                </>
+              )}
+              {trafficIface && (
+                <InterfaceTrafficPanel
+                  deviceId={device.id}
+                  hostname={device.hostname}
+                  ifDescr={ifaceTraffic[trafficIface.trim().toLowerCase()]?.if_descr ?? trafficIface}
+                  onClose={() => setTrafficIface(null)}
+                />
               )}
               <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-1.5">
-                Port Mode / VLAN / Edge Port are read via SNMP (BRIDGE-MIB / Q-BRIDGE-MIB, and Cisco's
+                Click an interface to see its bandwidth utilization and traffic history. Port Mode / VLAN / Edge Port are read via SNMP (BRIDGE-MIB / Q-BRIDGE-MIB, and Cisco's
                 CISCO-STP-EXTENSIONS-MIB for edge state) and show "—" on devices or platforms that don't expose them.
                 "Down Alerts" toggles whether an Interface Down alert fires for that specific port.
               </p>

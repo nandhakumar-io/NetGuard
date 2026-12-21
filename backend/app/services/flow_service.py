@@ -805,6 +805,55 @@ def top_conversations(db: Session, *, minutes: int = 60, limit: int = 10, host: 
     ]
 
 
+def link_flow_records(
+    db: Session,
+    *,
+    source_ip: str,
+    target_ip: str,
+    minutes: int = 15,
+    limit: int = 100,
+    protocol: str | None = None,
+    port: int | None = None,
+) -> list[dict]:
+    """Recent exported flow records between two topology-link endpoints."""
+    query = db.query(FlowRecord).filter(FlowRecord.received_at >= _since(minutes))
+    query = query.filter(
+        ((FlowRecord.src_ip == source_ip) & (FlowRecord.dst_ip == target_ip))
+        | ((FlowRecord.src_ip == target_ip) & (FlowRecord.dst_ip == source_ip))
+    )
+
+    if protocol:
+        protocol_number = next(
+            (number for number, name in PROTOCOL_NAMES.items() if name.casefold() == protocol.casefold()),
+            None,
+        )
+        if protocol_number is None:
+            raise ValueError(f"Unsupported protocol filter: {protocol}")
+        query = query.filter(FlowRecord.ip_protocol == protocol_number)
+    if port is not None:
+        query = query.filter((FlowRecord.src_port == port) | (FlowRecord.dst_port == port))
+
+    rows = query.order_by(FlowRecord.received_at.desc()).limit(limit).all()
+    return [
+        {
+            "id": row.id,
+            "exporter_ip": row.exporter_ip,
+            "src_ip": row.src_ip,
+            "dst_ip": row.dst_ip,
+            "src_port": row.src_port,
+            "dst_port": row.dst_port,
+            "protocol": protocol_name(row.ip_protocol),
+            "bytes": int(row.bytes),
+            "packets": int(row.packets),
+            "sampling_rate": row.sampling_rate,
+            "flow_start": row.flow_start,
+            "flow_end": row.flow_end,
+            "received_at": row.received_at,
+        }
+        for row in rows
+    ]
+
+
 # Common port -> service name for readability in the Top Ports panel.
 # Not exhaustive -- unrecognized ports just show their number, same
 # spirit as PROTOCOL_NAMES falling back to "IP <n>" above.

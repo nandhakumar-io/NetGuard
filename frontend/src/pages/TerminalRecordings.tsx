@@ -555,7 +555,12 @@ export default function TerminalRecordings() {
                   </span>
                 </td>
                 <td className="px-4 py-3 text-slate-600">{formatDuration(r.started_at, r.ended_at)}</td>
-                <td className="px-4 py-3 text-slate-600">{formatBytes(r.byte_count)}</td>
+                <td className="px-4 py-3 text-slate-600">{formatBytes(r.byte_count)}
+                  {r.compressed && r.compressed_bytes != null && (
+                    <span className="block text-[11px] text-slate-400">{formatBytes(r.compressed_bytes)} compressed</span>
+                  )}
+                  {r.archived_at && <span className="block text-[11px] text-emerald-600">Archived off-site</span>}
+                </td>
                 <td className="px-4 py-3">
                   {r.in_progress ? (
                     <span className="px-2 py-1 rounded-full text-xs font-medium bg-blue-100 text-blue-700">Live</span>

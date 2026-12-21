@@ -17,7 +17,7 @@ session ever recorded).
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -72,6 +72,9 @@ def _serialize(row: TerminalSessionRecording) -> dict:
         "jit_elevation_id": str(row.jit_elevation_id) if row.jit_elevation_id else None,
         "protocol": row.protocol,
         "byte_count": row.byte_count,
+        "compressed": bool(row.compressed),
+        "compressed_bytes": row.compressed_bytes,
+        "archived_at": row.archived_at,
         "redacted": row.redacted,
         "started_at": row.started_at,
         "ended_at": row.ended_at,
@@ -132,11 +135,11 @@ def download_recording(
     recording_id: uuid.UUID, db: Session = Depends(get_db), _current_user: User = Depends(_reviewer_only),
 ):
     row = db.get(TerminalSessionRecording, recording_id)
-    if not row or not row.file_path:
+    if not row or session_recording_service.resolve_recording_path(row) is None:
         raise HTTPException(status_code=404, detail="Recording not found")
-    return FileResponse(
-        row.file_path, media_type="application/x-ndjson",
-        filename=f"terminal-session-{row.id}.jsonl",
+    return StreamingResponse(
+        session_recording_service.iter_raw_bytes(row), media_type="application/x-ndjson",
+        headers={"Content-Disposition": f'attachment; filename="terminal-session-{row.id}.jsonl"'},
     )
 
 

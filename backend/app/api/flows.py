@@ -10,7 +10,7 @@ still shows correct basic 5-tuple/byte-count data here, just nothing
 beyond that. See app.services.flow_service's module docstring for
 detail.
 """
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -19,6 +19,7 @@ from app.models.user import User
 from app.schemas.flow import (
     BandwidthAnomaly,
     BandwidthPoint,
+    FlowRecordRead,
     FlowExporter,
     ProtocolShare,
     TopConversation,
@@ -29,6 +30,35 @@ from app.schemas.flow import (
 from app.services import flow_service
 
 router = APIRouter(prefix="/flows", tags=["traffic-analysis"])
+
+
+@router.get("/records", response_model=list[FlowRecordRead])
+def get_link_flow_records(
+    source_ip: str = Query(..., min_length=2, max_length=45),
+    target_ip: str = Query(..., min_length=2, max_length=45),
+    minutes: int = Query(15, ge=1, le=1440),
+    limit: int = Query(100, ge=1, le=500),
+    protocol: str | None = Query(None, max_length=16),
+    port: int | None = Query(None, ge=1, le=65535),
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    """Recent NetFlow/IPFIX/sFlow summaries for traffic between link endpoints.
+
+    These are exporter-reported flow records, not raw packet payloads.
+    """
+    try:
+        return flow_service.link_flow_records(
+            db,
+            source_ip=source_ip,
+            target_ip=target_ip,
+            minutes=minutes,
+            limit=limit,
+            protocol=protocol,
+            port=port,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/top-talkers", response_model=list[TopTalker])

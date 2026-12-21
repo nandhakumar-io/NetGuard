@@ -22,6 +22,7 @@ const RESTRICTED_PAGE_PERMISSIONS: Record<string, string> = {
   "/users": "page:users",
   "/integrations": "page:integrations",
   "/backups": "page:backups",
+  "/retention": "page:backups",
   "/terminal-recordings": "page:terminal-recordings",
   "/audit-log": "page:audit-log",
   "/auditor-export": "page:auditor-export",
@@ -233,6 +234,10 @@ const groups: NavGroup[] = [
       {
         to: "/jobs", label: "Jobs",
         icon: <svg {...iconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg>,
+      },
+      {
+        to: "/retention", label: "Retention & Archival",
+        icon: <svg {...iconProps}><rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v11a1 1 0 001 1h12a1 1 0 001-1V8M10 12h4" /></svg>,
       },
       {
         to: "/backups", label: "Backups",

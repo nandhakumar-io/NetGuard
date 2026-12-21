@@ -1645,6 +1645,22 @@ export interface TopConversation {
   packets: number;
 }
 
+export interface LinkFlowRecord {
+  id: string;
+  exporter_ip: string;
+  src_ip: string;
+  dst_ip: string;
+  src_port: number | null;
+  dst_port: number | null;
+  protocol: string;
+  bytes: number;
+  packets: number;
+  sampling_rate: number;
+  flow_start: string | null;
+  flow_end: string | null;
+  received_at: string;
+}
+
 export interface ProtocolShare {
   protocol: string;
   bytes: number;
@@ -1892,6 +1908,9 @@ export interface TerminalSessionRecording {
   jit_elevation_id: string | null;
   protocol: string | null;
   byte_count: number;
+  compressed: boolean;
+  compressed_bytes: number | null;
+  archived_at: string | null;
   redacted: boolean;
   started_at: string;
   ended_at: string | null;
@@ -2053,4 +2072,99 @@ export interface PacketCaptureMeta {
 
 export interface PacketCaptureDetail extends PacketCaptureMeta {
   summary: CaptureSummary;
+}
+// --- Per-interface traffic (GET /devices/{id}/interfaces/traffic) ---------
+
+export interface InterfaceMetricReading {
+  if_index: string;
+  if_descr: string;
+  octets_total?: number | null;
+  speed_bps?: number | null;
+  errors?: number | null;
+  utilization_pct?: number | null;
+  error_delta?: number | null;
+  discard_delta?: number | null;
+  in_octets?: number | null;
+  out_octets?: number | null;
+  in_bps?: number | null;
+  out_bps?: number | null;
+  in_utilization_pct?: number | null;
+  out_utilization_pct?: number | null;
+  polled_at: string;
+}
+
+export interface InterfaceTrafficPoint {
+  ts: string;
+  in_bps: number | null;
+  out_bps: number | null;
+  in_utilization_pct: number | null;
+  out_utilization_pct: number | null;
+  errors_delta: number | null;
+}
+
+export interface InterfaceTrafficStats {
+  samples: number;
+  avg_in_bps: number | null;
+  avg_out_bps: number | null;
+  peak_in_bps: number | null;
+  peak_out_bps: number | null;
+  p95_in_bps: number | null;
+  p95_out_bps: number | null;
+  peak_utilization_pct: number | null;
+  avg_utilization_pct: number | null;
+  total_in_bytes: number | null;
+  total_out_bytes: number | null;
+  total_errors: number | null;
+  total_discards: number | null;
+}
+
+export interface InterfaceTraffic {
+  device_id: string;
+  if_index: string | null;
+  if_descr: string;
+  speed_bps: number | null;
+  hours: number;
+  step_seconds: number;
+  current: InterfaceMetricReading | null;
+  stats: InterfaceTrafficStats;
+  points: InterfaceTrafficPoint[];
+}
+
+export type RetentionKind = "device_metrics" | "terminal_recordings";
+
+export interface RetentionPolicy {
+  kind: RetentionKind;
+  enabled: boolean;
+  frequency: "daily" | "weekly" | "interval";
+  hour_utc: number;
+  interval_hours: number;
+  day_of_week: number;
+  compression: "gzip" | "zip";
+  compress_local: boolean;
+  compress_after_days: number;
+  archive_enabled: boolean;
+  destination_ids: string[] | null;
+  purge_enabled: boolean;
+  retention_days: number;
+  require_archive_before_purge: boolean;
+  last_run_at: string | null;
+  last_run_status: string | null;
+  last_error: string | null;
+  next_run_at: string | null;
+  usage: Partial<Record<"archive_files" | "archive_bytes" | "recordings" | "compressed" | "archived_offsite" | "raw_bytes" | "stored_bytes", number>>;
+  warnings: string[];
+  live_retention?: { period: string; days: number | null };
+}
+
+export interface ArchiveJob {
+  id: string;
+  kind: RetentionKind;
+  status: "running" | "completed" | "failed";
+  started_at: string;
+  item_count: number | null;
+  size_bytes: number | null;
+  file_name: string | null;
+  downloadable: boolean;
+  offsite_results: { name: string; status: string; error: string | null }[] | null;
+  error_message: string | null;
 }

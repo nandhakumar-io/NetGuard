@@ -1,4 +1,23 @@
+import datetime
+import uuid
+
 from pydantic import BaseModel
+
+
+class FlowRecordRead(BaseModel):
+    id: uuid.UUID
+    exporter_ip: str
+    src_ip: str
+    dst_ip: str
+    src_port: int | None
+    dst_port: int | None
+    protocol: str
+    bytes: int
+    packets: int
+    sampling_rate: int
+    flow_start: datetime.datetime | None
+    flow_end: datetime.datetime | None
+    received_at: datetime.datetime
 
 
 class TopTalker(BaseModel):
