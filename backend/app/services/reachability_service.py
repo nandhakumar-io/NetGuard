@@ -10,9 +10,9 @@ Device.status.
 This runs independently of SNMP polling (app.services.metrics_service):
 plenty of real devices don't have SNMP configured at all, but should
 still show accurate online/offline status from a basic reachability
-check. Devices that *are* SNMP-monitored get a slightly richer status:
-reachable + a recent unhealthy (yellow/red) reading is reported as
-DEGRADED rather than a flat ONLINE.
+check. Reachable devices are DEGRADED only when an operator explicitly
+sets their manual degraded override; health readings and interface errors
+remain visible through their own metrics and alerts.
 """
 import datetime
 import platform
@@ -26,8 +26,8 @@ from app.core.config import settings
 from app.models.alert import AlertSource
 from app.models.device import Device, DeviceStatus
 from app.models.device_status_history import DeviceStatusHistory
-from app.models.health_color import HealthColor
 from app.services import alert_service, event_bus, notification_service
+from app.services.device_status_service import status_for_reachability
 
 # Ports tried, in order, for the TCP-connect reachability check -- this is
 # the *primary* signal (see is_reachable() below), not ICMP ping.
@@ -174,22 +174,7 @@ def check_device(db: Session, device: Device) -> DeviceStatus:
             and not device.last_snmp_poll_error
         )
 
-    if not reachable and not snmp_reachable:
-        new_status = DeviceStatus.OFFLINE
-    else:
-        new_status = DeviceStatus.ONLINE
-        if device.supports_snmp:
-            freshness_cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
-                seconds=settings.SNMP_POLL_INTERVAL_SECONDS * 2
-            )
-            latest = vm_client.latest_device_metrics(device.id)
-            if (
-                latest is not None
-                and latest.get("polled_at") is not None
-                and latest["polled_at"] >= freshness_cutoff
-                and latest.get("health_color") in (HealthColor.YELLOW.value, HealthColor.RED.value)
-            ):
-                new_status = DeviceStatus.DEGRADED
+    new_status = status_for_reachability(device, reachable=reachable or snmp_reachable)
 
     if device.status != new_status:
         was_offline = device.status == DeviceStatus.OFFLINE

@@ -2223,7 +2223,7 @@ export default function Topology() {
                             >
                               D
                             </text>
-                            <title>Device health is degraded</title>
+                            <title>Device was manually marked as degraded</title>
                           </g>
                         )}
                         {nodeTags.length > 0 && (

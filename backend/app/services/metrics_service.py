@@ -31,6 +31,7 @@ from app.services import (
     notification_service,
     snmp_service,
 )
+from app.services.device_status_service import status_for_reachability
 from app.services.snmp_service import SnmpMetrics
 
 __all__ = ["HealthColor"]  # re-exported: callers used to import this off
@@ -771,20 +772,12 @@ def poll_device(db: Session, device: Device) -> dict:
             None if metrics.uptime_seconds is not None else "Device did not respond to SNMP GET (sysUpTime)"
         )
 
-    # Keep Device.status in sync with reality the moment we have direct
-    # evidence, rather than making the operator wait for the next
-    # independent reachability_service ping sweep (REACHABILITY_POLL_
-    # INTERVAL_SECONDS) to catch up. A device that just answered dozens
-    # of SNMP GETs is unambiguously online -- there's no reason its
-    # status badge should still say UNKNOWN/OFFLINE until a separate
-    # subsystem gets around to pinging it. We only ever upgrade status
-    # here, never downgrade to OFFLINE on a failed SNMP poll: SNMP not
-    # responding (bad community string, ACL, agent disabled) is weak
-    # evidence of the device being down, and that call is left to the
-    # ping-based reachability sweep, which is a more direct signal for
-    # "is it actually offline."
+    # Successful SNMP proves the device is reachable. Health metrics and
+    # interface errors remain visible in health/alert views; only an
+    # operator-set manual_degraded flag changes the reachability status to
+    # degraded.
     if metrics.uptime_seconds is not None:
-        new_status = DeviceStatus.DEGRADED if color in ("yellow", "red") else DeviceStatus.ONLINE
+        new_status = status_for_reachability(device, reachable=True)
         if device.status != new_status:
             db.add(DeviceStatusHistory(device_id=device.id, status=new_status, previous_status=device.status))
         device.status = new_status

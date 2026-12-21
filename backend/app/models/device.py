@@ -146,6 +146,9 @@ class Device(Base):
     # something actively broken can surface.
     is_pinned_critical = Column(Boolean, nullable=False, default=False, server_default="false")
     status = Column(Enum(DeviceStatus), nullable=False, default=DeviceStatus.UNKNOWN)
+    # Reachable devices are marked degraded only when an operator sets this;
+    # health metrics and interface errors remain separate signals.
+    manual_degraded = Column(Boolean, nullable=False, default=False, server_default="false")
 
     # Lifecycle state (staging -> production -> decommissioned), separate
     # from the live-reachability `status` above -- a device can be

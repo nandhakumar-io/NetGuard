@@ -8,7 +8,7 @@ import EvidencePanel from "../components/EvidencePanel";
 import ConfigDiff from "../components/ConfigDiff";
 import SideBySideDiff from "../components/SideBySideDiff";
 import { useAuth } from "../lib/auth";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { downloadCsv, exportButtonClass, toCsv, todayStamp } from "../lib/csv";
 
 const statusStyle: Record<string, string> = {
@@ -187,6 +187,8 @@ export default function ChangeRequests() {
   const [queueLoading, setQueueLoading] = useState(false);
 
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   // Deep link from Alert Center's "Create Change Request" action
   // (?alert_id=...&device_id=...): opens the form pre-filled and
@@ -434,6 +436,27 @@ export default function ChangeRequests() {
   };
 
   useEffect(load, []);
+
+  useEffect(() => {
+    const state = location.state as { bulkDeviceIds?: unknown } | null;
+    if (!Array.isArray(state?.bulkDeviceIds) || !devices.length) return;
+    const deviceIds = Array.from(
+      new Set(
+        state.bulkDeviceIds.filter(
+          (id): id is string => typeof id === "string" && devices.some((device) => device.id === id)
+        )
+      )
+    );
+    if (!deviceIds.length) return;
+    setForm((prev) => ({
+      ...prev,
+      device_id: deviceIds[0],
+      additional_device_ids: deviceIds.slice(1),
+      description: `Bulk configuration rollout to ${deviceIds.length} devices`,
+    }));
+    setShowForm(true);
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+  }, [devices, location.pathname, location.search, location.state, navigate]);
 
   // Reload the applicable template list whenever the form is open and
   // the primary device (-> device_role) changes -- a template tied to
@@ -1063,6 +1086,9 @@ export default function ChangeRequests() {
             onChange={(e) => setForm({ ...form, proposed_config: e.target.value })}
             required
           />
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Bulk command/config changes use the normal validation, approval, and optional canary rollout. They are not sent as unreviewed raw CLI commands.
+          </p>
           <button
             type="submit"
             disabled={loading || !devices.length}

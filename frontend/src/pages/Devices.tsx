@@ -1,5 +1,5 @@
 import React, { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import SavedViews from "../components/SavedViews";
 import ExcelImportModal from "../components/ExcelImportModal";
@@ -2321,6 +2321,7 @@ export default function Devices() {
   const { user } = useAuth();
   const toast = useToast();
   const confirm = useConfirm();
+  const navigate = useNavigate();
   const canManage = user?.role === "network_admin";
   const [devices, setDevices] = useState<Device[]>([]);
   const [form, setForm] = useState(emptyForm);
@@ -2504,6 +2505,23 @@ export default function Devices() {
   };
 
   const clearSelection = () => setSelectedIds(new Set());
+
+  const selectedDevices = useMemo(
+    () => devices.filter((device) => selectedIds.has(device.id)),
+    [devices, selectedIds]
+  );
+  const selectedVendorCount = new Set(selectedDevices.map((device) => device.vendor)).size;
+
+  const startBulkConfigChange = () => {
+    if (!selectedDevices.length) return;
+    if (selectedVendorCount > 1) {
+      setBulkError("Bulk configuration rollouts require one vendor at a time. Filter by vendor, then select the matching devices.");
+      return;
+    }
+    navigate("/change-requests", {
+      state: { bulkDeviceIds: selectedDevices.map((device) => device.id) },
+    });
+  };
 
   // Human-readable "blocked" message for a 409 from DELETE /devices/{id} --
   // shared by the single-row and bulk delete paths so they read the same.
@@ -4046,6 +4064,31 @@ export default function Devices() {
             setRoleFilter(f.roleFilter);
           }}
         />
+        {canManage && (
+          <div className="inline-flex items-center gap-2 rounded-full border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 px-2 py-1">
+            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              {filtered.length} match{filtered.length === 1 ? "" : "es"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds((prev) => new Set([...prev, ...filtered.map((device) => device.id)]))}
+              disabled={!filtered.length}
+              className="text-xs font-bold text-brandblue hover:underline disabled:opacity-40"
+              title="Add every device matching the current search and filters to the selection"
+            >
+              Select filtered
+            </button>
+            {selectedIds.size > 0 && (
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-riskcrit"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        )}
         <button
           type="button"
           onClick={() => setShowEndpointLocator((v) => !v)}
@@ -4171,17 +4214,71 @@ export default function Devices() {
       )}
 
       {canManage && selectedIds.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/80 dark:bg-blue-950/30 px-4 py-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-navy dark:text-white">
+                {selectedIds.size} device{selectedIds.size === 1 ? "" : "s"} selected
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Selection stays active when filters change
+              </span>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {Array.from(selectedIds).slice(0, 5).map((id) => {
+                const device = devices.find((candidate) => candidate.id === id);
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => toggleSelected(id)}
+                    title={`Remove ${device?.hostname || id} from selection`}
+                    className="inline-flex max-w-[190px] items-center gap-1 rounded-full border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    <span className="truncate">{device?.hostname || id}</span>
+                    <span aria-hidden="true" className="text-slate-400">×</span>
+                  </button>
+                );
+              })}
+              {selectedIds.size > 5 && (
+                <span className="self-center text-[11px] text-slate-500 dark:text-slate-400">
+                  +{selectedIds.size - 5} more
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={startBulkConfigChange}
+              disabled={bulkBusy || selectedVendorCount > 1}
+              className="rounded-lg bg-brandblue px-3 py-2 text-xs font-bold text-white hover:bg-navy disabled:cursor-not-allowed disabled:opacity-50"
+              title="Prepare a validated, approval-gated device config/command rollout. Select one vendor at a time."
+            >
+              Prepare bulk config/command rollout
+            </button>
+            {selectedVendorCount > 1 && (
+              <span className="max-w-48 text-[11px] text-amber-700 dark:text-amber-300">
+                Choose one vendor per config rollout
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={clearSelection}
+              disabled={bulkBusy}
+              className="rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              Clear selection
+            </button>
+          </div>
+        </div>
+      )}
+
+      {canManage && selectedIds.size > 0 && (
         <div className="flex flex-wrap items-center gap-3 bg-navy dark:bg-slate-950 text-white rounded-xl px-4 py-3 shadow-sm">
           <span className="text-sm font-bold whitespace-nowrap">
             {selectedIds.size} selected
           </span>
-          <button
-            onClick={clearSelection}
-            disabled={bulkBusy}
-            className="text-xs text-slate-300 hover:text-white underline disabled:opacity-50"
-          >
-            Clear
-          </button>
           <button
             type="button"
             onClick={() => setShowBulkDiagnosticsModal(true)}
@@ -4240,6 +4337,7 @@ export default function Devices() {
           <button
             onClick={() => bulkSetSnmp(true)}
             disabled={bulkBusy}
+            title="Enable SNMP polling in NetGuard only. To configure the switch's SNMP agent, prepare a bulk config/command rollout."
             className="text-xs font-semibold bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full disabled:opacity-40 whitespace-nowrap"
           >
             Enable SNMP
@@ -4247,9 +4345,26 @@ export default function Devices() {
           <button
             onClick={() => bulkSetSnmp(false)}
             disabled={bulkBusy}
+            title="Disable SNMP polling in NetGuard only; this does not change the switch's SNMP agent configuration."
             className="text-xs font-semibold bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full disabled:opacity-40 whitespace-nowrap"
           >
             Disable SNMP
+          </button>
+          <button
+            onClick={() => bulkPatch({ manual_degraded: true }, "Manually marked degraded")}
+            disabled={bulkBusy}
+            className="text-xs font-semibold bg-amber-500/25 hover:bg-amber-500/40 px-3 py-1.5 rounded-full disabled:opacity-40 whitespace-nowrap"
+            title="Set a manual degraded override. Reachability polling will keep this status until cleared."
+          >
+            Mark degraded
+          </button>
+          <button
+            onClick={() => bulkPatch({ manual_degraded: false }, "Cleared manual degraded status")}
+            disabled={bulkBusy}
+            className="text-xs font-semibold bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full disabled:opacity-40 whitespace-nowrap"
+            title="Clear the manual degraded override; status returns to online unless the next reachability check finds the device offline."
+          >
+            Clear degraded
           </button>
 
           <div className="w-px self-stretch bg-white/15" />

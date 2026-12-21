@@ -19,8 +19,9 @@ from app.core.config import Settings, settings
 from app.core.database import Base, get_db
 from app.core.deps import get_current_user
 from app.main import app
-from app.models.device import Device, DeviceVendor
+from app.models.device import Device, DeviceStatus, DeviceVendor
 from app.models.device_gateway_settings import SETTINGS_ROW_ID, DeviceGatewaySettings
+from app.models.device_status_history import DeviceStatusHistory
 from app.models.tenant import Tenant
 from app.models.user import User, UserRole
 from app.schemas.device import DeviceUpdate
@@ -338,6 +339,48 @@ def test_device_update_is_limited_to_user_tenant(test_env):
     assert exc.value.status_code == 404
     db.refresh(other_device)
     assert other_device.site is None
+    db.close()
+
+
+def test_device_degraded_status_is_an_operator_override(test_env, monkeypatch):
+    _client, Session, tenant = test_env
+    device = Device(
+        id=uuid.uuid4(),
+        hostname="manual-degraded-sw",
+        ip_address="10.2.2.3",
+        vendor=DeviceVendor.CISCO,
+        tenant_id=tenant.id,
+        status=DeviceStatus.ONLINE,
+    )
+    db = Session()
+    db.add(device)
+    db.commit()
+    admin = _make_user(UserRole.NETWORK_ADMIN, tenant.id)
+    monkeypatch.setattr(devices_api.event_bus, "publish_event", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(devices_api.audit_service, "record_event", lambda *_args, **_kwargs: None)
+
+    marked = devices_api.update_device(
+        device_id=device.id,
+        payload=DeviceUpdate(manual_degraded=True),
+        db=db,
+        current_user=admin,
+        _opa=admin,
+        tenant_id=tenant.id,
+    )
+    assert marked.status == DeviceStatus.DEGRADED
+    assert marked.manual_degraded is True
+
+    cleared = devices_api.update_device(
+        device_id=device.id,
+        payload=DeviceUpdate(manual_degraded=False),
+        db=db,
+        current_user=admin,
+        _opa=admin,
+        tenant_id=tenant.id,
+    )
+    assert cleared.status == DeviceStatus.ONLINE
+    assert cleared.manual_degraded is False
+    assert db.query(DeviceStatusHistory).filter(DeviceStatusHistory.device_id == device.id).count() == 2
     db.close()
 
 

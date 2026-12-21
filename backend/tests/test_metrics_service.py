@@ -49,6 +49,15 @@ def test_health_score_excludes_missing_readings():
     assert color == "green"
 
 
+def test_interface_errors_do_not_change_health_color():
+    metrics = SnmpMetrics(reachable=True, interface_errors=500)
+
+    score, color = compute_health_score(metrics)
+
+    assert score == 100
+    assert color == "green"
+
+
 # ---- per-interface Rx/Tx traffic -------------------------------------------
 
 import datetime as _dt

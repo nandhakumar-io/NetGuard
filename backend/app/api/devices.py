@@ -1011,6 +1011,7 @@ def update_device(
             raise HTTPException(status_code=400, detail="Device with this hostname already exists")
 
     was_snmp_enabled = device.supports_snmp
+    previous_status = device.status
     # Snapshot before-values for every field actually being changed, so the
     # audit entry can say what moved rather than just that "something" did.
     before = {field: getattr(device, field, None) for field in updates}
@@ -1036,8 +1037,22 @@ def update_device(
             import json as _json
 
             setattr(device, field, _json.dumps(value) if value else None)
+        elif field == "manual_degraded":
+            setattr(device, field, bool(value))
         else:
             setattr(device, field, value)
+
+    if "manual_degraded" in updates and device.status != DeviceStatus.OFFLINE:
+        requested_status = DeviceStatus.DEGRADED if device.manual_degraded else DeviceStatus.ONLINE
+        if requested_status != device.status:
+            db.add(
+                DeviceStatusHistory(
+                    device_id=device.id,
+                    status=requested_status,
+                    previous_status=device.status,
+                )
+            )
+            device.status = requested_status
 
     try:
         db.commit()
@@ -1048,6 +1063,14 @@ def update_device(
 
     if device.supports_snmp and not was_snmp_enabled:
         _poll_snmp_best_effort(db, device)
+
+    if device.status != previous_status:
+        event_bus.publish_event(
+            "device_status_changed",
+            channel=event_bus.TOPOLOGY_CHANNEL,
+            device_id=str(device.id),
+            status=device.status.value,
+        )
 
     if "data_center" in updates or "block" in updates or "rack" in updates:
         # This is the write path the Groups page uses (drag-drop onto a

@@ -122,6 +122,7 @@ class DeviceUpdate(BaseModel):
     hostname: str | None = None
     ip_address: str | None = None
     vendor: DeviceVendor | None = None
+    manual_degraded: bool | None = None
     site: str | None = None
     device_type: str | None = None
     device_role: str | None = None
@@ -189,6 +190,7 @@ class DeviceRead(DeviceBase):
 
     id: uuid.UUID
     status: DeviceStatus
+    manual_degraded: bool = False
     flagged_unstable: bool = False
     unstable_since: datetime.datetime | None = None
     # Derived, not stored: whether *some* SNMP secret is on file for this

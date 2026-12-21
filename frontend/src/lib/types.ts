@@ -23,6 +23,7 @@ export interface Device {
   site?: string | null;
   device_type?: string | null;
   status: DeviceStatus;
+  manual_degraded?: boolean;
   ssh_username?: string | null;
   ssh_credential_ref?: string | null;
   ssh_credentials_configured?: boolean;
