@@ -7,16 +7,17 @@ from app.device_gateway import terminal_executor
 
 
 @pytest.mark.parametrize(
-    ("vendor", "platform", "error", "retries_with_legacy_algorithms"),
+    ("vendor", "platform", "error", "retries_with_legacy_algorithms", "retries_with_legacy_encryption"),
     [
-        ("cisco", "IOS-XE", "No matching key exchange algorithm found", True),
-        ("cisco", "IOS-XE", "Permission denied", False),
-        ("juniper", "Junos", "No matching key exchange algorithm found", False),
+        ("cisco", "IOS-XE", "No matching key exchange algorithm found", True, False),
+        ("cisco", "IOS-XE", "No matching encryption algorithm found", True, True),
+        ("cisco", "IOS-XE", "Permission denied", False, False),
+        ("juniper", "Junos", "No matching key exchange algorithm found", False, False),
     ],
 )
 @pytest.mark.asyncio
 async def test_ssh_legacy_algorithm_retry_is_cisco_only_and_negotiation_only(
-    monkeypatch, vendor, platform, error, retries_with_legacy_algorithms
+    monkeypatch, vendor, platform, error, retries_with_legacy_algorithms, retries_with_legacy_encryption
 ):
     calls = []
 
@@ -43,6 +44,10 @@ async def test_ssh_legacy_algorithm_retry_is_cisco_only_and_negotiation_only(
         )
         assert calls[1]["server_host_key_algs"] == "+ssh-rsa"
         assert calls[1]["signature_algs"] == "+ssh-rsa"
+        if retries_with_legacy_encryption:
+            assert calls[1]["encryption_algs"] == "+aes256-cbc,aes192-cbc,aes128-cbc"
+        else:
+            assert "encryption_algs" not in calls[1]
         assert calls[1]["password"] == "secret"
     else:
         with pytest.raises(asyncssh.Error, match=error):

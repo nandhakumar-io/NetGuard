@@ -42,6 +42,7 @@ _CISCO_LEGACY_SSH_OPTIONS = {
     "server_host_key_algs": "+ssh-rsa",
     "signature_algs": "+ssh-rsa",
 }
+_CISCO_LEGACY_ENCRYPTION_ALGS = "+aes256-cbc,aes192-cbc,aes128-cbc"
 
 
 def _in_subject(session_id: str) -> str:
@@ -269,7 +270,10 @@ async def _connect_ssh(device, username, db, *, password, client_keys):
             "Retrying Cisco SSH connection to %s with legacy algorithm compatibility",
             device.hostname,
         )
-        return await asyncssh.connect(**options, **_CISCO_LEGACY_SSH_OPTIONS)
+        legacy_options = dict(_CISCO_LEGACY_SSH_OPTIONS)
+        if any(marker in str(exc).lower() for marker in ("encryption", "cipher")):
+            legacy_options["encryption_algs"] = _CISCO_LEGACY_ENCRYPTION_ALGS
+        return await asyncssh.connect(**options, **legacy_options)
 
 
 async def _try_ssh(
