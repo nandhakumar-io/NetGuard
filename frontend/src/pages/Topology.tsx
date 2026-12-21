@@ -985,10 +985,8 @@ export default function Topology() {
     return keys;
   }, [hoveredId, filteredEdges]);
 
-  // Hovering a device highlights it and every neighbor it has a link to
-  // (not just the links themselves) -- the single most useful thing for
-  // "why can't A reach B" troubleshooting: sweep the mouse across the map
-  // and immediately see each device's blast radius of direct neighbors.
+  // Hovering a device keeps its direct neighbors visible so unrelated links
+  // can be hidden without losing the connection context around that device.
   const hoveredNeighborIds = useMemo(() => {
     if (!hoveredId) return null;
     const s = new Set<string>([hoveredId]);
@@ -1370,7 +1368,7 @@ export default function Topology() {
           </label>
           <label
             className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
-            title="Show local and neighbor interface names on confirmed links. Port labels also appear when a link is hovered or selected."
+            title="Show local and neighbor interface names on confirmed links. Labels also appear when a device or link is hovered or selected."
           >
             <input type="checkbox" checked={showPortLabels} onChange={(e) => setShowPortLabels(e.target.checked)} />
             Show port labels
@@ -1779,9 +1777,9 @@ export default function Topology() {
                       ? !matchedNodeIds.has(e.source) && !matchedNodeIds.has(e.target)
                       : false;
                     const dimForPath = pathTraceResult ? !onTracedPath : false;
-                    const dimForHover = hoveredNeighborIds
-                      ? !(hoveredNeighborIds.has(e.source) && hoveredNeighborIds.has(e.target))
-                      : false;
+                    const isHoveredLink =
+                      hoveredId !== null && (e.source === hoveredId || e.target === hoveredId);
+                    const hideForHover = hoveredId !== null && !isHoveredLink;
                     const utilColor = colorByUtilization ? utilizationColor(e.utilization_pct) : null;
                     const edgeAlerting = alertOverlay && edgeHasActiveAlert(e);
                     const isStaleLink = e.link_source !== "subnet" && e.stale;
@@ -1790,6 +1788,7 @@ export default function Topology() {
                       selectedEdgeKey === key ||
                       onTracedPath ||
                       (hoveredEdgeTip !== null && edgeKey(hoveredEdgeTip.edge) === key);
+                    const showPortLabelsForLink = showPortLabels || showLinkLabel || isHoveredLink;
                     const srcLabelPos = pointAlong(a.x, a.y, b.x, b.y, 30);
                     const tgtLabelPos = pointAlong(b.x, b.y, a.x, a.y, 30);
                     const midX = (a.x + b.x) / 2;
@@ -1842,7 +1841,8 @@ export default function Topology() {
                       <g
                         key={key}
                         className="cursor-pointer"
-                        opacity={dimForSearch || dimForPath || dimForHover ? 0.12 : 1}
+                        opacity={hideForHover ? 0 : dimForSearch || dimForPath ? 0.12 : 1}
+                        pointerEvents={hideForHover ? "none" : "auto"}
                         onClick={() => setSelection({ kind: "edge", edge: e })}
                         onMouseMove={(evt) => {
                           const rect = diagramContainerRef.current?.getBoundingClientRect();
@@ -2007,7 +2007,7 @@ export default function Topology() {
                           </>
                         )}
 
-                        {!isInferredLink && (showPortLabels || showLinkLabel) &&
+                        {!isInferredLink && showPortLabelsForLink &&
                           visiblePortLabels.map((portPair, index) => {
                             const labelY = midY + 10 + index * 14;
                             const labelWidth = portPair.length * 5.4 + 8;
