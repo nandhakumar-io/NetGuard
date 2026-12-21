@@ -250,7 +250,7 @@ export default function PacketCapturePanel({
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/70">
           <div className="min-w-0">
             <h3 className="text-base font-bold text-navy dark:text-white truncate">
-              Packet Analysis — {target.label}
+              PCAP / CLI — {target.label}
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
               {target.deviceHostname}

@@ -823,13 +823,7 @@ def link_flow_records(
     )
 
     if protocol:
-        protocol_number = next(
-            (number for number, name in PROTOCOL_NAMES.items() if name.casefold() == protocol.casefold()),
-            None,
-        )
-        if protocol_number is None:
-            raise ValueError(f"Unsupported protocol filter: {protocol}")
-        query = query.filter(FlowRecord.ip_protocol == protocol_number)
+        query = query.filter(FlowRecord.ip_protocol == _protocol_number(protocol))
     if port is not None:
         query = query.filter((FlowRecord.src_port == port) | (FlowRecord.dst_port == port))
 
@@ -852,6 +846,85 @@ def link_flow_records(
         }
         for row in rows
     ]
+
+
+def interface_flow_records(
+    db: Session,
+    *,
+    device_id,
+    interface_indices: set[int],
+    minutes: int = 15,
+    limit: int = 200,
+    protocol: str | None = None,
+    port: int | None = None,
+    direction: str = "all",
+) -> list[dict]:
+    """Recent exported flow/sample records crossing one device interface."""
+    if not interface_indices:
+        return []
+    if direction not in {"all", "inbound", "outbound"}:
+        raise ValueError(f"Unsupported interface direction: {direction}")
+
+    inbound = FlowRecord.input_snmp_if.in_(interface_indices)
+    outbound = FlowRecord.output_snmp_if.in_(interface_indices)
+    query = db.query(FlowRecord).filter(
+        FlowRecord.device_id == device_id,
+        FlowRecord.received_at >= _since(minutes),
+    )
+    if direction == "inbound":
+        query = query.filter(inbound)
+    elif direction == "outbound":
+        query = query.filter(outbound)
+    else:
+        query = query.filter(inbound | outbound)
+
+    if protocol:
+        query = query.filter(FlowRecord.ip_protocol == _protocol_number(protocol))
+    if port is not None:
+        query = query.filter((FlowRecord.src_port == port) | (FlowRecord.dst_port == port))
+
+    rows = query.order_by(FlowRecord.received_at.desc()).limit(limit).all()
+    records = []
+    for row in rows:
+        matches_inbound = row.input_snmp_if in interface_indices
+        matches_outbound = row.output_snmp_if in interface_indices
+        if direction != "all":
+            flow_direction = direction
+        elif matches_inbound and matches_outbound:
+            flow_direction = "both"
+        else:
+            flow_direction = "inbound" if matches_inbound else "outbound"
+        records.append(
+            {
+                "id": row.id,
+                "exporter_ip": row.exporter_ip,
+                "src_ip": row.src_ip,
+                "dst_ip": row.dst_ip,
+                "src_port": row.src_port,
+                "dst_port": row.dst_port,
+                "protocol": protocol_name(row.ip_protocol),
+                "bytes": int(row.bytes),
+                "packets": int(row.packets),
+                "sampling_rate": row.sampling_rate,
+                "flow_start": row.flow_start,
+                "flow_end": row.flow_end,
+                "received_at": row.received_at,
+                "input_snmp_if": row.input_snmp_if,
+                "output_snmp_if": row.output_snmp_if,
+                "direction": flow_direction,
+            }
+        )
+    return records
+
+
+def _protocol_number(protocol: str) -> int:
+    protocol_number = next(
+        (number for number, name in PROTOCOL_NAMES.items() if name.casefold() == protocol.casefold()),
+        None,
+    )
+    if protocol_number is None:
+        raise ValueError(f"Unsupported protocol filter: {protocol}")
+    return protocol_number
 
 
 # Common port -> service name for readability in the Top Ports panel.

@@ -35,11 +35,11 @@ pages need to render a smooth graph.
 
 Requires the `pygnmi` package (see requirements.txt) -- optional at
 import time the same way LLMScorer's `anthropic`/`ollama` calls are:
-gnmi_service is only ever imported by app.main's lifespan hook when
+the device gateway imports this module only when
 GNMI_INPROCESS_STREAMING_ENABLED is true, and _DeviceSubscription.run
 catches ImportError so a device flagged supports_gnmi=true on a build
 without pygnmi installed degrades to "streaming unavailable" (surfaced
-via last_gnmi_error) rather than crashing the whole app at import time.
+via last_gnmi_error) rather than crashing the gateway at import time.
 """
 from __future__ import annotations
 
@@ -56,6 +56,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.device import Device
+from app.models.gnmi_interface_poll_override import GnmiInterfacePollingOverride
 from app.services import credential_service
 
 logger = logging.getLogger("netguard.gnmi")
@@ -81,6 +82,72 @@ _SUBSCRIBE_PATHS: list[str] = [
     "/system/cpus/cpu/state/total/avg",
     "/components/component/state/temperature/instant",
 ]
+_INTERFACE_RATE_PATHS = frozenset(
+    {
+        "/interfaces/interface/state/counters/in-octets",
+        "/interfaces/interface/state/counters/out-octets",
+        "/interfaces/interface/state/high-speed",
+        "/interfaces/interface/ethernet/state/port-speed",
+    }
+)
+_SAFE_INTERFACE_NAME = re.compile(r"^[A-Za-z0-9_.:/ -]{1,128}$")
+
+
+def build_subscriptions(
+    sample_interval_ms: int,
+    interface_overrides: dict[str, int] | None = None,
+    interface_names: set[str] | None = None,
+) -> list[dict]:
+    overrides = interface_overrides or {}
+    default_interval_ns = sample_interval_ms * 1_000_000
+    if not overrides:
+        return [
+            {"path": path, "mode": "sample", "sample_interval": default_interval_ns}
+            for path in _SUBSCRIBE_PATHS
+        ]
+
+    names = set(interface_names or ())
+    names.update(overrides)
+    if any(not _SAFE_INTERFACE_NAME.fullmatch(name) for name in names):
+        raise ValueError("An interface name cannot be represented as a gNMI path")
+
+    subscriptions: list[dict] = []
+    for path in _SUBSCRIBE_PATHS:
+        if path not in _INTERFACE_RATE_PATHS:
+            subscriptions.append(
+                {"path": path, "mode": "sample", "sample_interval": default_interval_ns}
+            )
+            continue
+        for name in sorted(names):
+            interval_ms = overrides.get(name, sample_interval_ms)
+            subscriptions.append(
+                {
+                    "path": path.replace(
+                        "/interfaces/interface/",
+                        f"/interfaces/interface[name={name}]/",
+                        1,
+                    ),
+                    "mode": "sample",
+                    "sample_interval": interval_ms * 1_000_000,
+                }
+            )
+    return subscriptions
+
+
+def _counter_rate(
+    previous: tuple[datetime.datetime, int] | None,
+    current: int | None,
+    updated: bool,
+    timestamp: datetime.datetime,
+) -> tuple[int | None, tuple[datetime.datetime, int] | None]:
+    if not updated or current is None:
+        return None, previous
+    rate = None
+    if previous is not None:
+        elapsed = (timestamp - previous[0]).total_seconds()
+        if elapsed >= 1 and current >= previous[1]:
+            rate = int(round((current - previous[1]) * 8 / elapsed))
+    return rate, (timestamp, current)
 
 
 @dataclass
@@ -186,14 +253,14 @@ class _DeviceSubscription:
     unreachable device never blocks or slows down any other device's
     session, since each runs as an independent asyncio task."""
 
-    def __init__(self, device_id) -> None:
+    def __init__(self, device_id, interface_overrides: dict[str, int] | None = None) -> None:
         self.device_id = device_id
+        self.interface_overrides = dict(interface_overrides or {})
         self._stop = asyncio.Event()
         self._accumulators: dict[str, _IfaceAccumulator] = {}
         self._lock = asyncio.Lock()
-        # (timestamp, in_octets, out_octets) at the previous flush, per
-        # interface -- the baseline for deriving Rx/Tx bits-per-second.
-        self._last_flushed: dict[str, tuple[datetime.datetime, int | None, int | None]] = {}
+        self._last_flushed: dict[str, dict[str, tuple[datetime.datetime, int]]] = {}
+        self._counter_dirty: dict[str, set[str]] = {}
         self._last_heartbeat_write = 0.0
         self._dirty = False
         self._last_errors: dict[str, int] = {}
@@ -249,19 +316,37 @@ class _DeviceSubscription:
             if not device or not device.supports_gnmi:
                 self._stop.set()
                 return
+            device_id = device.id
             vendor = device.vendor.value if hasattr(device.vendor, "value") else str(device.vendor)
             default_port = resolve_platform_profile(vendor, getattr(device, "platform", None)).default_gnmi_port
             target = (device.ip_address, device.gnmi_port or default_port)
             username = device.gnmi_username
             password = credential_service.get_gnmi_password(device) if username else None
-            sample_interval_ns = (device.gnmi_sample_interval_ms or settings.GNMI_DEFAULT_SAMPLE_INTERVAL_MS) * 1_000_000
+            sample_interval_ms = device.gnmi_sample_interval_ms or settings.GNMI_DEFAULT_SAMPLE_INTERVAL_MS
             use_tls = device.gnmi_use_tls
             skip_verify = device.gnmi_skip_verify
         finally:
             db.close()
 
+        interface_names: set[str] = set()
+        if self.interface_overrides:
+            from app.core import vm_client
+
+            interface_rows = await asyncio.to_thread(vm_client.latest_interface_metrics, device_id)
+            interface_names = {
+                str(row["if_descr"])
+                for row in interface_rows
+                if row.get("if_descr")
+            }
+            if not self.interface_overrides.keys() <= interface_names:
+                raise RuntimeError("The overridden interface is not present in current telemetry")
+
         subscribe_request = {
-            "subscription": [{"path": p, "mode": "sample", "sample_interval": sample_interval_ns} for p in _SUBSCRIBE_PATHS],
+            "subscription": build_subscriptions(
+                sample_interval_ms,
+                self.interface_overrides,
+                interface_names,
+            ),
             "mode": "stream",
             "encoding": "json_ietf",
         }
@@ -299,8 +384,12 @@ class _DeviceSubscription:
                 self._dirty = True
                 if leaf == "in-octets":
                     acc.in_octets = _as_int(value)
+                    if acc.in_octets is not None:
+                        self._counter_dirty.setdefault(iface, set()).add("in")
                 elif leaf == "out-octets":
                     acc.out_octets = _as_int(value)
+                    if acc.out_octets is not None:
+                        self._counter_dirty.setdefault(iface, set()).add("out")
                 elif leaf == "in-errors":
                     acc.in_errors = _as_int(value)
                 elif leaf == "out-errors":
@@ -370,6 +459,8 @@ class _DeviceSubscription:
             # Copies, so updates arriving while the write runs in a worker
             # thread can't mutate what is being written.
             snapshot = {k: dataclasses.replace(v) for k, v in self._accumulators.items()}
+            counter_updates = {k: set(v) for k, v in self._counter_dirty.items()}
+            self._counter_dirty.clear()
 
         from app.core import vm_client
 
@@ -381,16 +472,21 @@ class _DeviceSubscription:
                 if acc.in_octets is not None or acc.out_octets is not None:
                     octets_total = (acc.in_octets or 0) + (acc.out_octets or 0)
                 in_bps = out_bps = None
-                last = self._last_flushed.get(iface)
-                if last is not None:
-                    elapsed = (timestamp - last[0]).total_seconds()
-                    if elapsed >= 1:
-                        # Negative delta = counter reset -> no rate, not 0.
-                        if acc.in_octets is not None and last[1] is not None and acc.in_octets >= last[1]:
-                            in_bps = int(round((acc.in_octets - last[1]) * 8 / elapsed))
-                        if acc.out_octets is not None and last[2] is not None and acc.out_octets >= last[2]:
-                            out_bps = int(round((acc.out_octets - last[2]) * 8 / elapsed))
-                self._last_flushed[iface] = (timestamp, acc.in_octets, acc.out_octets)
+                last = self._last_flushed.setdefault(iface, {})
+                changed_counters = counter_updates.get(iface, set())
+                for direction, current in (("in", acc.in_octets), ("out", acc.out_octets)):
+                    rate, baseline = _counter_rate(
+                        last.get(direction),
+                        current,
+                        direction in changed_counters,
+                        timestamp,
+                    )
+                    if baseline is not None:
+                        last[direction] = baseline
+                    if direction == "in":
+                        in_bps = rate
+                    else:
+                        out_bps = rate
                 errors_total = None
                 if acc.in_errors is not None or acc.out_errors is not None:
                     errors_total = (acc.in_errors or 0) + (acc.out_errors or 0)
@@ -455,6 +551,7 @@ class GnmiSupervisor:
 
     def __init__(self) -> None:
         self._subscriptions: dict[str, tuple[_DeviceSubscription, asyncio.Task]] = {}
+        self._interface_overrides: dict[str, tuple[tuple[str, int], ...]] = {}
         self._stop = asyncio.Event()
         self._loop_task: asyncio.Task | None = None
 
@@ -465,10 +562,16 @@ class GnmiSupervisor:
         self._stop.set()
         if self._loop_task:
             self._loop_task.cancel()
+            await asyncio.gather(self._loop_task, return_exceptions=True)
         for sub, task in self._subscriptions.values():
             sub.stop()
             task.cancel()
+        await asyncio.gather(
+            *(task for _sub, task in self._subscriptions.values()),
+            return_exceptions=True,
+        )
         self._subscriptions.clear()
+        self._interface_overrides.clear()
 
     async def _reconcile_loop(self) -> None:
         try:
@@ -506,26 +609,58 @@ class GnmiSupervisor:
             db.close()
 
     async def _reconcile_once(self) -> None:
-        def _fetch_enabled_ids() -> list[str]:
+        def _fetch_configuration() -> tuple[set[str], dict[str, dict[str, int]]]:
             db = SessionLocal()
             try:
-                return [str(d.id) for d in db.query(Device.id).filter(Device.supports_gnmi.is_(True)).all()]
+                enabled = {
+                    str(device_id)
+                    for (device_id,) in db.query(Device.id).filter(Device.supports_gnmi.is_(True)).all()
+                }
+                now = datetime.datetime.now(datetime.timezone.utc)
+                overrides: dict[str, dict[str, int]] = {}
+                for row in db.query(GnmiInterfacePollingOverride).filter(
+                    GnmiInterfacePollingOverride.expires_at > now
+                ):
+                    overrides.setdefault(str(row.device_id), {})[row.if_descr] = row.sample_interval_ms
+                return enabled, overrides
             finally:
                 db.close()
 
-        enabled_ids = set(await asyncio.to_thread(_fetch_enabled_ids))
+        enabled_ids, overrides_by_device = await asyncio.to_thread(_fetch_configuration)
         current_ids = set(self._subscriptions.keys())
 
-        for device_id in enabled_ids - current_ids:
-            sub = _DeviceSubscription(device_id)
+        for device_id in enabled_ids:
+            overrides = overrides_by_device.get(device_id, {})
+            signature = tuple(sorted(overrides.items()))
+            existing = self._subscriptions.get(device_id)
+            if (
+                existing is not None
+                and self._interface_overrides.get(device_id) == signature
+                and not existing[1].done()
+            ):
+                continue
+            if existing is not None:
+                old_sub, old_task = self._subscriptions.pop(device_id)
+                old_sub.stop()
+                old_task.cancel()
+                await asyncio.gather(old_task, return_exceptions=True)
+
+            sub = _DeviceSubscription(device_id, overrides)
             task = asyncio.create_task(sub.run())
             self._subscriptions[device_id] = (sub, task)
-            logger.info("Started gNMI SUBSCRIBE session for device %s", device_id)
+            self._interface_overrides[device_id] = signature
+            logger.info(
+                "Started gNMI SUBSCRIBE session for device %s with %d temporary interface overrides",
+                device_id,
+                len(overrides),
+            )
 
         for device_id in current_ids - enabled_ids:
             sub, task = self._subscriptions.pop(device_id)
             sub.stop()
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._interface_overrides.pop(device_id, None)
             logger.info("Stopped gNMI SUBSCRIBE session for device %s (supports_gnmi disabled)", device_id)
 
     def status(self) -> dict[str, bool]:

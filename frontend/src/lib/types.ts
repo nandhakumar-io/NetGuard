@@ -1661,6 +1661,12 @@ export interface LinkFlowRecord {
   received_at: string;
 }
 
+export interface InterfaceFlowRecord extends LinkFlowRecord {
+  input_snmp_if: number | null;
+  output_snmp_if: number | null;
+  direction: "inbound" | "outbound" | "both";
+}
+
 export interface ProtocolShare {
   protocol: string;
   bytes: number;
@@ -2074,6 +2080,16 @@ export interface PacketCaptureDetail extends PacketCaptureMeta {
   summary: CaptureSummary;
 }
 // --- Per-interface traffic (GET /devices/{id}/interfaces/traffic) ---------
+
+export interface GnmiInterfacePollingStatus {
+  device_id: string;
+  if_descr: string;
+  supports_gnmi: boolean;
+  subscribed: boolean;
+  active: boolean;
+  interval_seconds: number | null;
+  expires_at: string | null;
+}
 
 export interface InterfaceMetricReading {
   if_index: string;

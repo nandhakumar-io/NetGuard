@@ -15,6 +15,8 @@ import {
 import Sparkline from "../components/Sparkline";
 import PacketCapturePanel, { PacketCaptureTarget } from "../components/PacketCapturePanel";
 import InterfaceTrafficPanel from "../components/InterfaceTrafficPanel";
+import InterfaceFlowPanel from "../components/InterfaceFlowPanel";
+import LinkTrafficPanel from "../components/LinkTrafficPanel";
 
 const STATUS_COLOR: Record<string, string> = {
   online: "#16a34a",
@@ -302,6 +304,13 @@ export default function Topology() {
   const [selection, setSelection] = useState<Selection>(null);
   const [captureTarget, setCaptureTarget] = useState<PacketCaptureTarget | null>(null);
   const [trafficTarget, setTrafficTarget] = useState<{ deviceId: string; hostname: string; ifDescr: string } | null>(null);
+  const [interfaceFlowTarget, setInterfaceFlowTarget] = useState<{ deviceId: string; hostname: string; ifDescr: string } | null>(null);
+  const [flowTarget, setFlowTarget] = useState<{
+    sourceIp: string;
+    targetIp: string;
+    sourceName: string;
+    targetName: string;
+  } | null>(null);
   // Blast-radius highlighting: fetched on demand for the selected node
   // (see the "Blast Radius" panel in the node detail sidebar). Reuses the
   // same GET /change-requests/blast-radius endpoint the New Change
@@ -2284,6 +2293,21 @@ export default function Topology() {
                                 type="button"
                                 onClick={(evt) => {
                                   evt.stopPropagation();
+                                  setInterfaceFlowTarget({
+                                    deviceId: selection.node.id,
+                                    hostname: selection.node.hostname,
+                                    ifDescr: iface.if_descr,
+                                  });
+                                }}
+                                title="View filtered NetFlow/IPFIX/sFlow records for this interface"
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-brandblue/40 text-brandblue bg-white hover:bg-blue-50 transition-colors"
+                              >
+                                Packets
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(evt) => {
+                                  evt.stopPropagation();
                                   setCaptureTarget({
                                     label: `${selection.node.hostname} · ${iface.if_descr}`,
                                     deviceId: selection.node.id,
@@ -2292,10 +2316,10 @@ export default function Topology() {
                                     sourceIp: selection.node.ip_address,
                                   });
                                 }}
-                                title="Inspect packets on this interface (upload/download PCAP)"
+                                title="Capture packets or inspect a PCAP on this interface"
                                 className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-brandblue/40 text-brandblue bg-white hover:bg-blue-50 transition-colors"
                               >
-                                Packets
+                                PCAP
                               </button>
                             </span>
                           </li>
@@ -2427,6 +2451,22 @@ export default function Topology() {
                         Analyze Packets (PCAP)
                       </button>
                     )}
+                    {src && tgt && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFlowTarget({
+                            sourceIp: e.source_ip || src.ip_address,
+                            targetIp: e.target_ip || tgt.ip_address,
+                            sourceName: src.hostname,
+                            targetName: tgt.hostname,
+                          })
+                        }
+                        className="w-full rounded-lg border border-brandblue px-3 py-2 text-xs font-bold text-brandblue transition-colors hover:bg-blue-50"
+                      >
+                        View Live Traffic
+                      </button>
+                    )}
 
                     {e.members && e.members.length > 0 && (
                       <div>
@@ -2495,26 +2535,19 @@ export default function Topology() {
                                   )}
                                 </span>
                                 <span className="flex items-center gap-1.5 shrink-0">
-                                  {src && (
+                                  {src && tgt && (
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        setCaptureTarget({
-                                          label: `${src.hostname} (${m.local_port || "?"}) ↔ ${tgt?.hostname || "unknown"} (${m.neighbor_port || "?"})`,
-                                          deviceId: src.id,
-                                          deviceHostname: src.hostname,
-                                          peerDeviceId: tgt?.id,
-                                          peerHostname: tgt?.hostname,
-                                          interfaceName: m.local_port || undefined,
-                                          peerInterface: m.neighbor_port || undefined,
+                                        setFlowTarget({
                                           sourceIp: e.source_ip || src.ip_address,
-                                          targetIp: e.target_ip || tgt?.ip_address || null,
-                                          subnet: e.subnet,
-                                          vlan: m.vlan || null,
+                                          targetIp: e.target_ip || tgt.ip_address,
+                                          sourceName: src.hostname,
+                                          targetName: tgt.hostname,
                                         })
                                       }
                                       className="text-[9px] font-bold px-1.5 py-0.5 rounded border border-brandblue/40 text-brandblue bg-white hover:bg-blue-50"
-                                      title="Analyze packets on this physical cable"
+                                      title="View recent flow summaries between these link endpoints"
                                     >
                                       Packets
                                     </button>
@@ -2667,8 +2700,19 @@ export default function Topology() {
           onClose={() => setTrafficTarget(null)}
         />
       )}
+      {interfaceFlowTarget && (
+        <InterfaceFlowPanel
+          deviceId={interfaceFlowTarget.deviceId}
+          hostname={interfaceFlowTarget.hostname}
+          ifDescr={interfaceFlowTarget.ifDescr}
+          onClose={() => setInterfaceFlowTarget(null)}
+        />
+      )}
       {captureTarget && (
         <PacketCapturePanel target={captureTarget} onClose={() => setCaptureTarget(null)} />
+      )}
+      {flowTarget && (
+        <LinkTrafficPanel {...flowTarget} onClose={() => setFlowTarget(null)} />
       )}
     </div>
   );

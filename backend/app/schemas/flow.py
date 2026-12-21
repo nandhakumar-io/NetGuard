@@ -1,5 +1,6 @@
 import datetime
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -18,6 +19,12 @@ class FlowRecordRead(BaseModel):
     flow_start: datetime.datetime | None
     flow_end: datetime.datetime | None
     received_at: datetime.datetime
+
+
+class InterfaceFlowRecordRead(FlowRecordRead):
+    input_snmp_if: int | None
+    output_snmp_if: int | None
+    direction: Literal["inbound", "outbound", "both"]
 
 
 class TopTalker(BaseModel):

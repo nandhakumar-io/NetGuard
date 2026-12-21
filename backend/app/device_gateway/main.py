@@ -241,10 +241,20 @@ async def run() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
 
+    gnmi_started = False
     try:
+        if settings.GNMI_INPROCESS_STREAMING_ENABLED:
+            from app.services.gnmi_service import start_gnmi_supervisor
+
+            await start_gnmi_supervisor()
+            gnmi_started = True
         await stop.wait()
     finally:
         logger.info("device_gateway: shutting down")
+        if gnmi_started:
+            from app.services.gnmi_service import stop_gnmi_supervisor
+
+            await stop_gnmi_supervisor()
         await sub.unsubscribe()
         await terminal_sub.unsubscribe()
         await nc.drain()

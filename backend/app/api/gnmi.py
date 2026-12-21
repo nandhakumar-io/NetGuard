@@ -1,22 +1,33 @@
-"""gNMI streaming-telemetry status + credential setup. See
-app.services.gnmi_service for the actual SUBSCRIBE sessions this reports
-on -- this API is read-mostly (device connection settings are edited via
-the normal PATCH /devices/{id}, same as supports_netconf/supports_restconf).
-"""
-import uuid
+"""gNMI streaming status, credential setup, and temporary interface polling.
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+See app.services.gnmi_service for the actual SUBSCRIBE sessions and how
+interface polling overrides are applied.
+"""
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, get_tenant_scope, require_roles
 from app.models.device import Device
-from app.models.user import User
+from app.models.gnmi_interface_poll_override import GnmiInterfacePollingOverride
+from app.models.user import User, UserRole
 from app.services import credential_service
 
 router = APIRouter(prefix="/gnmi", tags=["gnmi"])
+INTERFACE_POLL_INTERVAL_SECONDS = 30
+INTERFACE_POLL_DURATION_MINUTES = 10
+_SAFE_INTERFACE_NAME = re.compile(r"^[A-Za-z0-9_.:/ -]{1,128}$")
+_INTERFACE_POLL_ROLES = require_roles(
+    UserRole.NETWORK_ADMIN,
+    UserRole.NETWORK_ENGINEER,
+    UserRole.NOC_ENGINEER,
+)
 
 
 class GnmiDeviceStatus(BaseModel):
@@ -31,6 +42,20 @@ class GnmiDeviceStatus(BaseModel):
 class GnmiCredentials(BaseModel):
     username: str
     password: str
+
+
+class InterfacePollingRequest(BaseModel):
+    if_descr: str = Field(min_length=1, max_length=128)
+
+
+class InterfacePollingStatus(BaseModel):
+    device_id: uuid.UUID
+    if_descr: str
+    supports_gnmi: bool
+    subscribed: bool
+    active: bool
+    interval_seconds: int | None = None
+    expires_at: str | None = None
 
 
 @router.get("/status", response_model=list[GnmiDeviceStatus])
@@ -71,6 +96,136 @@ def gnmi_status(db: Session = Depends(get_db), _user: User = Depends(get_current
         )
         for d in devices
     ]
+
+
+def _get_scoped_device(db: Session, device_id: uuid.UUID, tenant_id: uuid.UUID | None) -> Device:
+    query = db.query(Device).filter(Device.id == device_id)
+    if tenant_id is not None:
+        query = query.filter(Device.tenant_id == tenant_id)
+    device = query.first()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return device
+
+
+def _is_subscribed(device: Device) -> bool:
+    now = datetime.now(timezone.utc)
+    stale_after = timedelta(seconds=2 * settings.GNMI_DEVICE_ROSTER_REFRESH_SECONDS)
+    return bool(
+        device.gnmi_subscription_active
+        and device.gnmi_subscription_heartbeat_at is not None
+        and now - device.gnmi_subscription_heartbeat_at <= stale_after
+    )
+
+
+def _polling_status(
+    device: Device,
+    if_descr: str,
+    override: GnmiInterfacePollingOverride | None,
+) -> InterfacePollingStatus:
+    active = bool(override and override.expires_at > datetime.now(timezone.utc))
+    return InterfacePollingStatus(
+        device_id=device.id,
+        if_descr=override.if_descr if override else if_descr,
+        supports_gnmi=bool(device.supports_gnmi),
+        subscribed=_is_subscribed(device),
+        active=active,
+        interval_seconds=override.sample_interval_ms // 1000 if active and override else None,
+        expires_at=override.expires_at.isoformat() if active and override else None,
+    )
+
+
+@router.get("/devices/{device_id}/interface-polling", response_model=InterfacePollingStatus)
+def get_interface_polling(
+    device_id: uuid.UUID,
+    if_descr: str = Query(min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+    tenant_id: uuid.UUID | None = Depends(get_tenant_scope),
+):
+    device = _get_scoped_device(db, device_id, tenant_id)
+    override = (
+        db.query(GnmiInterfacePollingOverride)
+        .filter(
+            GnmiInterfacePollingOverride.device_id == device_id,
+            GnmiInterfacePollingOverride.if_descr == if_descr,
+        )
+        .first()
+    )
+    return _polling_status(device, if_descr, override)
+
+
+@router.post("/devices/{device_id}/interface-polling", response_model=InterfacePollingStatus)
+def start_interface_polling(
+    device_id: uuid.UUID,
+    payload: InterfacePollingRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(_INTERFACE_POLL_ROLES),
+    tenant_id: uuid.UUID | None = Depends(get_tenant_scope),
+):
+    device = _get_scoped_device(db, device_id, tenant_id)
+    if not device.supports_gnmi:
+        raise HTTPException(status_code=409, detail="gNMI is not enabled for this device")
+    if not _is_subscribed(device):
+        raise HTTPException(status_code=409, detail="The device has no active gNMI subscription")
+    if not _SAFE_INTERFACE_NAME.fullmatch(payload.if_descr):
+        raise HTTPException(status_code=422, detail="Invalid interface name")
+
+    from app.core import vm_client
+
+    known_interfaces = {
+        str(row["if_descr"])
+        for row in vm_client.latest_interface_metrics(device_id)
+        if row.get("if_descr")
+    }
+    if payload.if_descr not in known_interfaces:
+        raise HTTPException(status_code=404, detail="Interface not found in current telemetry")
+
+    override = (
+        db.query(GnmiInterfacePollingOverride)
+        .filter(
+            GnmiInterfacePollingOverride.device_id == device_id,
+            GnmiInterfacePollingOverride.if_descr == payload.if_descr,
+        )
+        .first()
+    )
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=INTERFACE_POLL_DURATION_MINUTES)
+    if override is None:
+        override = GnmiInterfacePollingOverride(
+            device_id=device_id,
+            if_descr=payload.if_descr,
+            requested_by=str(user.id),
+        )
+        db.add(override)
+    override.sample_interval_ms = INTERFACE_POLL_INTERVAL_SECONDS * 1000
+    override.expires_at = expires_at
+    db.commit()
+    db.refresh(override)
+    return _polling_status(device, payload.if_descr, override)
+
+
+@router.delete("/devices/{device_id}/interface-polling", response_model=InterfacePollingStatus)
+def stop_interface_polling(
+    device_id: uuid.UUID,
+    if_descr: str = Query(min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+    _user: User = Depends(_INTERFACE_POLL_ROLES),
+    tenant_id: uuid.UUID | None = Depends(get_tenant_scope),
+):
+    device = _get_scoped_device(db, device_id, tenant_id)
+    override = (
+        db.query(GnmiInterfacePollingOverride)
+        .filter(
+            GnmiInterfacePollingOverride.device_id == device_id,
+            GnmiInterfacePollingOverride.if_descr == if_descr,
+        )
+        .first()
+    )
+    if override is not None:
+        db.delete(override)
+        db.commit()
+    return _polling_status(device, if_descr, None)
 
 
 @router.post("/devices/{device_id}/credentials")

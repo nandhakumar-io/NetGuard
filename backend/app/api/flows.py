@@ -10,17 +10,23 @@ still shows correct basic 5-tuple/byte-count data here, just nothing
 beyond that. See app.services.flow_service's module docstring for
 detail.
 """
+import uuid
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.core import vm_client
 from app.core.database import get_db
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, get_tenant_scope
+from app.models.device import Device
 from app.models.user import User
 from app.schemas.flow import (
     BandwidthAnomaly,
     BandwidthPoint,
-    FlowRecordRead,
     FlowExporter,
+    FlowRecordRead,
+    InterfaceFlowRecordRead,
     ProtocolShare,
     TopConversation,
     TopPort,
@@ -56,6 +62,54 @@ def get_link_flow_records(
             limit=limit,
             protocol=protocol,
             port=port,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/devices/{device_id}/interfaces/records",
+    response_model=list[InterfaceFlowRecordRead],
+)
+def get_interface_flow_records(
+    device_id: uuid.UUID,
+    if_descr: str = Query(..., min_length=1, max_length=128),
+    minutes: int = Query(15, ge=1, le=1440),
+    limit: int = Query(200, ge=1, le=500),
+    protocol: str | None = Query(None, max_length=16),
+    port: int | None = Query(None, ge=1, le=65535),
+    direction: Literal["all", "inbound", "outbound"] = Query("all"),
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+    tenant_id: uuid.UUID | None = Depends(get_tenant_scope),
+):
+    """Recent flow and sampled-packet summaries attributed to an interface.
+
+    Requires NetFlow/IPFIX/sFlow export with input/output interface indexes;
+    this is not a raw packet capture.
+    """
+    device_query = db.query(Device).filter(Device.id == device_id)
+    if tenant_id is not None:
+        device_query = device_query.filter(Device.tenant_id == tenant_id)
+    device = device_query.first()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    matching_indices = {
+        int(row["if_index"])
+        for row in vm_client.latest_interface_metrics(device.id)
+        if row.get("if_descr") == if_descr and str(row.get("if_index", "")).isdigit()
+    }
+    try:
+        return flow_service.interface_flow_records(
+            db,
+            device_id=device.id,
+            interface_indices=matching_indices,
+            minutes=minutes,
+            limit=limit,
+            protocol=protocol,
+            port=port,
+            direction=direction,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

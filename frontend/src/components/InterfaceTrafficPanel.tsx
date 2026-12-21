@@ -11,7 +11,7 @@ import {
 } from "recharts";
 import { api } from "../lib/api";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { InterfaceTraffic } from "../lib/types";
+import { GnmiInterfacePollingStatus, InterfaceTraffic } from "../lib/types";
 
 const RANGES = [
   { label: "1h", hours: 1 },
@@ -23,6 +23,7 @@ const RANGES = [
 const REFRESH_MS = 30_000;
 // Short windows are watched live (gNMI devices stream sub-minute samples).
 const LIVE_REFRESH_MS = 10_000;
+const POLLING_STATUS_REFRESH_MS = 15_000;
 const STALE_AFTER_MS = 10 * 60 * 1000;
 const IN_COLOR = "#0891b2";
 const OUT_COLOR = "#7c3aed";
@@ -106,8 +107,13 @@ export default function InterfaceTrafficPanel({ deviceId, hostname, ifDescr, onC
   const [error, setError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [view, setView] = useState<"rate" | "util">("rate");
+  const [pollingStatus, setPollingStatus] = useState<GnmiInterfacePollingStatus | null>(null);
+  const [pollingStatusLoading, setPollingStatusLoading] = useState(true);
+  const [pollingBusy, setPollingBusy] = useState(false);
+  const [pollingError, setPollingError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const requestSeq = useRef(0);
+  const pollingStatusSeq = useRef(0);
 
   useFocusTrap(containerRef, true, onClose);
 
@@ -137,10 +143,74 @@ export default function InterfaceTrafficPanel({ deviceId, hostname, ifDescr, onC
     [deviceId, ifDescr, hours]
   );
 
+  const loadPollingStatus = useCallback(() => {
+    const seq = ++pollingStatusSeq.current;
+    api
+      .get<GnmiInterfacePollingStatus>(`/gnmi/devices/${deviceId}/interface-polling`, {
+        params: { if_descr: ifDescr },
+      })
+      .then((res) => {
+        if (seq !== pollingStatusSeq.current) return;
+        setPollingStatus(res.data);
+        setPollingError(null);
+      })
+      .catch((err: any) => {
+        if (seq !== pollingStatusSeq.current) return;
+        setPollingError(err?.response?.data?.detail || "Failed to load gNMI polling status.");
+      })
+      .finally(() => {
+        if (seq === pollingStatusSeq.current) setPollingStatusLoading(false);
+      });
+  }, [deviceId, ifDescr]);
+
+  const startPolling = useCallback(() => {
+    pollingStatusSeq.current += 1;
+    setPollingBusy(true);
+    setPollingError(null);
+    api
+      .post<GnmiInterfacePollingStatus>(`/gnmi/devices/${deviceId}/interface-polling`, {
+        if_descr: ifDescr,
+      })
+      .then((res) => {
+        pollingStatusSeq.current += 1;
+        setPollingStatus(res.data);
+        load(true);
+      })
+      .catch((err: any) => {
+        setPollingError(err?.response?.data?.detail || "Failed to start temporary gNMI polling.");
+      })
+      .finally(() => setPollingBusy(false));
+  }, [deviceId, ifDescr, load]);
+
+  const stopPolling = useCallback(() => {
+    pollingStatusSeq.current += 1;
+    setPollingBusy(true);
+    setPollingError(null);
+    api
+      .delete<GnmiInterfacePollingStatus>(`/gnmi/devices/${deviceId}/interface-polling`, {
+        params: { if_descr: ifDescr },
+      })
+      .then((res) => {
+        pollingStatusSeq.current += 1;
+        setPollingStatus(res.data);
+      })
+      .catch((err: any) => {
+        setPollingError(err?.response?.data?.detail || "Failed to stop temporary gNMI polling.");
+      })
+      .finally(() => setPollingBusy(false));
+  }, [deviceId, ifDescr]);
+
   useEffect(() => {
     setData(null);
     load();
   }, [load]);
+
+  useEffect(() => {
+    setPollingStatusLoading(true);
+    loadPollingStatus();
+    const timer = window.setInterval(loadPollingStatus, POLLING_STATUS_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [loadPollingStatus]);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -225,6 +295,65 @@ export default function InterfaceTrafficPanel({ deviceId, hostname, ifDescr, onC
 
         <div className="p-5 flex flex-col gap-5">
           {error && <p className="text-xs text-riskcrit">{error}</p>}
+
+          <section className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-3">
+            <div className="flex items-start justify-between gap-4 flex-wrap">
+              <div>
+                <h4 className="text-xs font-bold text-navy dark:text-white">
+                  Temporary gNMI bandwidth sampling
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Samples this interface’s bandwidth and utilization every 30 seconds for 10 minutes.
+                  Other interfaces and telemetry remain on their normal schedule.
+                </p>
+                {pollingStatusLoading && (
+                  <p className="text-[11px] text-slate-400 mt-1">Checking gNMI status…</p>
+                )}
+                {!pollingStatusLoading && pollingStatus && !pollingStatus.supports_gnmi && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                    gNMI is not enabled for this device.
+                  </p>
+                )}
+                {!pollingStatusLoading && pollingStatus?.supports_gnmi && !pollingStatus.subscribed && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                    No active gNMI stream is available for this device.
+                  </p>
+                )}
+                {pollingStatus?.active && (
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-1">
+                    {pollingStatus.subscribed
+                      ? `Temporary sampling override is set until ${pollingStatus.expires_at ? new Date(pollingStatus.expires_at).toLocaleTimeString() : "expiry"}.`
+                      : "Temporary sampling is configured but the gNMI stream is not currently connected."}
+                  </p>
+                )}
+              </div>
+              <div className="shrink-0">
+                {!pollingStatusLoading && pollingStatus?.active ? (
+                  <button
+                    onClick={stopPolling}
+                    disabled={pollingBusy}
+                    className="rounded-md border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    {pollingBusy ? "Stopping…" : "Stop sampling"}
+                  </button>
+                ) : (
+                  <button
+                    onClick={startPolling}
+                    disabled={
+                      pollingBusy ||
+                      pollingStatusLoading ||
+                      !pollingStatus?.supports_gnmi ||
+                      !pollingStatus.subscribed
+                    }
+                    className="rounded-md bg-brandblue px-3 py-1.5 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-50"
+                  >
+                    {pollingBusy ? "Starting…" : "Sample for 10 minutes"}
+                  </button>
+                )}
+              </div>
+            </div>
+            {pollingError && <p className="text-[11px] text-riskcrit mt-2">{pollingError}</p>}
+          </section>
 
           {!data && loading && <p className="text-xs text-slate-400">Loading traffic…</p>}
 

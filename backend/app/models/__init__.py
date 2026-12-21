@@ -9,6 +9,7 @@ from app.models.alert_runbook import AlertRunbook  # noqa: F401
 from app.models.alert_snooze import AlertSnooze  # noqa: F401
 from app.models.approval_chain import ChangeRequestApprovalStage  # noqa: F401
 from app.models.approval_delegate import ApprovalDelegate  # noqa: F401
+from app.models.archive_job import ArchiveJob  # noqa: F401
 from app.models.audit_log import AuditLog  # noqa: F401
 from app.models.backup_destination import BackupDestination  # noqa: F401
 from app.models.backup_job import BackupJob  # noqa: F401
@@ -65,6 +66,9 @@ from app.models.git_repo_config import (  # noqa: F401
     GitSyncDirection,
     GitSyncStatus,
 )
+from app.models.gnmi_interface_poll_override import (  # noqa: F401
+    GnmiInterfacePollingOverride,
+)
 from app.models.golden_config import GoldenConfig  # noqa: F401
 from app.models.health_color import HealthColor  # noqa: F401
 from app.models.incident import Incident, IncidentTimelineEvent  # noqa: F401
@@ -119,6 +123,7 @@ from app.models.recurring_maintenance_schedule import (  # noqa: F401
     RecurringMaintenanceSchedule,
 )
 from app.models.refresh_token import RefreshToken  # noqa: F401
+from app.models.retention_policy import RetentionPolicy  # noqa: F401
 from app.models.snapshot import ConfigSnapshot  # noqa: F401
 from app.models.subnet import (  # noqa: F401
     IPAddressState,
@@ -132,8 +137,6 @@ from app.models.syslog_destination import (  # noqa: F401
 )
 from app.models.syslog_message import SyslogMessage, SyslogSeverity  # noqa: F401
 from app.models.tenant import Tenant  # noqa: F401
-from app.models.archive_job import ArchiveJob  # noqa: F401
-from app.models.retention_policy import RetentionPolicy  # noqa: F401
 from app.models.terminal_session_recording import TerminalSessionRecording  # noqa: F401
 from app.models.topology_snapshot import TopologySnapshot  # noqa: F401
 from app.models.user import User, UserRole  # noqa: F401
