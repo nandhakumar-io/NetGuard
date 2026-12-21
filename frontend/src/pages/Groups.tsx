@@ -1081,6 +1081,7 @@ function NamedGroupsPanel({ canManage }: { canManage: boolean }) {
 
 export default function Groups() {
   const [showExcelImport, setShowExcelImport] = useState(false);
+  const [activeTab, setActiveTab] = useState<"hierarchy" | "groups">("hierarchy");
   const { user } = useAuth();
   const canManage = user?.role === "network_admin";
   const [groups, setGroups] = useState<GroupBlock[]>([]);
@@ -1558,8 +1559,8 @@ export default function Groups() {
           )}
           {showExcelImport && (
             <ExcelImportModal
-              title="Import Device Groups from Excel"
-              description="Download the .xlsx template to bulk-create groups, parent hierarchies, and assign existing devices by hostname."
+              title="Import Hierarchy & Groups from Excel"
+              description="Download the .xlsx template with both Physical Hierarchy (Site/Block/DC/Rack/Switch) and Logical Groups sheets."
               templatePath="/device-groups/import/template.xlsx"
               templateFilename="netguard_groups_template.xlsx"
               uploadPath="/device-groups/import/excel"
@@ -1576,18 +1577,63 @@ export default function Groups() {
         </div>
       </div>
 
-      <NamedGroupsPanel canManage={canManage} />
-
-      <div>
-        <div className="flex items-center gap-2 mb-1">
-          <span className="text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 flex items-center gap-1.5">
-            🏛️ Company
-          </span>
+      {/* Segmented Tab Switcher: Physical Hierarchy vs Logical Groups */}
+      <div className="flex items-center justify-between gap-4 flex-wrap border-b border-slate-200 dark:border-slate-700 pb-3">
+        <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1 border border-slate-200 dark:border-slate-700">
+          <button
+            type="button"
+            onClick={() => setActiveTab("hierarchy")}
+            className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${
+              activeTab === "hierarchy"
+                ? "bg-white dark:bg-slate-900 text-navy dark:text-white shadow-sm"
+                : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+            }`}
+          >
+            🏛️ Org / Block / DC / Rack
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("groups")}
+            className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${
+              activeTab === "groups"
+                ? "bg-white dark:bg-slate-900 text-navy dark:text-white shadow-sm"
+                : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+            }`}
+          >
+            🗂️ Logical Groups
+          </button>
         </div>
-        <h2 className="text-lg font-bold text-navy dark:text-white mb-1">Block / Data Center / Rack</h2>
-        <p className="text-sm text-slate-500 dark:text-slate-400 mb-3">
-          Physical & organizational placement — every block can own multiple data centers, and every data center can own multiple racks.{" "}
-          {canManage ? "Drag a device onto a rack to move it." : "Read-only."}
+        {activeTab === "hierarchy" && (
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-navy dark:text-white">Org / Site</span>
+            <span>→</span>
+            <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300">Block</span>
+            <span>→</span>
+            <span className="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300">Data Center</span>
+            <span>→</span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">Rack</span>
+            <span>→</span>
+            <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">Switch</span>
+          </div>
+        )}
+      </div>
+
+      {activeTab === "groups" && (
+        <div className="space-y-4">
+          <div className="rounded-xl bg-blue-50/70 dark:bg-blue-950/20 border border-blue-200/70 dark:border-blue-900/50 px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+            <strong className="text-navy dark:text-white">Logical Groups</strong> let you organize switches across any physical block, data center, or rack — e.g. <em>Core Switches</em>, <em>PoE Cameras</em>, <em>PCI Scope</em>, or dynamic rule-based groups.
+          </div>
+          <NamedGroupsPanel canManage={canManage} />
+        </div>
+      )}
+
+      {activeTab === "hierarchy" && (
+      <div className="flex flex-col gap-5">
+      <div>
+        <h2 className="text-lg font-bold text-navy dark:text-white">Physical Infrastructure Hierarchy</h2>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+          Hierarchical placement across Organization/Site, Blocks, Data Centers, and Racks.{" "}
+          {canManage ? "Drag a switch onto a rack to move it, or import your layout from Excel." : "Read-only."}
         </p>
       </div>
 
@@ -1723,6 +1769,8 @@ export default function Groups() {
             </div>
           </div>
         </div>
+      )}
+      </div>
       )}
 
       {addOpen && (

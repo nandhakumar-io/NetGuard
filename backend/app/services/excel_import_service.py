@@ -182,22 +182,50 @@ def build_devices_template_xlsx() -> bytes:
 
 def build_groups_template_xlsx() -> bytes:
     wb = Workbook()
-    ws = wb.active
-    ws.title = "Groups"
-    headers = ["name", "description", "parent_group", "device_hostnames"]
-    examples = [
-        ["Core Switches", "Primary campus & DC core switches", "", "core-sw-01;core-sw-02"],
-        ["Floor 1 Access", "Edge access switches on Floor 1", "Core Switches", "access-sw-01;access-sw-02"],
-    ]
-    _style_sheet(ws, headers, examples)
+    # Sheet 1: Physical Hierarchy (Org/Site -> Block -> Data Center -> Rack -> Switch)
+    ws_hier = wb.active
+    ws_hier.title = "Hierarchy"
+    _style_sheet(
+        ws_hier,
+        [
+            "site",
+            "block",
+            "data_center",
+            "rack",
+            "rack_position",
+            "device_hostname",
+            "ip_address",
+            "vendor",
+            "device_role",
+            "group_name",
+        ],
+        [
+            ["HQ Campus", "Block A", "DC1", "R01", 42, "core-sw-01", "10.10.0.10", "juniper", "core", "Core Switches"],
+            ["HQ Campus", "Block A", "DC1", "R01", 38, "dist-sw-01", "10.10.0.11", "juniper", "distribution", "Core Switches"],
+            ["HQ Campus", "Block B", "IDF-1", "R02", 24, "access-sw-01", "10.10.1.11", "cisco", "access", "Floor 1 Access"],
+        ],
+    )
+    # Sheet 2: Logical Groups (independent of physical rack layout)
+    ws_grp = wb.create_sheet("Groups")
+    _style_sheet(
+        ws_grp,
+        ["name", "description", "parent_group", "device_hostnames"],
+        [
+            ["Core Switches", "Primary campus & DC core switches", "", "core-sw-01;dist-sw-01"],
+            ["Floor 1 Access", "Edge access switches on Floor 1", "Core Switches", "access-sw-01"],
+        ],
+    )
     _add_instructions_sheet(
         wb,
-        "NetGuard Device Groups Import Template",
+        "NetGuard Hierarchy & Groups Import Template",
         [
-            ("name (required)", "Unique group name. Existing groups with the same name are updated."),
-            ("description", "Optional human-readable description."),
-            ("parent_group", "Optional parent group name (created automatically if referenced before its row)."),
-            ("device_hostnames", "Optional semicolon- or comma-separated list of existing device hostnames to assign."),
+            ("Hierarchy sheet", "Define your physical placement: Site/Org → Block → Data Center → Rack → U-Position → Switch."),
+            ("Hierarchy.device_hostname", "Existing switch is updated & moved into the specified rack/group. New switch is created if ip_address is provided."),
+            ("Hierarchy.rack_position", "Optional rack unit (U) integer (e.g. 42)."),
+            ("Hierarchy.vendor", f"Optional for existing devices. Allowed: {', '.join(v.value for v in DeviceVendor)}"),
+            ("Hierarchy.group_name", "Optional logical group name. Created automatically if it does not exist yet."),
+            ("Groups sheet (optional)", "Define extra logical groups (name, description, parent_group, semicolon-separated device_hostnames)."),
+            ("Tip", "Delete example rows or replace them with your real topology before uploading."),
         ],
     )
     return _wb_to_bytes(wb)
@@ -356,80 +384,171 @@ def import_devices_xlsx(db: Session, file_bytes: bytes) -> dict:
 
 
 def import_groups_xlsx(db: Session, file_bytes: bytes) -> dict:
-    headers, rows = _load_sheet_rows(file_bytes, "Groups")
-    if "name" not in headers:
-        raise ValueError("Excel sheet must include a 'name' column")
+    if len(file_bytes) > MAX_XLSX_BYTES:
+        raise ValueError(f"Excel file too large (max {MAX_XLSX_BYTES // (1024 * 1024)} MB)")
+    wb_check = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+    sheet_names = list(wb_check.sheetnames)
+    wb_check.close()
+
+    has_hierarchy = "Hierarchy" in sheet_names
+    has_groups = "Groups" in sheet_names
+    if not has_hierarchy and not has_groups:
+        # Fallback to first sheet if user renamed it
+        has_groups = True
 
     created: list[str] = []
     updated: list[str] = []
     assigned_devices = 0
+    total_rows = 0
     errors: list[dict] = []
 
     groups_by_name = {g.name.lower(): g for g in db.query(DeviceGroup).all()}
     devices_by_hostname = {d.hostname.lower(): d for d in db.query(Device).all()}
 
-    for row_num, row in rows:
-        name = _cell_str(row.get("name"))
-        if not name:
-            errors.append({"row": row_num, "key": None, "error": "name is required"})
-            continue
-        try:
-            parent_name = _cell_str(row.get("parent_group"))
-            parent_id = None
-            if parent_name and parent_name.lower() != name.lower():
-                parent = groups_by_name.get(parent_name.lower())
-                if parent is None:
-                    parent = DeviceGroup(name=parent_name, group_type="static", is_dynamic=False)
-                    db.add(parent)
-                    db.flush()
-                    groups_by_name[parent_name.lower()] = parent
-                parent_id = parent.id
+    def _get_or_create_group(gname: str) -> DeviceGroup:
+        grp = groups_by_name.get(gname.lower())
+        if grp is None:
+            grp = DeviceGroup(name=gname, group_type="static", is_dynamic=False)
+            db.add(grp)
+            db.flush()
+            groups_by_name[gname.lower()] = grp
+            created.append(f"group:{gname}")
+        return grp
 
-            grp = groups_by_name.get(name.lower())
-            if grp is None:
-                grp = DeviceGroup(
-                    name=name,
-                    description=_cell_str(row.get("description")),
-                    group_type="static",
-                    is_dynamic=False,
-                    parent_group_id=parent_id,
-                )
-                db.add(grp)
-                db.flush()
-                groups_by_name[name.lower()] = grp
-                created.append(name)
-            else:
-                desc = _cell_str(row.get("description"))
-                if desc is not None:
-                    grp.description = desc
-                if parent_id is not None:
-                    grp.parent_group_id = parent_id
-                updated.append(name)
+    # 1. Process Hierarchy sheet (Org/Site -> Block -> DC -> Rack -> Switch)
+    if has_hierarchy:
+        h_headers, h_rows = _load_sheet_rows(file_bytes, "Hierarchy")
+        total_rows += len(h_rows)
+        if "device_hostname" in h_headers or "hostname" in h_headers:
+            for row_num, row in h_rows:
+                hostname = _cell_str(row.get("device_hostname")) or _cell_str(row.get("hostname"))
+                if not hostname:
+                    continue
+                try:
+                    site = _cell_str(row.get("site")) or _cell_str(row.get("org"))
+                    block = _cell_str(row.get("block"))
+                    data_center = _cell_str(row.get("data_center")) or _cell_str(row.get("dc"))
+                    rack = _cell_str(row.get("rack"))
+                    rack_pos_raw = _cell_str(row.get("rack_position"))
+                    rack_pos = int(float(rack_pos_raw)) if rack_pos_raw else None
+                    role = _cell_str(row.get("device_role")) or _cell_str(row.get("role"))
+                    vendor_raw = _cell_str(row.get("vendor"))
+                    vendor = DeviceVendor(vendor_raw.lower()) if vendor_raw else None
+                    group_name = _cell_str(row.get("group_name")) or _cell_str(row.get("group"))
+                    grp_id = _get_or_create_group(group_name).id if group_name else None
 
-            members_raw = _cell_str(row.get("device_hostnames"))
-            if members_raw:
-                missing_hosts = []
-                for host in [h.strip() for h in members_raw.replace(",", ";").split(";") if h.strip()]:
-                    dev = devices_by_hostname.get(host.lower())
-                    if dev is not None:
-                        dev.group_id = grp.id
+                    dev = devices_by_hostname.get(hostname.lower())
+                    ip_val = _cell_str(row.get("ip_address"))
+                    if dev is None:
+                        if not ip_val:
+                            raise ValueError("ip_address is required to create a new switch")
+                        ipaddress.ip_address(ip_val)
+                        dev = Device(
+                            hostname=hostname,
+                            ip_address=ip_val,
+                            vendor=vendor or DeviceVendor.CISCO,
+                            site=site,
+                            block=block,
+                            data_center=data_center,
+                            rack=rack,
+                            rack_position=rack_pos,
+                            device_role=role,
+                            group_id=grp_id,
+                            lifecycle_state=DeviceLifecycleState.PRODUCTION,
+                        )
+                        db.add(dev)
+                        db.flush()
+                        devices_by_hostname[hostname.lower()] = dev
+                        created.append(f"device:{hostname}")
                         assigned_devices += 1
                     else:
-                        missing_hosts.append(host)
-                if missing_hosts:
-                    errors.append(
-                        {
-                            "row": row_num,
-                            "key": name,
-                            "error": f"Unknown device hostname(s) skipped: {', '.join(missing_hosts)}",
-                        }
-                    )
-        except Exception as exc:  # noqa: BLE001
-            errors.append({"row": row_num, "key": name, "error": str(exc)})
+                        if ip_val:
+                            ipaddress.ip_address(ip_val)
+                            dev.ip_address = ip_val
+                        if vendor is not None:
+                            dev.vendor = vendor
+                        if site is not None:
+                            dev.site = site
+                        if block is not None:
+                            dev.block = block
+                        if data_center is not None:
+                            dev.data_center = data_center
+                        if rack is not None:
+                            dev.rack = rack
+                        if rack_pos is not None:
+                            dev.rack_position = rack_pos
+                        if role is not None:
+                            dev.device_role = role
+                        if grp_id is not None:
+                            dev.group_id = grp_id
+                        updated.append(f"device:{hostname}")
+                        assigned_devices += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"row": row_num, "key": f"Hierarchy:{hostname}", "error": str(exc)})
+
+    # 2. Process Logical Groups sheet
+    if has_groups:
+        headers, rows = _load_sheet_rows(file_bytes, "Groups")
+        total_rows += len(rows)
+        if "name" not in headers and not has_hierarchy:
+            raise ValueError("Excel sheet must include a 'Hierarchy' sheet or a 'Groups' sheet with a 'name' column")
+        if "name" in headers:
+            for row_num, row in rows:
+                name = _cell_str(row.get("name"))
+                if not name:
+                    errors.append({"row": row_num, "key": None, "error": "name is required"})
+                    continue
+                try:
+                    parent_name = _cell_str(row.get("parent_group"))
+                    parent_id = None
+                    if parent_name and parent_name.lower() != name.lower():
+                        parent_id = _get_or_create_group(parent_name).id
+
+                    grp = groups_by_name.get(name.lower())
+                    if grp is None:
+                        grp = DeviceGroup(
+                            name=name,
+                            description=_cell_str(row.get("description")),
+                            group_type="static",
+                            is_dynamic=False,
+                            parent_group_id=parent_id,
+                        )
+                        db.add(grp)
+                        db.flush()
+                        groups_by_name[name.lower()] = grp
+                        created.append(name)
+                    else:
+                        desc = _cell_str(row.get("description"))
+                        if desc is not None:
+                            grp.description = desc
+                        if parent_id is not None:
+                            grp.parent_group_id = parent_id
+                        updated.append(name)
+
+                    members_raw = _cell_str(row.get("device_hostnames"))
+                    if members_raw:
+                        missing_hosts = []
+                        for host in [h.strip() for h in members_raw.replace(",", ";").split(";") if h.strip()]:
+                            dev = devices_by_hostname.get(host.lower())
+                            if dev is not None:
+                                dev.group_id = grp.id
+                                assigned_devices += 1
+                            else:
+                                missing_hosts.append(host)
+                        if missing_hosts:
+                            errors.append(
+                                {
+                                    "row": row_num,
+                                    "key": name,
+                                    "error": f"Unknown device hostname(s) skipped: {', '.join(missing_hosts)}",
+                                }
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"row": row_num, "key": name, "error": str(exc)})
 
     db.commit()
     return {
-        "total_rows": len(rows),
+        "total_rows": total_rows,
         "created": created,
         "updated": updated,
         "assigned_devices": assigned_devices,
