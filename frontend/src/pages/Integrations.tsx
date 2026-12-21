@@ -7,6 +7,7 @@ import { NotificationSettings, NotificationTestResult, WebhookEndpoint, WebhookT
 import { EmptyState } from "../components/EmptyState";
 import PasswordInput from "../components/PasswordInput";
 import RemoteSyslogServersPanel from "../components/RemoteSyslogServersPanel";
+import GatewayPollingSettingsPanel from "../components/GatewayPollingSettingsPanel";
 
 // --- Types (kept local -- these features are small enough not to warrant
 // new entries in lib/types.ts's shared type set) -----------------------
@@ -148,7 +149,7 @@ function CopyField({ label, value }: { label: string; value: string }) {
   );
 }
 
-type IntegrationTabId = "chatops" | "notifications" | "syslog" | "gitops" | "digests";
+type IntegrationTabId = "chatops" | "notifications" | "syslog" | "gitops" | "digests" | "polling";
 
 const INTEGRATION_TABS: { id: IntegrationTabId; label: string; blurb: string; icon: React.ReactNode }[] = [
   {
@@ -201,6 +202,16 @@ const INTEGRATION_TABS: { id: IntegrationTabId; label: string; blurb: string; ic
       </svg>
     ),
   },
+  {
+    id: "polling",
+    label: "SNMP Polling",
+    blurb: "Gateway concurrency",
+    icon: (
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M4 19V5m0 14h16" /><path d="M8 15l3-4 3 2 5-7" />
+      </svg>
+    ),
+  },
 ];
 
 export default function IntegrationsPage() {
@@ -223,7 +234,7 @@ export default function IntegrationsPage() {
           scroll before you ever reach GitOps). Each section is still its
           own self-contained component; we just mount one at a time. */}
       <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-700 overflow-x-auto no-scrollbar">
-        {INTEGRATION_TABS.map((t) => {
+        {INTEGRATION_TABS.filter((t) => t.id !== "polling" || user?.is_msp_staff).map((t) => {
           const active = tab === t.id;
           return (
             <button
@@ -260,6 +271,7 @@ export default function IntegrationsPage() {
       <div className={tab === "digests" ? "flex flex-col gap-8" : "hidden"}>
         <DigestsSection canManage={canManage} />
       </div>
+      {tab === "polling" && user?.is_msp_staff && <GatewayPollingSettingsPanel />}
     </div>
   );
 }

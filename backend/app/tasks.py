@@ -430,12 +430,14 @@ def run_nightly_drift_sweep_task() -> int:
 # so an unreachable/slow device can't delay the rest of the fleet's poll,
 # scheduled every settings.SNMP_POLL_INTERVAL_SECONDS via Celery beat.
 
+SNMP_POLL_TASK_SOFT_TIME_LIMIT_SECONDS = 150
+SNMP_POLL_TASK_HARD_TIME_LIMIT_SECONDS = 180
 
 @celery_app.task(
     name="app.tasks.snmp_poll_task",
     bind=True,
-    soft_time_limit=90,
-    time_limit=120,
+    soft_time_limit=SNMP_POLL_TASK_SOFT_TIME_LIMIT_SECONDS,
+    time_limit=SNMP_POLL_TASK_HARD_TIME_LIMIT_SECONDS,
     # Retry on unexpected infra errors only (DB hiccup, transient broker drop),
     # not "the device didn't answer", which is expected fleet noise.
     autoretry_for=(Exception,),
@@ -464,12 +466,15 @@ def snmp_poll_task(self, device_id: str) -> str:
             # dispatch to the Device Gateway instead, same pattern as
             # every other device-facing operation.
             if settings.DEVICE_GATEWAY_ENABLED:
+                timeout_seconds = device_job_service.snmp_job_response_timeout_seconds()
                 job_result = device_job_service.submit_job_sync(
                     tenant_id=str(device.tenant_id),
                     device_id=str(device.id),
                     operation=DeviceOperation.SNMP_POLL,
                     params={},
                     requested_by="system:snmp-poll",
+                    timeout_seconds=timeout_seconds,
+                    ttl_seconds=int(timeout_seconds + 60),
                 )
                 import json
                 metric = json.loads(job_result.output) if job_result.output else {}
@@ -713,7 +718,10 @@ def run_snmp_poll_sweep_task() -> int:
     jitter_max = max(0, settings.SNMP_POLL_JITTER_SECONDS)
     enqueued = 0
     for device_id, interval in due_devices:
-        lock_ttl = max(60, min(interval, 180) + jitter_max)
+        lock_ttl = max(
+            SNMP_POLL_TASK_HARD_TIME_LIMIT_SECONDS + 30,
+            min(interval, 180) + jitter_max,
+        )
         if not redis_cache.acquire_inflight_lock(f"poll:snmp:{device_id}", ttl_seconds=lock_ttl):
             continue
         countdown = random.uniform(0, jitter_max) if jitter_max else 0

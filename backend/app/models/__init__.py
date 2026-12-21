@@ -47,6 +47,7 @@ from app.models.device import (  # noqa: F401
     DeviceVendor,
     SnmpVersion,
 )
+from app.models.device_gateway_settings import DeviceGatewaySettings  # noqa: F401
 from app.models.device_group import DeviceGroup  # noqa: F401
 from app.models.device_metric import DeviceMetric  # noqa: F401
 from app.models.device_status_history import DeviceStatusHistory  # noqa: F401

@@ -19,6 +19,7 @@ from app.api import (
     config_templates,
     dashboard,
     deployments,
+    device_gateway_settings,
     device_groups,
     devices,
     drift,
@@ -46,13 +47,13 @@ from app.api import (
     rag_chat,
     recurring_maintenance_schedules,
     reports,
+    retention,
     secrets_rotation,
     sso,
     syslog,
     tenant_digest,
     terminal,
     terminal_recordings,
-    retention,
     topology,
     user_management,
     webhooks,
@@ -66,6 +67,7 @@ api_router.include_router(sso.router)
 api_router.include_router(keycloak_sso.router)
 api_router.include_router(health.router)
 api_router.include_router(devices.router)
+api_router.include_router(device_gateway_settings.router)
 api_router.include_router(device_groups.router)
 api_router.include_router(global_search.router)
 api_router.include_router(alert_snoozes.router)

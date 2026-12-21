@@ -2,7 +2,7 @@ import datetime
 import enum
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.device import (
     DeviceLifecycleState,
@@ -545,6 +545,47 @@ class BulkDeviceActionResult(BaseModel):
     failed: dict[str, str] = Field(default_factory=dict)  # device_id (str) -> error message
     detail: str | None = None
     change_request_id: uuid.UUID | None = None
+
+
+class BulkDiagnosticOperation(str, enum.Enum):
+    GET_FACTS = "get_facts"
+    GET_BGP_NEIGHBORS = "get_bgp_neighbors"
+    GET_OSPF_NEIGHBORS = "get_ospf_neighbors"
+    GET_VPN_STATUS = "get_vpn_status"
+
+
+class BulkDiagnosticRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device_ids: list[uuid.UUID] = Field(min_length=1, max_length=10)
+    operation: BulkDiagnosticOperation
+
+    @field_validator("device_ids")
+    @classmethod
+    def device_ids_must_be_unique(cls, value: list[uuid.UUID]) -> list[uuid.UUID]:
+        if len(set(value)) != len(value):
+            raise ValueError("device_ids must not contain duplicates")
+        return value
+
+
+class BulkDiagnosticDeviceResult(BaseModel):
+    device_id: uuid.UUID
+    hostname: str | None = None
+    success: bool
+    output: str = ""
+    error: str | None = None
+    executed_at: str | None = None
+    protocol: str | None = None
+    execution_time_ms: float | None = None
+    output_truncated: bool = False
+
+
+class BulkDiagnosticResponse(BaseModel):
+    operation: BulkDiagnosticOperation
+    requested_count: int
+    succeeded_count: int
+    failed_count: int
+    results: list[BulkDiagnosticDeviceResult]
 
 
 class DeviceDiscoveryResult(BaseModel):

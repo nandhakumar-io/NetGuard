@@ -42,6 +42,7 @@ import InterfaceTrafficPanel, { formatBitrate } from "../components/InterfaceTra
 import SshCredentialsModal from "../components/SshCredentialsModal";
 import BulkRotateCredentialsModal from "../components/BulkRotateCredentialModal";
 import BulkEditDeviceModal from "../components/BulkEditDeviceModal";
+import BulkDiagnosticsModal from "../components/BulkDiagnosticsModal";
 import { ImpactClassificationBadge, ImpactClassification } from "../components/ImpactClassificationBadge";
 import { VENDOR_CATALOG, getEffectiveCapabilities } from "../lib/deviceCatalog";
 
@@ -2491,6 +2492,7 @@ export default function Devices() {
   const [bulkRoleValue, setBulkRoleValue] = useState("");
   const [showBulkRotateModal, setShowBulkRotateModal] = useState(false);
   const [showBulkEditModal, setShowBulkEditModal] = useState(false);
+  const [showBulkDiagnosticsModal, setShowBulkDiagnosticsModal] = useState(false);
 
   const toggleSelected = (id: string) => {
     setSelectedIds((prev) => {
@@ -4180,6 +4182,18 @@ export default function Devices() {
           >
             Clear
           </button>
+          <button
+            type="button"
+            onClick={() => setShowBulkDiagnosticsModal(true)}
+            disabled={bulkBusy || selectedIds.size > 10}
+            title={selectedIds.size > 10 ? "Select no more than 10 devices per diagnostic run" : "Run a vetted read-only diagnostic"}
+            className="text-xs font-semibold bg-blue-500/30 hover:bg-blue-500/50 px-3 py-1.5 rounded-full disabled:opacity-40"
+          >
+            Run diagnostics
+          </button>
+          {selectedIds.size > 10 && (
+            <span className="text-xs text-amber-200">Select up to 10 devices for diagnostics</span>
+          )}
 
           <div className="w-px self-stretch bg-white/15" />
 
@@ -5154,6 +5168,13 @@ export default function Devices() {
               setBulkError(result.failures.length ? `Bulk edit errors: ${result.failures.join("; ")}` : null);
               load();
             }}
+          />
+        )}
+
+        {showBulkDiagnosticsModal && (
+          <BulkDiagnosticsModal
+            devices={devices.filter((device) => selectedIds.has(device.id))}
+            onClose={() => setShowBulkDiagnosticsModal(false)}
           />
         )}
       </>

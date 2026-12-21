@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import json
 import logging
@@ -47,6 +48,10 @@ from app.schemas.device import (
     BulkDeviceAction,
     BulkDeviceActionRequest,
     BulkDeviceActionResult,
+    BulkDiagnosticDeviceResult,
+    BulkDiagnosticOperation,
+    BulkDiagnosticRequest,
+    BulkDiagnosticResponse,
     CloudCredentialsUpdate,
     ConnectionDiagnosticStep,
     ConnectionTestAndFixResult,
@@ -623,6 +628,103 @@ def import_devices_csv(
             ),
         )
     return result
+
+
+@router.post("/bulk/diagnostics", response_model=BulkDiagnosticResponse)
+async def bulk_device_diagnostics(
+    payload: BulkDiagnosticRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(UserRole.NETWORK_ADMIN, UserRole.NETWORK_ENGINEER, UserRole.NOC_ENGINEER)
+    ),
+    tenant_id=Depends(get_tenant_scope),
+):
+    """Runs an allowlisted read-only Device Gateway operation on up to ten devices."""
+    from app.schemas.device_job import DeviceOperation
+    from app.services import device_job_service
+    from app.services.device_job_service import (
+        DeviceJobFailedError,
+        DeviceJobTimeoutError,
+    )
+
+    operation_map = {
+        BulkDiagnosticOperation.GET_FACTS: DeviceOperation.GET_FACTS,
+        BulkDiagnosticOperation.GET_BGP_NEIGHBORS: DeviceOperation.GET_BGP_NEIGHBORS,
+        BulkDiagnosticOperation.GET_OSPF_NEIGHBORS: DeviceOperation.GET_OSPF_NEIGHBORS,
+        BulkDiagnosticOperation.GET_VPN_STATUS: DeviceOperation.GET_VPN_STATUS,
+    }
+    query = db.query(Device).filter(Device.id.in_(payload.device_ids))
+    if tenant_id is not None:
+        query = query.filter(Device.tenant_id == tenant_id)
+    devices = {device.id: device for device in query.all()}
+    semaphore = asyncio.Semaphore(5)
+
+    async def execute(device: Device) -> BulkDiagnosticDeviceResult:
+        async with semaphore:
+            try:
+                job_result = await device_job_service.submit_job(
+                    tenant_id=str(device.tenant_id),
+                    device_id=str(device.id),
+                    operation=operation_map[payload.operation],
+                    params={},
+                    requested_by=str(current_user.id),
+                    timeout_seconds=20,
+                )
+                output = job_result.output or ""
+                output_truncated = len(output) > 20_000
+                return BulkDiagnosticDeviceResult(
+                    device_id=device.id,
+                    hostname=device.hostname,
+                    success=job_result.success,
+                    output=output[:20_000],
+                    error=job_result.error,
+                    executed_at=job_result.executed_at,
+                    protocol=job_result.protocol,
+                    execution_time_ms=job_result.execution_time_ms,
+                    output_truncated=output_truncated,
+                )
+            except DeviceJobTimeoutError as exc:
+                error = str(exc) or "Device Gateway timed out"
+            except DeviceJobFailedError as exc:
+                error = exc.error or "Device operation failed"
+            except Exception:
+                logger.exception("Bulk diagnostic failed unexpectedly for device %s", device.id)
+                error = "Unexpected diagnostic error; see API logs"
+            return BulkDiagnosticDeviceResult(
+                device_id=device.id,
+                hostname=device.hostname,
+                success=False,
+                error=error,
+            )
+
+    async def execute_or_report_missing(device_id: uuid.UUID) -> BulkDiagnosticDeviceResult:
+        device = devices.get(device_id)
+        if device is None:
+            return BulkDiagnosticDeviceResult(
+                device_id=device_id,
+                success=False,
+                error="Device not found or outside your tenant",
+            )
+        return await execute(device)
+
+    results = await asyncio.gather(*(execute_or_report_missing(device_id) for device_id in payload.device_ids))
+    succeeded_count = sum(result.success for result in results)
+    failed_count = len(results) - succeeded_count
+    audit_service.record_event(
+        db,
+        actor=current_user.email,
+        tenant_id=current_user.tenant_id,
+        action=f"Bulk diagnostic: {payload.operation.value}",
+        result="Success" if failed_count == 0 else ("Partial" if succeeded_count else "Failed"),
+        detail=f"{succeeded_count} succeeded, {failed_count} failed out of {len(results)} selected device(s).",
+    )
+    return BulkDiagnosticResponse(
+        operation=payload.operation,
+        requested_count=len(results),
+        succeeded_count=succeeded_count,
+        failed_count=failed_count,
+        results=results,
+    )
 
 
 @router.post("/bulk", response_model=BulkDeviceActionResult)

@@ -36,6 +36,7 @@ const ROLE_DEFAULT_ACCESS: Record<string, string[]> = {
 };
 
 function canSeePage(user: CurrentUser | null, to: string): boolean {
+  if (to === "/integrations" && user?.is_msp_staff) return true;
   // MSP staff can now also view/delete terminal session recordings
   // (any functional role -- see backend app.api.terminal_recordings.
   // _reviewer_only/_deleter_only), without needing a per-page permission grant.

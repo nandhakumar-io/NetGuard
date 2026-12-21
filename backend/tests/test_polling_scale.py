@@ -87,12 +87,15 @@ def test_snmp_sweep_respects_per_device_override(db_session):
 
     with patch("app.tasks.SessionLocal", return_value=db_session), patch.object(
         db_session, "close", lambda: None
-    ), patch("app.tasks.snmp_poll_task.apply_async") as mock_apply:
+    ), patch("app.services.redis_cache.acquire_inflight_lock", return_value=True) as mock_lock, patch(
+        "app.tasks.snmp_poll_task.apply_async"
+    ) as mock_apply:
         enqueued = tasks.run_snmp_poll_sweep_task()
 
     assert enqueued == 1
     _, kwargs = mock_apply.call_args
     assert kwargs["args"] == [str(tight.id)]
+    assert mock_lock.call_args.kwargs["ttl_seconds"] >= tasks.SNMP_POLL_TASK_HARD_TIME_LIMIT_SECONDS + 30
 
 
 def test_snmp_sweep_jitter_disabled_gives_zero_countdown(db_session):

@@ -1381,11 +1381,14 @@ def poll_device_via_gateway_or_inprocess(db: Session, device: "Device", requeste
     from app.services import device_job_service
     from app.services.device_job_service import DeviceOperation
 
+    timeout_seconds = device_job_service.snmp_job_response_timeout_seconds()
     job_result = device_job_service.submit_job_sync(
         tenant_id=str(device.tenant_id),
         device_id=str(device.id),
         operation=DeviceOperation.SNMP_POLL,
         params={},
         requested_by=requested_by,
+        timeout_seconds=timeout_seconds,
+        ttl_seconds=int(timeout_seconds + 60),
     )
     return json.loads(job_result.output) if job_result.output else {}

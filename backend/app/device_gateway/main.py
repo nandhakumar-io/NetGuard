@@ -24,6 +24,11 @@ import nats
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.device_gateway import executor, terminal_executor, validator
+from app.models.device_gateway_settings import (
+    MAX_CONFIGURABLE_POLL_CONCURRENCY,
+    SETTINGS_ROW_ID,
+    DeviceGatewaySettings,
+)
 from app.schemas.device_job import DeviceJobRequest, DeviceJobResult, DeviceOperation
 from app.schemas.terminal_job import (
     TERMINAL_OPEN_SUBJECT,
@@ -48,11 +53,64 @@ MAX_CONCURRENT_TERMINALS = 20
 # SNMP sweep never stalls urgent deploys/rollbacks (and vice versa).
 MAX_CONCURRENT_POLL_JOBS = max(1, int(getattr(settings, "DEVICE_GATEWAY_MAX_CONCURRENT_POLLS", 32)))
 MAX_CONCURRENT_JOBS = max(1, int(getattr(settings, "DEVICE_GATEWAY_MAX_CONCURRENT_EXEC_JOBS", 16)))
+POLL_CONCURRENCY_REFRESH_SECONDS = 5
+
+
+class AdjustableSemaphore:
+    def __init__(self, limit: int):
+        self._limit = max(1, int(limit))
+        self._active = 0
+        self._condition = asyncio.Condition()
+
+    async def __aenter__(self):
+        async with self._condition:
+            await self._condition.wait_for(lambda: self._active < self._limit)
+            self._active += 1
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        async with self._condition:
+            self._active -= 1
+            self._condition.notify_all()
+
+    async def set_limit(self, limit: int) -> None:
+        async with self._condition:
+            self._limit = max(1, min(int(limit), MAX_CONFIGURABLE_POLL_CONCURRENCY))
+            self._condition.notify_all()
+
+
+def _read_poll_concurrency_limit() -> int | None:
+    db = SessionLocal()
+    try:
+        row = db.get(DeviceGatewaySettings, SETTINGS_ROW_ID)
+        configured_limit = row.max_concurrent_polls if row else MAX_CONCURRENT_POLL_JOBS
+        return max(
+            1,
+            min(configured_limit, MAX_CONCURRENT_POLL_JOBS, MAX_CONFIGURABLE_POLL_CONCURRENCY),
+        )
+    except Exception:
+        logger.exception("device_gateway: unable to read poll concurrency setting")
+        return None
+    finally:
+        db.close()
+
+
+async def _refresh_poll_concurrency(poll_semaphore: AdjustableSemaphore, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=POLL_CONCURRENCY_REFRESH_SECONDS)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+        limit = _read_poll_concurrency_limit()
+        if limit is not None:
+            await poll_semaphore.set_limit(limit)
 
 
 async def _handle_message(
     msg,
-    poll_semaphore: asyncio.Semaphore,
+    poll_semaphore: AdjustableSemaphore,
     exec_semaphore: asyncio.Semaphore,
     job_pool: ThreadPoolExecutor,
     nc,
@@ -210,7 +268,8 @@ async def run() -> None:
     settings.validate_production_secrets() if hasattr(settings, "validate_production_secrets") else None
 
     nc = await nats.connect(servers=[settings.NATS_URL], name="netguard-device-gateway")
-    poll_semaphore = asyncio.Semaphore(MAX_CONCURRENT_POLL_JOBS)
+    initial_poll_limit = _read_poll_concurrency_limit()
+    poll_semaphore = AdjustableSemaphore(initial_poll_limit or MAX_CONCURRENT_POLL_JOBS)
     exec_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
     terminal_semaphore = asyncio.Semaphore(MAX_CONCURRENT_TERMINALS)
     job_pool = ThreadPoolExecutor(
@@ -241,6 +300,7 @@ async def run() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
 
+    poll_settings_task = asyncio.create_task(_refresh_poll_concurrency(poll_semaphore, stop))
     gnmi_started = False
     try:
         if settings.GNMI_INPROCESS_STREAMING_ENABLED:
@@ -255,6 +315,11 @@ async def run() -> None:
             from app.services.gnmi_service import stop_gnmi_supervisor
 
             await stop_gnmi_supervisor()
+        poll_settings_task.cancel()
+        try:
+            await poll_settings_task
+        except asyncio.CancelledError:
+            pass
         await sub.unsubscribe()
         await terminal_sub.unsubscribe()
         await nc.drain()

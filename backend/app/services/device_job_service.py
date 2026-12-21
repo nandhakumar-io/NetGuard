@@ -52,6 +52,11 @@ JOBS_RESULT_SUBJECT_PREFIX = "jobs.result"  # + "." + job_id, so each waiter onl
 DEFAULT_JOB_TTL_SECONDS = 120
 
 
+def snmp_job_response_timeout_seconds() -> float:
+    """Wait past the Gateway execution deadline before declaring an SNMP job unavailable."""
+    return max(30.0, float(settings.DEVICE_GATEWAY_JOB_TIMEOUT_SECONDS) + 20.0)
+
+
 class DeviceJobTimeoutError(Exception):
     pass
 

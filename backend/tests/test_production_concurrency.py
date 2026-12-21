@@ -326,6 +326,35 @@ def test_device_job_service_fails_fast_when_nats_unreachable():
             )
 
 
+def test_snmp_poll_waits_past_gateway_deadline(db_session):
+    device = Device(
+        hostname="slow-snmp",
+        ip_address="10.0.0.10",
+        vendor=DeviceVendor.CISCO,
+        supports_snmp=True,
+    )
+    db_session.add(device)
+    db_session.commit()
+    captured: dict = {}
+
+    def _fake_submit(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(output='{"health_color":"green"}')
+
+    with (
+        patch("app.tasks.SessionLocal", return_value=db_session),
+        patch.object(db_session, "close", lambda: None),
+        patch.object(settings, "DEVICE_GATEWAY_ENABLED", True),
+        patch.object(settings, "DEVICE_GATEWAY_JOB_TIMEOUT_SECONDS", 75.0),
+        patch.object(device_job_service, "submit_job_sync", side_effect=_fake_submit),
+        patch.object(redis_cache, "release_inflight_lock"),
+    ):
+        assert tasks.snmp_poll_task(str(device.id)) == "green"
+
+    assert captured["timeout_seconds"] == 95.0
+    assert captured["ttl_seconds"] == 155
+
+
 def test_snmp_walk_respects_custom_high_max_rows_for_institutional_wlcs():
     row_counter = 0
 
@@ -428,6 +457,28 @@ def test_device_gateway_subscribes_with_nats_queue_groups():
     asyncio.run(_run_and_stop())
     assert (gw_main.JOBS_REQUEST_SUBJECT, "netguard-device-gateway") in subscriptions
     assert (gw_main.TERMINAL_OPEN_SUBJECT, "netguard-device-gateway-terminal") in subscriptions
+
+
+def test_gateway_poll_semaphore_applies_runtime_limit_changes():
+    async def _scenario():
+        limiter = gw_main.AdjustableSemaphore(2)
+        await limiter.__aenter__()
+        await limiter.__aenter__()
+        await limiter.set_limit(1)
+
+        waiting_job = asyncio.create_task(limiter.__aenter__())
+        await asyncio.sleep(0)
+        assert not waiting_job.done()
+
+        await limiter.__aexit__(None, None, None)
+        await asyncio.sleep(0)
+        assert not waiting_job.done()
+
+        await limiter.__aexit__(None, None, None)
+        await asyncio.wait_for(waiting_job, timeout=1)
+        await limiter.__aexit__(None, None, None)
+
+    asyncio.run(_scenario())
 
 
 def test_snmp_getbulk_batches_multiple_rows_and_falls_back_cleanly():

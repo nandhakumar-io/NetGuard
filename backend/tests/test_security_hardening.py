@@ -20,10 +20,13 @@ from app.core.database import Base, get_db
 from app.core.deps import get_current_user
 from app.main import app
 from app.models.device import Device, DeviceVendor
+from app.models.device_gateway_settings import SETTINGS_ROW_ID, DeviceGatewaySettings
 from app.models.tenant import Tenant
 from app.models.user import User, UserRole
 from app.schemas.device import DeviceUpdate
-from app.services import capture_service
+from app.schemas.device_job import DeviceJobResult
+from app.services import capture_service, device_job_service
+from app.services.device_job_service import DeviceJobFailedError
 
 
 @pytest.fixture()
@@ -184,6 +187,126 @@ def test_bulk_credential_rotation_is_limited_to_user_tenant(test_env):
     assert db.get(Device, uuid.UUID(own_id)).ssh_password_encrypted
     assert db.get(Device, uuid.UUID(other_id)).ssh_password_encrypted is None
     db.close()
+
+
+def test_bulk_diagnostics_are_bounded_and_reject_arbitrary_commands(test_env):
+    client, _Session, tenant = test_env
+    app.dependency_overrides[get_current_user] = lambda: _make_user(UserRole.NOC_ENGINEER, tenant.id)
+
+    over_limit = client.post(
+        "/api/v1/devices/bulk/diagnostics",
+        json={"device_ids": [str(uuid.uuid4()) for _ in range(11)], "operation": "get_facts"},
+    )
+    arbitrary_command = client.post(
+        "/api/v1/devices/bulk/diagnostics",
+        json={
+            "device_ids": [str(uuid.uuid4())],
+            "operation": "get_facts",
+            "command": "show running-config",
+        },
+    )
+    mutating_operation = client.post(
+        "/api/v1/devices/bulk/diagnostics",
+        json={"device_ids": [str(uuid.uuid4())], "operation": "deploy_config"},
+    )
+
+    assert over_limit.status_code == 422
+    assert arbitrary_command.status_code == 422
+    assert mutating_operation.status_code == 422
+
+
+def test_bulk_diagnostics_is_tenant_scoped_and_reports_partial_results(test_env, monkeypatch):
+    client, Session, tenant = test_env
+    other_tenant = Tenant(id=uuid.uuid4(), name="Other", slug="other")
+    db = Session()
+    db.add(other_tenant)
+    own_success = Device(
+        id=uuid.uuid4(),
+        hostname="own-success",
+        ip_address="10.1.1.1",
+        vendor=DeviceVendor.CISCO,
+        tenant_id=tenant.id,
+    )
+    own_failure = Device(
+        id=uuid.uuid4(),
+        hostname="own-failure",
+        ip_address="10.1.1.2",
+        vendor=DeviceVendor.CISCO,
+        tenant_id=tenant.id,
+    )
+    other_device = Device(
+        id=uuid.uuid4(),
+        hostname="other-tenant",
+        ip_address="10.2.2.2",
+        vendor=DeviceVendor.JUNIPER,
+        tenant_id=other_tenant.id,
+    )
+    db.add_all([own_success, own_failure, other_device])
+    db.commit()
+    ids = [str(own_success.id), str(own_failure.id), str(other_device.id)]
+    db.close()
+
+    calls: list[str] = []
+
+    async def fake_submit_job(**kwargs):
+        calls.append(kwargs["device_id"])
+        if kwargs["device_id"] == str(own_failure.id):
+            raise DeviceJobFailedError("device unavailable")
+        return DeviceJobResult(
+            job_id="job-1",
+            success=True,
+            output="x" * 20_001,
+            executed_at="2025-01-01T00:00:00Z",
+            protocol="ssh",
+            execution_time_ms=12.5,
+        )
+
+    monkeypatch.setattr(device_job_service, "submit_job", fake_submit_job)
+    app.dependency_overrides[get_current_user] = lambda: _make_user(UserRole.NOC_ENGINEER, tenant.id)
+    response = client.post(
+        "/api/v1/devices/bulk/diagnostics",
+        json={"device_ids": ids, "operation": "get_facts"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["succeeded_count"] == 1
+    assert payload["failed_count"] == 2
+    assert set(calls) == {str(own_success.id), str(own_failure.id)}
+    results = {result["device_id"]: result for result in payload["results"]}
+    assert results[str(own_success.id)]["output_truncated"] is True
+    assert len(results[str(own_success.id)]["output"]) == 20_000
+    assert results[str(own_failure.id)]["error"] == "device unavailable"
+    assert results[str(other_device.id)]["error"] == "Device not found or outside your tenant"
+
+
+def test_gateway_poll_concurrency_is_global_and_msp_staff_only(test_env):
+    client, Session, tenant = test_env
+    tenant_admin = _make_user(UserRole.NETWORK_ADMIN, tenant.id)
+    app.dependency_overrides[get_current_user] = lambda: tenant_admin
+
+    endpoint = "/api/v1/device-gateway-settings/snmp-polling"
+    assert client.get(endpoint).status_code == 403
+
+    msp_admin = _make_user(UserRole.NETWORK_ADMIN, tenant.id)
+    msp_admin.is_msp_staff = True
+    app.dependency_overrides[get_current_user] = lambda: msp_admin
+
+    initial = client.get(endpoint)
+    assert initial.status_code == 200
+    assert initial.json()["max_concurrent_polls"] == 32
+
+    updated = client.put(endpoint, json={"max_concurrent_polls": 8})
+    assert updated.status_code == 200
+    assert updated.json()["effective_max_concurrent_polls"] == 8
+
+    db = Session()
+    row = db.get(DeviceGatewaySettings, SETTINGS_ROW_ID)
+    assert row.max_concurrent_polls == 8
+    db.close()
+
+    invalid = client.put(endpoint, json={"max_concurrent_polls": 33})
+    assert invalid.status_code == 422
 
 
 def test_device_update_is_limited_to_user_tenant(test_env):
