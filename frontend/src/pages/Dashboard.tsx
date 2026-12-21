@@ -271,6 +271,7 @@ export default function Dashboard() {
   // --- Per-device metric history selector (replaces fleet-average graph) ---
   const [devices, setDevices] = useState<Device[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [historyDeviceSearch, setHistoryDeviceSearch] = useState("");
   const [historyHours, setHistoryHours] = useState<number>(24);
   const [historyMode, setHistoryMode] = useState<"preset" | "custom">("preset");
   const [customStartAt, setCustomStartAt] = useState(() => formatLocalDateTimeInput(new Date(Date.now() - 60 * 60_000)));
@@ -462,6 +463,14 @@ export default function Dashboard() {
     () => devices.find((d) => d.id === selectedDeviceId) || null,
     [devices, selectedDeviceId]
   );
+  const filteredHistoryDevices = useMemo(() => {
+    const query = historyDeviceSearch.trim().toLowerCase();
+    if (!query) return devices;
+    return devices.filter((device) =>
+      [device.hostname, device.ip_address, device.site, device.device_type, device.vendor, device.platform]
+        .some((value) => value?.toLowerCase().includes(query))
+    );
+  }, [devices, historyDeviceSearch]);
   const historyWindowHours =
     historyMode === "custom" && appliedCustomRange
       ? (Date.parse(appliedCustomRange.end_at) - Date.parse(appliedCustomRange.start_at)) / 3_600_000
@@ -668,6 +677,14 @@ export default function Dashboard() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    type="search"
+                    value={historyDeviceSearch}
+                    onChange={(e) => setHistoryDeviceSearch(e.target.value)}
+                    aria-label="Search devices for metric history"
+                    placeholder="Search name, IP, or site…"
+                    className="h-8 w-44 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 px-2.5 outline-none focus:ring-2 focus:ring-brandblue/40"
+                  />
                   <select
                     value={selectedDeviceId}
                     onChange={(e) => setSelectedDeviceId(e.target.value)}
@@ -675,12 +692,24 @@ export default function Dashboard() {
                     className="h-8 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 px-2.5 max-w-[210px] outline-none focus:ring-2 focus:ring-brandblue/40"
                   >
                     {devices.length === 0 && <option value="">No devices</option>}
-                    {devices.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.status === "online" ? "● " : "○ "}
-                        {d.hostname}
-                      </option>
-                    ))}
+                    {selectedDevice && !filteredHistoryDevices.some((device) => device.id === selectedDevice.id) && (
+                      <optgroup label="Current selection">
+                        <option value={selectedDevice.id}>{selectedDevice.hostname}</option>
+                      </optgroup>
+                    )}
+                    {filteredHistoryDevices.length > 0 && (
+                      <optgroup label={historyDeviceSearch.trim() ? "Matching devices" : "Devices"}>
+                        {filteredHistoryDevices.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.status === "online" ? "● " : "○ "}
+                            {d.hostname}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {devices.length > 0 && filteredHistoryDevices.length === 0 && (
+                      <option value="" disabled>No matching devices</option>
+                    )}
                   </select>
                   <div className="flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-700">
                     {HISTORY_RANGES.map((r) => (
