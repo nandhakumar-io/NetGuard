@@ -1819,7 +1819,9 @@ export default function Topology() {
                         ? [...portPairs.slice(0, 2), `+${portPairs.length - 2} more`]
                         : portPairs.length > 0
                         ? portPairs
-                        : [isInferredLink ? "inferred · no port data" : "physical ports not reported"];
+                        : !isInferredLink && showLinkLabel
+                        ? ["physical ports not reported"]
+                        : [];
                     const dx = b.x - a.x;
                     const dy = b.y - a.y;
                     const segLen = Math.hypot(dx, dy) || 1;
@@ -2013,7 +2015,7 @@ export default function Topology() {
                           </>
                         )}
 
-                        {showPortLabelsForLink &&
+                        {!isInferredLink && showPortLabelsForLink &&
                           visiblePortLabels.map((portPair, index) => {
                             const labelY = midY + 10 + index * 14;
                             const labelWidth = portPair.length * 5.8 + 12;

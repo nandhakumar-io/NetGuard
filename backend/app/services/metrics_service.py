@@ -1138,18 +1138,21 @@ def unstable_devices(db: Session, hours: int = 24, limit: int = 10) -> list[dict
 
 
 def metric_history(
-    db: Session, device_id: uuid.UUID, hours: int = 24, limit: int = 500
+    db: Session,
+    device_id: uuid.UUID,
+    hours: int = 24,
+    limit: int = 500,
+    start_at: datetime.datetime | None = None,
+    end_at: datetime.datetime | None = None,
 ) -> list[dict]:
     """Historical Charts: chronological (oldest-first, so charting
-    libraries don't need to reverse it) metric samples for one device
-    over the last `hours` hours, capped at `limit` points so a device
-    polled every minute for weeks doesn't blow up one response payload
-    (enforced here via `step`, since VictoriaMetrics' query_range returns
-    one point per step across the whole window rather than a row count).
+    libraries don't need to reverse it) metric samples for one device over
+    a preset lookback or custom start/end window, capped at `limit` points.
     """
-    end = datetime.datetime.now(datetime.timezone.utc)
-    start = end - datetime.timedelta(hours=hours)
-    step_seconds = max(60, int((hours * 3600) / max(limit, 1)))
+    end = end_at or datetime.datetime.now(datetime.timezone.utc)
+    start = start_at or end - datetime.timedelta(hours=hours)
+    range_seconds = max(1, int((end - start).total_seconds()))
+    step_seconds = max(60, int(range_seconds / max(limit, 1)))
     rows = vm_client.device_metric_history(device_id, start, end, step_seconds)
     return rows[-limit:]
 

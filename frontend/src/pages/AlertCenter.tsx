@@ -64,15 +64,22 @@ const METRIC_LABELS: Record<string, string> = {
 type Tab = "alerts" | "ignored" | "rules" | "escalations" | "webhooks" | "push";
 
 const COMMON_IGNORE_CATEGORIES = [
-  "Interface Down",
-  "Power Failure",
-  "Fan Failure",
-  "Temperature Critical",
-  "Device Unreachable",
-  "Authentication Failure",
-  "Optical DOM Degradation",
-  "Topology Changed",
+  { value: "Interface Down", label: "Interface Down (e.g. admin-shutdown port)" },
+  { value: "Power Failure", label: "Power Failure (PSU failure or removal)" },
+  { value: "Fan Failure", label: "Fan Failure" },
+  { value: "Temperature Critical", label: "Temperature Critical" },
+  { value: "Device Unreachable", label: "Device Unreachable" },
+  { value: "Device Restart", label: "Device Restart" },
+  { value: "Authentication Failure", label: "Authentication Failure" },
+  { value: "High CPU", label: "High CPU" },
+  { value: "High Memory", label: "High Memory" },
+  { value: "Interface Congestion", label: "Interface Congestion" },
+  { value: "Interface Errors", label: "Interface Errors" },
+  { value: "Optical DOM Degradation", label: "Optical DOM Degradation" },
+  { value: "Topology Changed", label: "Topology Changed" },
 ];
+
+const CUSTOM_IGNORE_CATEGORY = "__custom__";
 
 function AlertIgnoreRulesPanel({ onChanged }: { onChanged: () => void }) {
   const toast = useToast();
@@ -81,6 +88,7 @@ function AlertIgnoreRulesPanel({ onChanged }: { onChanged: () => void }) {
   const [rules, setRules] = useState<AlertIgnoreRule[]>([]);
   const [deviceId, setDeviceId] = useState("");
   const [category, setCategory] = useState("Interface Down");
+  const [customCategory, setCustomCategory] = useState(false);
   const [interfaceName, setInterfaceName] = useState("");
   const [reason, setReason] = useState("");
   const [showDisabled, setShowDisabled] = useState(false);
@@ -172,11 +180,28 @@ function AlertIgnoreRulesPanel({ onChanged }: { onChanged: () => void }) {
           </label>
           <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             Alert category
-            <input value={category} onChange={(event) => setCategory(event.target.value)} list="alert-ignore-category-options" required maxLength={128} placeholder="Exact alert category" className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900" />
-            <datalist id="alert-ignore-category-options">
-              {COMMON_IGNORE_CATEGORIES.map((item) => <option key={item} value={item} />)}
-            </datalist>
+            <select
+              value={customCategory ? CUSTOM_IGNORE_CATEGORY : category}
+              onChange={(event) => {
+                const value = event.target.value;
+                setCustomCategory(value === CUSTOM_IGNORE_CATEGORY);
+                setCategory(value === CUSTOM_IGNORE_CATEGORY ? "" : value);
+              }}
+              required
+              className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900"
+            >
+              <optgroup label="Common alert categories">
+                {COMMON_IGNORE_CATEGORIES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+              </optgroup>
+              <option value={CUSTOM_IGNORE_CATEGORY}>Custom category…</option>
+            </select>
           </label>
+          {customCategory && (
+            <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Custom category
+              <input value={category} onChange={(event) => setCategory(event.target.value)} required maxLength={128} placeholder="Exact alert category" className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900" />
+            </label>
+          )}
           {category.trim() === "Interface Down" && (
             <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
               Interface name <span className="font-normal text-slate-400">(optional)</span>

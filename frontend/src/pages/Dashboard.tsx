@@ -252,6 +252,11 @@ const HISTORY_RANGES = [
   { label: "30d", hours: 720 },
 ];
 
+function formatLocalDateTimeInput(date: Date): string {
+  const localTime = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return localTime.toISOString().slice(0, 16);
+}
+
 export default function Dashboard() {
   const { user } = useAuth();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
@@ -267,8 +272,13 @@ export default function Dashboard() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
   const [historyHours, setHistoryHours] = useState<number>(24);
+  const [historyMode, setHistoryMode] = useState<"preset" | "custom">("preset");
+  const [customStartAt, setCustomStartAt] = useState(() => formatLocalDateTimeInput(new Date(Date.now() - 60 * 60_000)));
+  const [customEndAt, setCustomEndAt] = useState(() => formatLocalDateTimeInput(new Date()));
+  const [appliedCustomRange, setAppliedCustomRange] = useState<{ start_at: string; end_at: string } | null>(null);
   const [deviceHistory, setDeviceHistory] = useState<DeviceMetricPoint[]>([]);
   const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [visibleSeries, setVisibleSeries] = useState<{ cpu: boolean; memory: boolean; bandwidth: boolean }>({
     cpu: true,
     memory: true,
@@ -391,17 +401,29 @@ export default function Dashboard() {
       setDeviceHistory([]);
       return;
     }
+    if (historyMode === "custom" && !appliedCustomRange) {
+      setDeviceHistory([]);
+      setHistoryLoading(false);
+      setHistoryError(null);
+      return;
+    }
     let cancelled = false;
     setHistoryLoading(true);
+    setHistoryError(null);
     api
       .get<DeviceMetricPoint[]>(`/devices/${selectedDeviceId}/metrics/history`, {
-        params: { hours: historyHours, limit: 500 },
+        params: appliedCustomRange
+          ? { ...appliedCustomRange, limit: 500 }
+          : { hours: historyHours, limit: 500 },
       })
       .then((res) => {
         if (!cancelled) setDeviceHistory(res.data || []);
       })
-      .catch(() => {
-        if (!cancelled) setDeviceHistory([]);
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+        setHistoryError(typeof detail === "string" ? detail : "Failed to load metric history.");
+        setDeviceHistory([]);
       })
       .finally(() => {
         if (!cancelled) setHistoryLoading(false);
@@ -409,12 +431,41 @@ export default function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, [selectedDeviceId, historyHours]);
+  }, [selectedDeviceId, historyHours, historyMode, appliedCustomRange]);
+
+  const applyCustomHistoryRange = () => {
+    const start = new Date(customStartAt);
+    const end = new Date(customEndAt);
+    const now = new Date();
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      setHistoryError("Choose a valid start and end date/time.");
+      return;
+    }
+    if (start >= end) {
+      setHistoryError("The start date/time must be earlier than the end date/time.");
+      return;
+    }
+    if (end > now) {
+      setHistoryError("The end date/time cannot be in the future.");
+      return;
+    }
+    if (start < new Date(now.getTime() - 30 * 24 * 60 * 60_000)) {
+      setHistoryError("Metric history is available for the last 30 days only.");
+      return;
+    }
+    setHistoryError(null);
+    setHistoryMode("custom");
+    setAppliedCustomRange({ start_at: start.toISOString(), end_at: end.toISOString() });
+  };
 
   const selectedDevice = useMemo(
     () => devices.find((d) => d.id === selectedDeviceId) || null,
     [devices, selectedDeviceId]
   );
+  const historyWindowHours =
+    historyMode === "custom" && appliedCustomRange
+      ? (Date.parse(appliedCustomRange.end_at) - Date.parse(appliedCustomRange.start_at)) / 3_600_000
+      : historyHours;
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
@@ -636,9 +687,14 @@ export default function Dashboard() {
                       <button
                         key={r.hours}
                         type="button"
-                        onClick={() => setHistoryHours(r.hours)}
+                        onClick={() => {
+                          setHistoryMode("preset");
+                          setHistoryHours(r.hours);
+                          setAppliedCustomRange(null);
+                          setHistoryError(null);
+                        }}
                         className={`text-[11px] font-bold px-2 py-1 rounded-md transition-colors ${
-                          historyHours === r.hours
+                          historyMode === "preset" && historyHours === r.hours
                             ? "bg-white dark:bg-slate-700 text-brandblue dark:text-white shadow-sm"
                             : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
                         }`}
@@ -646,6 +702,21 @@ export default function Dashboard() {
                         {r.label}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistoryMode("custom");
+                        setAppliedCustomRange(null);
+                        setHistoryError(null);
+                      }}
+                      className={`text-[11px] font-bold px-2 py-1 rounded-md transition-colors ${
+                        historyMode === "custom"
+                          ? "bg-white dark:bg-slate-700 text-brandblue dark:text-white shadow-sm"
+                          : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                      }`}
+                    >
+                      Custom
+                    </button>
                   </div>
                   {selectedDevice && (
                     <Link
@@ -657,6 +728,43 @@ export default function Dashboard() {
                   )}
                 </div>
               </div>
+
+              {historyMode === "custom" && (
+                <div className="mb-3 flex flex-wrap items-end gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-900/60">
+                  <label className="text-[10px] font-semibold text-slate-500">
+                    From
+                    <input
+                      type="datetime-local"
+                      min={formatLocalDateTimeInput(new Date(Date.now() - 30 * 24 * 60 * 60_000))}
+                      max={formatLocalDateTimeInput(new Date())}
+                      value={customStartAt}
+                      onChange={(event) => setCustomStartAt(event.target.value)}
+                      className="mt-1 block rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                      aria-label="Metric history start date and time"
+                    />
+                  </label>
+                  <label className="text-[10px] font-semibold text-slate-500">
+                    To
+                    <input
+                      type="datetime-local"
+                      min={formatLocalDateTimeInput(new Date(Date.now() - 30 * 24 * 60 * 60_000))}
+                      max={formatLocalDateTimeInput(new Date())}
+                      value={customEndAt}
+                      onChange={(event) => setCustomEndAt(event.target.value)}
+                      className="mt-1 block rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                      aria-label="Metric history end date and time"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={applyCustomHistoryRange}
+                    className="rounded-md bg-brandblue px-3 py-1.5 text-xs font-bold text-white hover:bg-navy"
+                  >
+                    View range
+                  </button>
+                  <span className="text-[10px] text-slate-400">Choose any date/time from the last 30 days.</span>
+                </div>
+              )}
 
               {/* Quick series toggles + device quick-chips */}
               <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
@@ -703,13 +811,23 @@ export default function Dashboard() {
                 )}
               </div>
 
-              {historyLoading && deviceHistory.length === 0 ? (
+              {historyError ? (
+                <div role="alert" className="h-60 flex items-center justify-center text-sm text-riskcrit text-center px-4">
+                  {historyError}
+                </div>
+              ) : historyMode === "custom" && !appliedCustomRange ? (
+                <div className="h-60 flex items-center justify-center text-sm text-slate-400 text-center px-4">
+                  Choose a start and end date/time, then select View range.
+                </div>
+              ) : historyLoading && deviceHistory.length === 0 ? (
                 <div className="h-60 flex items-center justify-center text-sm text-slate-400">
                   Loading metrics for {selectedDevice?.hostname || "device"}…
                 </div>
               ) : deviceHistory.length === 0 ? (
                 <div className="h-60 flex items-center justify-center text-sm text-slate-400">
-                  No polling history in the last {historyHours >= 24 ? `${historyHours / 24}d` : `${historyHours}h`} for this device.
+                  {historyMode === "custom"
+                    ? "No polling history in the selected date/time range."
+                    : `No polling history in the last ${historyHours >= 24 ? `${historyHours / 24}d` : `${historyHours}h`} for this device.`}
                 </div>
               ) : (
                 <div className="h-60 flex-1 min-h-[220px]">
@@ -735,7 +853,7 @@ export default function Dashboard() {
                         tickFormatter={(v) => {
                           if (!v) return "";
                           const d = new Date(v);
-                          if (historyHours > 24) {
+                          if (historyWindowHours > 24) {
                             return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
                           }
                           return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

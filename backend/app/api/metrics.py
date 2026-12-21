@@ -6,6 +6,7 @@ surface. Triggering an on-demand poll is gated the same way manual
 rollback/inventory-management is, since it reaches out and talks to the
 device over the network.
 """
+import datetime
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -132,13 +133,31 @@ def get_metric_history(
     device_id: uuid.UUID,
     hours: int = Query(24, ge=1, le=24 * 30),
     limit: int = Query(500, ge=1, le=2000),
+    start_at: datetime.datetime | None = Query(None, description="Custom window start (ISO-8601)."),
+    end_at: datetime.datetime | None = Query(None, description="Custom window end (ISO-8601)."),
     db: Session = Depends(get_db),
     _=Depends(get_current_user),
     tenant_id=Depends(get_tenant_scope),
 ):
-    """Historical Charts: CPU/memory/temperature/interface-utilization/
-    errors over time for one device, oldest-first."""
+    """Historical charts for a preset lookback or an exact custom window."""
     device = _get_device(db, device_id, tenant_id)
+    if (start_at is None) != (end_at is None):
+        raise HTTPException(status_code=422, detail="Provide both start_at and end_at for a custom range.")
+
+    if start_at is not None and end_at is not None:
+        start = start_at if start_at.tzinfo else start_at.replace(tzinfo=datetime.timezone.utc)
+        end = end_at if end_at.tzinfo else end_at.replace(tzinfo=datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if start >= end:
+            raise HTTPException(status_code=422, detail="start_at must be earlier than end_at.")
+        if end > now:
+            raise HTTPException(status_code=422, detail="end_at cannot be in the future.")
+        if start < now - datetime.timedelta(days=30) or end - start > datetime.timedelta(days=30):
+            raise HTTPException(status_code=422, detail="Custom metric history is limited to the last 30 days.")
+        return metrics_service.metric_history(
+            db, device.id, hours=hours, limit=limit, start_at=start, end_at=end
+        )
+
     return metrics_service.metric_history(db, device.id, hours=hours, limit=limit)
 
 

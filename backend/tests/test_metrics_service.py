@@ -58,6 +58,33 @@ def test_interface_errors_do_not_change_health_color():
     assert color == "green"
 
 
+def test_metric_history_custom_time_window_is_downsampled(monkeypatch):
+    from app.services import metrics_service
+
+    device_id = _uuid.uuid4()
+    start = datetime.datetime(2026, 12, 20, 9, tzinfo=datetime.timezone.utc)
+    end = datetime.datetime(2026, 12, 20, 13, tzinfo=datetime.timezone.utc)
+    rows = [{"polled_at": start + datetime.timedelta(minutes=i)} for i in range(10)]
+    calls = []
+
+    def fake_history(requested_device_id, requested_start, requested_end, step_seconds):
+        calls.append((requested_device_id, requested_start, requested_end, step_seconds))
+        return rows
+
+    monkeypatch.setattr(metrics_service.vm_client, "device_metric_history", fake_history)
+
+    result = metrics_service.metric_history(
+        None,
+        device_id,
+        limit=4,
+        start_at=start,
+        end_at=end,
+    )
+
+    assert calls == [(device_id, start, end, 3600)]
+    assert result == rows[-4:]
+
+
 # ---- per-interface Rx/Tx traffic -------------------------------------------
 
 import datetime as _dt
