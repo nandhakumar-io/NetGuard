@@ -230,6 +230,13 @@ def check_device(db: Session, device: Device) -> DeviceStatus:
                 category="Device Unreachable",
                 note=f"{device.hostname} ({device.ip_address}) is responding again",
             )
+            for category in ("Scheduled Configuration Backup Skipped", "Scheduled Drift Scan Skipped"):
+                alert_service.auto_resolve(
+                    db,
+                    device_id=device.id,
+                    category=category,
+                    note=f"{device.hostname} is responding again.",
+                )
             if resolved_alert is not None:
                 notification_service.notify(
                     event="Device Recovered",

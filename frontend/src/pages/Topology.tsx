@@ -305,16 +305,26 @@ function layoutNodesLayered(nodes: TopologyNode[], edges: TopologyEdge[]): LaidO
   const activeTiers = HIERARCHY_TIERS.filter((tier) => byTier.get(tier)!.length > 0);
   activeTiers.forEach((tier, rowIndex) => {
     const rowNodes = byTier.get(tier)!;
-    const y = (HEIGHT * (rowIndex + 0.5)) / activeTiers.length;
-    const colWidth = WIDTH / (rowNodes.length + 1);
-    rowNodes.forEach((node, colIndex) => {
-      out.push({
-        ...node,
-        x: colWidth * (colIndex + 1),
-        y,
-        hierarchyTier: tierById.get(node.id),
+    const laneHeight = HEIGHT / activeTiers.length;
+    const laneCenter = laneHeight * (rowIndex + 0.5);
+    const maxNodesPerRow = 10;
+    const rowCount = Math.ceil(rowNodes.length / maxNodesPerRow);
+    const rowSpacing = rowCount > 1 ? Math.min(55, (laneHeight - 60) / (rowCount - 1)) : 0;
+
+    for (let start = 0; start < rowNodes.length; start += maxNodesPerRow) {
+      const nodesInRow = rowNodes.slice(start, start + maxNodesPerRow);
+      const subRow = Math.floor(start / maxNodesPerRow);
+      const y = laneCenter + (subRow - (rowCount - 1) / 2) * rowSpacing;
+      const colWidth = WIDTH / (nodesInRow.length + 1);
+      nodesInRow.forEach((node, colIndex) => {
+        out.push({
+          ...node,
+          x: colWidth * (colIndex + 1),
+          y,
+          hierarchyTier: tierById.get(node.id),
+        });
       });
-    });
+    }
   });
   return out;
 }
@@ -406,6 +416,9 @@ export default function Topology() {
   const [hoveredEdgeTip, setHoveredEdgeTip] = useState<{ edge: TopologyEdge; x: number; y: number } | null>(null);
   const diagramContainerRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection>(null);
+  const [tagDraft, setTagDraft] = useState("");
+  const [tagSaveError, setTagSaveError] = useState<string | null>(null);
+  const [savingTags, setSavingTags] = useState(false);
   const [captureTarget, setCaptureTarget] = useState<PacketCaptureTarget | null>(null);
   const [trafficTarget, setTrafficTarget] = useState<{ deviceId: string; hostname: string; ifDescr: string } | null>(null);
   const [interfaceFlowTarget, setInterfaceFlowTarget] = useState<{ deviceId: string; hostname: string; ifDescr: string } | null>(null);
@@ -430,6 +443,11 @@ export default function Topology() {
     dependent_device_ids: string[];
   } | null>(null);
   const [showIpLabels, setShowIpLabels] = useState(false);
+  const [showPortLabels, setShowPortLabels] = useState(false);
+  useEffect(() => {
+    setTagDraft("");
+    setTagSaveError(null);
+  }, [selection?.kind === "node" ? selection.node.id : null]);
   // Live NOC wall-display feed (GET /topology/ws) -- pushes the graph the
   // instant a device status changes, moves rack/DC, or gets added/removed,
   // instead of requiring a manual refresh. Defaults on; a user actively
@@ -1064,6 +1082,34 @@ export default function Topology() {
     resetView();
   };
 
+  const saveSelectedDeviceTags = async (nextTags: string[]) => {
+    if (selection?.kind !== "node") return;
+    const deviceId = selection.node.id;
+    setSavingTags(true);
+    setTagSaveError(null);
+    try {
+      await api.patch(`/devices/${deviceId}`, { tags: nextTags });
+      setGraph((current) =>
+        current
+          ? {
+              ...current,
+              nodes: current.nodes.map((node) => (node.id === deviceId ? { ...node, tags: nextTags } : node)),
+            }
+          : current
+      );
+      setSelection((current) =>
+        current?.kind === "node" && current.node.id === deviceId
+          ? { ...current, node: { ...current.node, tags: nextTags } }
+          : current
+      );
+      setTagDraft("");
+    } catch (err: any) {
+      setTagSaveError(err?.response?.data?.detail || "Failed to update device tags.");
+    } finally {
+      setSavingTags(false);
+    }
+  };
+
   const clearTopologyScope = () => {
     setTopologyScope(null);
     setSiteFilter("all");
@@ -1168,7 +1214,7 @@ export default function Topology() {
   };
 
   return (
-    <div className="pb-16 flex flex-col gap-6 md:p-2">
+    <div className="pb-16 flex flex-col gap-5 md:p-2">
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-2xl font-bold text-navy">Network Topology</h1>
@@ -1177,7 +1223,7 @@ export default function Topology() {
             discovered physical connections; dashed gray links are inferred. Select a link for port details. Scroll to zoom, drag to pan.
           </p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2.5 flex-wrap rounded-xl border border-slate-200 bg-white/80 p-2.5 shadow-sm">
           <div className="flex items-center rounded-lg border border-slate-200 bg-white shadow-sm overflow-hidden text-xs font-bold">
             <button
               onClick={() => setViewMode("layered")}
@@ -1280,6 +1326,13 @@ export default function Topology() {
           <label className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm">
             <input type="checkbox" checked={showIpLabels} onChange={(e) => setShowIpLabels(e.target.checked)} />
             Show IP labels
+          </label>
+          <label
+            className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
+            title="Show local and neighbor interface names on confirmed links. Port labels also appear when a link is hovered or selected."
+          >
+            <input type="checkbox" checked={showPortLabels} onChange={(e) => setShowPortLabels(e.target.checked)} />
+            Show port labels
           </label>
           <label
             className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
@@ -1588,7 +1641,7 @@ export default function Topology() {
       )}
 
       {!loading && !error && graph && graph.nodes.length > 0 && (
-        <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
+        <div className="grid grid-cols-1 xl:grid-cols-4 gap-4">
           <div ref={diagramContainerRef} className="xl:col-span-3 bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden relative">
           {viewMode === "graph" || viewMode === "layered" ? (
           <>
@@ -1712,6 +1765,15 @@ export default function Topology() {
                     // single dashed/solid inference line they always did.
                     const members = e.members && e.members.length > 0 ? e.members : null;
                     const downMemberCount = members ? members.filter((m) => m.status === "down").length : 0;
+                    const portPairs = members
+                      ? members
+                          .filter((member) => member.local_port || member.neighbor_port)
+                          .map((member) => `${member.local_port || "?"} \u2194 ${member.neighbor_port || "?"}`)
+                      : e.local_port || e.neighbor_port
+                      ? [`${e.local_port || "?"} \u2194 ${e.neighbor_port || "?"}`]
+                      : [];
+                    const visiblePortLabels =
+                      portPairs.length > 3 ? [...portPairs.slice(0, 2), `+${portPairs.length - 2} more`] : portPairs;
                     const dx = b.x - a.x;
                     const dy = b.y - a.y;
                     const segLen = Math.hypot(dx, dy) || 1;
@@ -1904,6 +1966,42 @@ export default function Topology() {
                           </>
                         )}
 
+                        {!isInferredLink && (showPortLabels || showLinkLabel) &&
+                          visiblePortLabels.map((portPair, index) => {
+                            const labelY = midY + 10 + index * 14;
+                            const labelWidth = portPair.length * 5.4 + 8;
+                            return (
+                              <g
+                                key={`${key}-port-${index}`}
+                                transform={`translate(${midX}, ${labelY})`}
+                                className="pointer-events-none"
+                              >
+                                <rect
+                                  x={-labelWidth / 2}
+                                  y={-6.5}
+                                  width={labelWidth}
+                                  height={13}
+                                  rx={4}
+                                  fill="white"
+                                  stroke="#cbd5e1"
+                                  strokeWidth={0.75}
+                                  opacity={0.98}
+                                />
+                                <text
+                                  y={3}
+                                  textAnchor="middle"
+                                  fontSize={8.5}
+                                  fontWeight={700}
+                                  fill="#334155"
+                                  fontFamily="ui-monospace, monospace"
+                                  className="select-none"
+                                >
+                                  {portPair}
+                                </text>
+                              </g>
+                            );
+                          })}
+
                         {/* per-endpoint interface IP chips -- only meaningful for subnet-inferred edges */}
                         {showIpLabels && hasIps && (
                           <>
@@ -1961,6 +2059,7 @@ export default function Topology() {
                   {laidOut.map((node) => {
                     const isIsolated = !connectedIds.has(node.id);
                     const isSelected = selectedNodeId === node.id;
+                    const nodeTags = node.tags || [];
                     const vendorMeta = VENDOR_META[node.vendor] || { label: node.vendor, accent: "#64748b" };
                     const isSearchMatch = blastRadiusIds
                       ? blastRadiusIds.has(node.id)
@@ -1985,7 +2084,9 @@ export default function Topology() {
                         onMouseEnter={() => setHoveredId(node.id)}
                         onClick={() => (pathMode ? handlePathClick(node.id) : setSelection({ kind: "node", node }))}
                       >
-                        <title>{`${node.hostname} · ${node.ip_address}${node.device_role ? ` · ${node.device_role}` : ""}`}</title>
+                        <title>{`${node.hostname} · ${node.ip_address}${node.device_role ? ` · ${node.device_role}` : ""}${
+                          node.in_maintenance ? " · In maintenance" : ""
+                        }${nodeTags.length ? ` · Tags: ${nodeTags.join(", ")}` : ""}`}</title>
                         {pathMode && (pathSourceId === node.id || pathTargetId === node.id || pathDeviceIds.includes(node.id)) && (
                           <circle r={26} fill="none" stroke="#7c3aed" strokeWidth={2.5} strokeDasharray="4 3" />
                         )}
@@ -2052,6 +2153,54 @@ export default function Topology() {
                           stroke="white"
                           strokeWidth={1.5}
                         />
+                        {node.in_maintenance && (
+                          <g transform="translate(-22, -22)">
+                            <rect x={-7} y={-6} width={14} height={12} rx={4} fill="#fef3c7" stroke="#f59e0b" />
+                            <text
+                              textAnchor="middle"
+                              y={3}
+                              fontSize={8}
+                              fontWeight={800}
+                              fill="#92400e"
+                              className="pointer-events-none select-none"
+                            >
+                              M
+                            </text>
+                            <title>Active maintenance window</title>
+                          </g>
+                        )}
+                        {node.status === "degraded" && (
+                          <g transform="translate(22, -22)">
+                            <rect x={-7} y={-6} width={14} height={12} rx={4} fill="#ffedd5" stroke="#f97316" />
+                            <text
+                              textAnchor="middle"
+                              y={3}
+                              fontSize={7}
+                              fontWeight={800}
+                              fill="#9a3412"
+                              className="pointer-events-none select-none"
+                            >
+                              D
+                            </text>
+                            <title>Device health is degraded</title>
+                          </g>
+                        )}
+                        {nodeTags.length > 0 && (
+                          <g transform="translate(19, 18)">
+                            <rect x={-9} y={-6} width={18} height={12} rx={4} fill="#dbeafe" stroke="#60a5fa" />
+                            <text
+                              textAnchor="middle"
+                              y={3}
+                              fontSize={7}
+                              fontWeight={800}
+                              fill="#1e40af"
+                              className="pointer-events-none select-none"
+                            >
+                              #{Math.min(nodeTags.length, 9)}
+                            </text>
+                            <title>{`Tags: ${nodeTags.join(", ")}`}</title>
+                          </g>
+                        )}
                         {showErrorBadges && !!node.interface_error_rate && node.interface_error_rate > 0 && (
                           <g transform="translate(-12, -12)">
                             <circle
@@ -2229,6 +2378,18 @@ export default function Topology() {
                   <span className="capitalize">{status}</span>
                 </span>
               ))}
+              <span className="flex items-center gap-1.5">
+                <span className="inline-flex h-3 w-3 items-center justify-center rounded bg-amber-100 text-[8px] font-black text-amber-800">M</span>
+                Maintenance
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-flex h-3 w-3 items-center justify-center rounded bg-orange-100 text-[8px] font-black text-orange-800">D</span>
+                Degraded
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-flex h-3 w-3 items-center justify-center rounded bg-blue-100 text-[8px] font-black text-blue-800">#</span>
+                Tagged device
+              </span>
               <span className="w-px h-3 bg-slate-200 mx-1" />
               <span className="font-bold text-slate-400 uppercase tracking-wide text-[10px]">Health ring</span>
               {Object.entries(HEALTH_COLOR).map(([health, color]) => (
@@ -2387,7 +2548,29 @@ export default function Topology() {
             {selection?.kind === "node" && (
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="font-bold text-navy">{selection.node.hostname}</h3>
+                  <div className="min-w-0">
+                    <h3 className="truncate font-bold text-navy">{selection.node.hostname}</h3>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[9px] font-bold uppercase ${
+                          selection.node.status === "degraded"
+                            ? "bg-amber-100 text-amber-800"
+                            : selection.node.status === "offline"
+                            ? "bg-red-100 text-red-700"
+                            : selection.node.status === "online"
+                            ? "bg-emerald-100 text-emerald-700"
+                            : "bg-slate-100 text-slate-600"
+                        }`}
+                      >
+                        {selection.node.status}
+                      </span>
+                      {selection.node.in_maintenance && (
+                        <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[9px] font-bold uppercase text-amber-800 ring-1 ring-amber-200">
+                          Maintenance
+                        </span>
+                      )}
+                    </div>
+                  </div>
                   <button onClick={() => setSelection(null)} className="text-slate-400 hover:text-slate-600 text-sm">
                     ✕
                   </button>
@@ -2466,6 +2649,64 @@ export default function Topology() {
                     <dd className="text-slate-700">{selection.node.has_config_on_file ? "Yes" : "No"}</dd>
                   </div>
                 </dl>
+                <section className="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                  <h4 className="text-[11px] font-bold uppercase tracking-wide text-slate-500">Device tags</h4>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {(selection.node.tags || []).map((tag) => (
+                      <span
+                        key={tag}
+                        className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-1 text-[10px] font-semibold text-blue-700 ring-1 ring-blue-100"
+                      >
+                        {tag}
+                        <button
+                          type="button"
+                          aria-label={`Remove tag ${tag}`}
+                          disabled={savingTags}
+                          onClick={() =>
+                            saveSelectedDeviceTags((selection.node.tags || []).filter((existing) => existing !== tag))
+                          }
+                          className="text-blue-400 hover:text-blue-700 disabled:opacity-40"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                    {(selection.node.tags || []).length === 0 && (
+                      <span className="text-[10px] text-slate-400">No tags assigned</span>
+                    )}
+                  </div>
+                  <form
+                    className="mt-2 flex gap-1.5"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      const tag = tagDraft.trim();
+                      if (!tag) return;
+                      const currentTags = selection.node.tags || [];
+                      if (currentTags.some((existing) => existing.toLowerCase() === tag.toLowerCase())) {
+                        setTagDraft("");
+                        return;
+                      }
+                      void saveSelectedDeviceTags([...currentTags, tag]);
+                    }}
+                  >
+                    <input
+                      value={tagDraft}
+                      onChange={(event) => setTagDraft(event.target.value)}
+                      placeholder="Add a tag"
+                      maxLength={64}
+                      disabled={savingTags}
+                      className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-[10px] outline-none focus:border-brandblue"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingTags || !tagDraft.trim()}
+                      className="rounded-md bg-brandblue px-2.5 py-1.5 text-[10px] font-bold text-white disabled:opacity-40"
+                    >
+                      {savingTags ? "Saving…" : "Add"}
+                    </button>
+                  </form>
+                  {tagSaveError && <p className="mt-1.5 text-[10px] text-riskcrit">{tagSaveError}</p>}
+                </section>
                 <section className="border border-slate-200 rounded-lg p-2.5 bg-slate-50">
                   <div className="flex items-center justify-between gap-2">
                     <h4 className="text-[11px] font-bold uppercase text-slate-500 tracking-wide">

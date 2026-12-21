@@ -149,6 +149,13 @@ celery_app.conf.update(
             "task": "app.tasks.run_nightly_drift_sweep_task",
             "schedule": crontab(hour=settings.DRIFT_SWEEP_HOUR_UTC, minute=0),
         },
+        # The backup cadence is editable at runtime, so the sweep checks the
+        # persisted schedule every minute instead of relying on a static
+        # crontab that would require a beat restart after each UI change.
+        "scheduled-backup-sweep": {
+            "task": "app.tasks.run_scheduled_backup_sweep_task",
+            "schedule": 60.0,
+        },
         # SNMP Monitoring / Health Dashboard: fans out one snmp_poll_task
         # per SNMP-enabled device every SNMP_POLL_INTERVAL_SECONDS so the
         # dashboard, health scores, and historical charts stay current.

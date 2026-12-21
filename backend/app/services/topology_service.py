@@ -33,6 +33,7 @@ fleet.
 from __future__ import annotations
 
 import ipaddress
+import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,7 @@ from app.core import vm_client
 from app.models.alert import Alert, AlertSeverity, AlertSource
 from app.models.device import Device
 from app.models.discovered_neighbor import DiscoveredNeighbor
+from app.models.maintenance_window import MaintenanceScope, MaintenanceWindow
 from app.models.snapshot import ConfigSnapshot
 from app.models.subnet import Subnet
 from app.models.tenant import Tenant
@@ -113,6 +115,8 @@ class TopologyNode:
     is_spof: bool = False
     # Identifies which tenant this node belongs to, if any.
     tenant_name: str | None = None
+    tags: list[str] = field(default_factory=list)
+    in_maintenance: bool = False
 
 
 @dataclass
@@ -657,6 +661,45 @@ def _active_alert_severity_by_device(db: Session) -> dict[str, str]:
     return out
 
 
+def _active_maintenance_device_ids(db: Session, devices: list[Device]) -> set[str]:
+    """Returns IDs covered by a currently active device, site, or fleet window."""
+    now = datetime.now(timezone.utc)
+    windows = (
+        db.query(MaintenanceWindow.scope, MaintenanceWindow.device_id, MaintenanceWindow.site)
+        .filter(
+            MaintenanceWindow.cancelled.is_(False),
+            MaintenanceWindow.starts_at <= now,
+            MaintenanceWindow.ends_at >= now,
+        )
+        .all()
+    )
+    if not windows:
+        return set()
+
+    fleet_active = any(scope == MaintenanceScope.FLEET for scope, _, _ in windows)
+    device_ids = {
+        str(device_id)
+        for scope, device_id, _ in windows
+        if scope == MaintenanceScope.DEVICE and device_id is not None
+    }
+    sites = {site for scope, _, site in windows if scope == MaintenanceScope.SITE and site}
+    return {
+        str(device.id)
+        for device in devices
+        if fleet_active or str(device.id) in device_ids or (device.site and device.site in sites)
+    }
+
+
+def _device_tags(raw_tags: str | None) -> list[str]:
+    if not raw_tags:
+        return []
+    try:
+        tags = json.loads(raw_tags)
+    except (ValueError, TypeError):
+        return []
+    return [str(tag) for tag in tags] if isinstance(tags, list) else []
+
+
 def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyGraph:
     """Builds the topology graph: one node per device, edges inferred
     from shared interface subnets across each device's latest config
@@ -679,6 +722,7 @@ def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyG
     duplex_cache: dict[str, dict] = {}
     metrics_by_device = _latest_metrics_by_device(devices)
     alert_severity_by_device = _active_alert_severity_by_device(db)
+    maintenance_device_ids = _active_maintenance_device_ids(db, devices)
 
     nodes: list[TopologyNode] = []
     # device_id -> list of (network, original_ip) so edges can report which
@@ -711,6 +755,8 @@ def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyG
                 active_alert_severity=alert_severity_by_device.get(str(device.id)),
                 is_uplink=bool(device.is_uplink),
                 tenant_name=tenants_by_id.get(str(device.tenant_id)) if device.tenant_id else None,
+                tags=_device_tags(device.tags),
+                in_maintenance=str(device.id) in maintenance_device_ids,
             )
         )
         if config_text:

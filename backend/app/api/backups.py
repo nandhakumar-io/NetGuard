@@ -137,8 +137,19 @@ def run_backup_schedule_now(
 ):
     from app.services import maintenance_schedule_service
 
+    schedule = maintenance_schedule_service.get_schedule("backups")
     maintenance_schedule_service.mark_run("backups")
-    return backup_service.run_fleet_config_backup(db, current_user.email, tenant_id=tenant_id)
+    result = backup_service.run_fleet_config_backup(
+        db, current_user.email, tenant_id=tenant_id, skip_unreachable=True
+    )
+    if schedule["include_database"]:
+        job = backup_service.run_database_backup(
+            db,
+            triggered_by_email=current_user.email,
+            retention_days=schedule["retention_days"],
+        )
+        result["database_backup_status"] = job.status
+    return result
 
 
 @router.get("")

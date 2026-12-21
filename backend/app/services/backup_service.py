@@ -62,22 +62,32 @@ def _pg_dump_target() -> dict:
     }
 
 
-def _prune_old_backups(db: Session) -> None:
+def _prune_old_backups(db: Session, retention_days: int | None = None) -> None:
     """Deletes both the row and the on-disk file for completed backups
-    beyond BACKUP_RETENTION_COUNT, oldest first. Only ever called right
-    after a successful completion (see run_database_backup) -- a failed
-    run never triggers pruning, so a bad backup can't push a good one out
-    of retention.
+    beyond the configured retention policy. Only ever called right after a
+    successful completion (see run_database_backup) -- a failed run never
+    triggers pruning, so a bad backup can't push a good one out of retention.
     """
-    if settings.BACKUP_RETENTION_COUNT <= 0:
-        return
     completed = (
         db.query(BackupJob)
         .filter(BackupJob.status == "completed")
         .order_by(BackupJob.started_at.desc())
         .all()
     )
-    for stale in completed[settings.BACKUP_RETENTION_COUNT:]:
+    if retention_days is not None:
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=retention_days)
+        stale_jobs = [
+            job
+            for job in completed
+            if job.started_at is not None
+            and (job.started_at if job.started_at.tzinfo else job.started_at.replace(tzinfo=datetime.timezone.utc))
+            < cutoff
+        ]
+    else:
+        if settings.BACKUP_RETENTION_COUNT <= 0:
+            return
+        stale_jobs = completed[settings.BACKUP_RETENTION_COUNT:]
+    for stale in stale_jobs:
         if stale.file_path:
             try:
                 Path(stale.file_path).unlink(missing_ok=True)
@@ -117,7 +127,9 @@ def _reconcile_stuck_jobs(db: Session) -> None:
         db.commit()
 
 
-def run_database_backup(db: Session, *, triggered_by_email: str) -> BackupJob:
+def run_database_backup(
+    db: Session, *, triggered_by_email: str, retention_days: int | None = None
+) -> BackupJob:
     """Runs pg_dump against the NetGuard application database, gzips the
     output, and records the result as a BackupJob row. Never raises for a
     dump failure (pg_dump missing binary, auth failure, timeout) -- those
@@ -177,7 +189,7 @@ def run_database_backup(db: Session, *, triggered_by_email: str) -> BackupJob:
             detail=f"{dest_path.name} ({job.size_bytes} bytes)",
         )
         _upload_to_destinations(db, job, dest_path)
-        _prune_old_backups(db)
+        _prune_old_backups(db, retention_days=retention_days)
 
     except FileNotFoundError:
         _fail_job(db, job, dest_path, "pg_dump is not installed on this server.")
@@ -551,15 +563,17 @@ def device_backup_summary(db: Session, tenant_id=None) -> list[dict]:
 
 def run_fleet_config_backup(
     db: Session, operator_email: str, device_ids: list | None = None, destination_ids: list | None = None,
-    tenant_id=None,
+    tenant_id=None, skip_unreachable: bool = False,
 ) -> dict:
     """Bulk "back up every device's config right now" sweep for the Backups
     page's fleet-wide button -- device_ids=None means every managed device
     (or, for a tenant-scoped caller, every device *of that tenant*; see
-    `tenant_id`). Each device is independently best-effort (an unreachable
-    device just lands in `failed`, same as a single manual backup failing
-    wouldn't stop anyone else's), so one down switch never blocks the rest
-    of the fleet from getting a fresh backup.
+    `tenant_id`).     Each device is independently best-effort, so one device never blocks
+    the rest of the fleet from getting a fresh backup. When
+    `skip_unreachable=True`, devices most recently marked offline are
+    recorded as skipped and alerted without attempting a connection; the
+    scheduled-run endpoint enables this while manual bulk runs retain
+    their existing attempt-and-report behavior.
 
     `tenant_id`: None (MSP staff) reaches every device, same as before this
     param existed. Set for a tenant-scoped caller -- both the "back up
@@ -567,7 +581,9 @@ def run_fleet_config_backup(
     that tenant's own devices, so a tenant admin can't fleet-backup (or
     probe the existence of) another tenant's devices by ID.
     """
-    from app.models.device import Device
+    from app.models.alert import AlertSeverity, AlertSource
+    from app.models.device import Device, DeviceStatus
+    from app.services import alert_service
 
     query = db.query(Device)
     if tenant_id is not None:
@@ -578,10 +594,32 @@ def run_fleet_config_backup(
 
     succeeded: list[str] = []
     failed: dict[str, str] = {}
+    skipped: dict[str, str] = {}
     for device in devices:
+        if skip_unreachable and device.status == DeviceStatus.OFFLINE:
+            message = (
+                f"Scheduled configuration backup for {device.hostname} was skipped because its latest "
+                "reachability check marked it offline. No connection was attempted."
+            )
+            skipped[device.hostname] = message
+            alert_service.raise_alert(
+                db,
+                device_id=device.id,
+                severity=AlertSeverity.WARNING,
+                source=AlertSource.PROTOCOL_FAILURE,
+                category="Scheduled Configuration Backup Skipped",
+                message=message,
+            )
+            continue
         try:
             run_device_config_backup(db, device, operator_email, label="fleet backup", destination_ids=destination_ids)
             succeeded.append(device.hostname)
+            alert_service.auto_resolve(
+                db,
+                device_id=device.id,
+                category="Scheduled Configuration Backup Skipped",
+                note=f"{device.hostname} was backed up successfully.",
+            )
         except DeviceBackupError as exc:
             failed[device.hostname] = str(exc)
         except Exception as exc:  # pragma: no cover - defensive, mirrors bulk_device_action's catch-all
@@ -593,8 +631,19 @@ def run_fleet_config_backup(
         db,
         actor=operator_email,
         action="Fleet Configuration Backup",
-        result="Success" if not failed else ("Partial Failure" if succeeded else "Failure"),
+        result=(
+            "Success"
+            if not failed and not skipped
+            else "Partial Failure"
+            if failed and succeeded
+            else "Partial Success"
+            if skipped and succeeded
+            else "Skipped"
+            if skipped and not failed
+            else "Failure"
+        ),
         detail=f"{len(succeeded)}/{len(devices)} device(s) backed up"
-        + (f"; failed: {', '.join(failed.keys())}" if failed else ""),
+        + (f"; failed: {', '.join(failed.keys())}" if failed else "")
+        + (f"; skipped unreachable: {', '.join(skipped.keys())}" if skipped else ""),
     )
-    return {"succeeded": succeeded, "failed": failed, "total": len(devices)}
+    return {"succeeded": succeeded, "failed": failed, "skipped": skipped, "total": len(devices)}

@@ -194,12 +194,15 @@ export default function Backups() {
     setDeviceError(null);
     try {
       const res = await api.post("/backups/devices/bulk", { destination_ids: scopeToDestinationIds() });
-      const succeeded = res.data?.succeeded ?? res.data?.success_count;
-      const failed = res.data?.failed ?? res.data?.failure_count;
+      const succeeded = Array.isArray(res.data?.succeeded)
+        ? res.data.succeeded.length
+        : res.data?.success_count ?? 0;
+      const failed = res.data?.failed && typeof res.data.failed === "object"
+        ? Object.keys(res.data.failed).length
+        : res.data?.failure_count ?? 0;
+      const skipped = Object.keys(res.data?.skipped || {}).length;
       await loadDeviceBackups();
-      if (succeeded !== undefined || failed !== undefined) {
-        alert(`Fleet backup complete: ${succeeded ?? 0} succeeded, ${failed ?? 0} failed.`);
-      }
+      alert(`Fleet backup complete: ${succeeded} succeeded, ${failed} failed, ${skipped} skipped as unreachable.`);
     } catch (err: any) {
       setDeviceError(err?.response?.data?.detail || "Failed to start fleet backup");
     } finally {

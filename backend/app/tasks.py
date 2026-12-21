@@ -29,7 +29,7 @@ from app.core.database import SessionLocal
 from app.models.change_request import ChangeRequest, ChangeStatus
 from app.models.config_drift import DriftBaseline
 from app.models.deployment import Deployment, DeploymentStatus
-from app.models.device import Device
+from app.models.device import Device, DeviceStatus
 from app.services import (
     audit_service,
     event_bus,
@@ -375,22 +375,48 @@ def run_deployment_pipeline_task(cr_id: str, actor_email: str) -> None:
     # Infra retries only (DB hiccup, worker restart) -- protocol_manager
     # already retries the underlying SSH/NETCONF/RESTCONF read itself, and
     # a device that's simply unreachable shouldn't hold up the nightly
-    # sweep for every other device.
+    # sweep for every other device. Offline devices are skipped and
+    # alerted before any protocol connection is attempted.
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_kwargs={"max_retries": 1},
 )
 def drift_detection_task(self, device_id: str, baseline: str = DriftBaseline.PREVIOUS_BACKUP.value) -> str:
-    from app.services import drift_service
+    from app.models.alert import AlertSeverity, AlertSource
+    from app.services import alert_service, drift_service
 
     db = SessionLocal()
     try:
         device = db.get(Device, uuid.UUID(device_id))
         if device is None:
             return "device_missing"
+        if device.status == DeviceStatus.OFFLINE:
+            message = (
+                f"Scheduled drift scan for {device.hostname} was skipped because its latest reachability "
+                "check marked it offline. No connection was attempted."
+            )
+            alert_service.raise_alert(
+                db,
+                device_id=device.id,
+                severity=AlertSeverity.WARNING,
+                source=AlertSource.DRIFT,
+                category="Scheduled Drift Scan Skipped",
+                message=message,
+            )
+            audit_service.record_event(
+                db, actor="system:nightly-drift-scan", action="Drift Scan Skipped", result="skipped",
+                device_hostname=device.hostname, detail=message,
+            )
+            return "device_unreachable"
         try:
             result = drift_service.detect_drift(
                 db, device, baseline=DriftBaseline(baseline), triggered_by="system:nightly-drift-scan"
+            )
+            alert_service.auto_resolve(
+                db,
+                device_id=device.id,
+                category="Scheduled Drift Scan Failed",
+                note=f"{device.hostname} completed a scheduled drift scan successfully.",
             )
             return result.drift.severity.value
         except drift_service.NoBaselineError:
@@ -398,6 +424,15 @@ def drift_detection_task(self, device_id: str, baseline: str = DriftBaseline.PRE
             # not a failure, just nothing to do for this device tonight.
             return "no_baseline"
         except RuntimeError as exc:
+            message = f"Scheduled drift scan for {device.hostname} failed: {exc}"
+            alert_service.raise_alert(
+                db,
+                device_id=device.id,
+                severity=AlertSeverity.WARNING,
+                source=AlertSource.DRIFT,
+                category="Scheduled Drift Scan Failed",
+                message=message,
+            )
             audit_service.record_event(
                 db, actor="system:nightly-drift-scan", action="Drift Scan Failed", result="error",
                 device_hostname=device.hostname, detail=str(exc),
@@ -422,6 +457,46 @@ def run_nightly_drift_sweep_task() -> int:
     for device_id in device_ids:
         drift_detection_task.delay(device_id)
     return len(device_ids)
+
+
+@celery_app.task(name="app.tasks.run_scheduled_backup_sweep_task")
+def run_scheduled_backup_sweep_task() -> str:
+    """Checks the saved backup cadence and queues a fleet backup when due."""
+    from app.services import maintenance_schedule_service
+
+    schedule = maintenance_schedule_service.claim_due_schedule("backups")
+    if schedule is None:
+        return "not_due"
+    run_scheduled_config_backup_task.delay(
+        include_database=bool(schedule["include_database"]),
+        retention_days=int(schedule["retention_days"]),
+    )
+    return "queued"
+
+
+@celery_app.task(name="app.tasks.run_scheduled_config_backup_task")
+def run_scheduled_config_backup_task(
+    include_database: bool = False, retention_days: int = 30
+) -> dict:
+    """Runs scheduled device backups, with an optional application DB dump."""
+    from app.services import backup_service
+
+    db = SessionLocal()
+    try:
+        result = backup_service.run_fleet_config_backup(
+            db, "system:scheduled-backup", skip_unreachable=True
+        )
+        database_status = None
+        if include_database:
+            job = backup_service.run_database_backup(
+                db,
+                triggered_by_email="system:scheduled-backup",
+                retention_days=retention_days,
+            )
+            database_status = job.status
+        return {"device_backups": result, "database_backup_status": database_status}
+    finally:
+        db.close()
 
 
 # --- SNMP Monitoring / Health Dashboard (FR: SNMP polling) ---

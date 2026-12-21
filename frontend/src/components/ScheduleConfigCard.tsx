@@ -15,7 +15,7 @@ interface ScheduleConfig {
 function formatCadence(cfg: ScheduleConfig): string {
   const hh = String(cfg.hour_utc).padStart(2, "0");
   if (cfg.frequency === "interval") return `Every ${cfg.interval_hours} hour${cfg.interval_hours === 1 ? "" : "s"}`;
-  if (cfg.frequency === "weekly") return `Weekly at ${hh}:00 UTC`;
+  if (cfg.frequency === "weekly") return `Weekly on Monday at ${hh}:00 UTC`;
   return `Daily at ${hh}:00 UTC`;
 }
 
@@ -121,13 +121,21 @@ export default function ScheduleConfigCard({
     setRunning(true);
     setMsg(null);
     try {
-      await api.post(`${endpoint}/run-now`);
+      const res = await api.post(`${endpoint}/run-now`);
       const nowIso = new Date().toISOString();
       setSavedCfg((prev) => (prev ? { ...prev, last_run_at: nowIso } : prev));
       setCfg((prev) => (prev ? { ...prev, last_run_at: nowIso } : prev));
+      const failedCount = Object.keys(res.data?.failed || {}).length;
+      const skippedCount = Object.keys(res.data?.skipped || {}).length;
+      const succeededCount = Array.isArray(res.data?.succeeded) ? res.data.succeeded.length : null;
       setMsg({
-        ok: true,
-        text: kind === "drift" ? "Fleet drift sweep queued." : "Fleet backup triggered.",
+        ok: kind === "drift" || (failedCount === 0 && skippedCount === 0),
+        text:
+          kind === "drift"
+            ? "Fleet drift sweep queued."
+            : succeededCount === null
+            ? "Fleet backup triggered."
+            : `Fleet backup complete: ${succeededCount} succeeded, ${failedCount} failed, ${skippedCount} skipped as unreachable.`,
       });
     } catch (err: any) {
       setMsg({ ok: false, text: err?.response?.data?.detail || "Failed to trigger run." });

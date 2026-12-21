@@ -604,6 +604,7 @@ services:
       BATFISH_PORT: "9997"
       CLOUD_FEATURES_ENABLED: ${CLOUD_FEATURES_ENABLED:-false}
     volumes:
+      - netguard_backups:/app/data/backups
       - ./opa/data:/app/opa/data:ro
       - netguard_recordings:/app/data/terminal-recordings
       - netguard_archives:/app/data/archives

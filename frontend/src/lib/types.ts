@@ -1098,6 +1098,8 @@ export interface TopologyNode {
   // would split part of the fleet off from the rest, i.e. there's no
   // redundant path around it. Powers the "single point of failure" badge.
   is_spof?: boolean;
+  tags?: string[];
+  in_maintenance?: boolean;
 }
 
 export interface TopologyEdge {
