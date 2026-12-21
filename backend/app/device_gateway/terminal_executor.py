@@ -42,6 +42,7 @@ _CISCO_LEGACY_SSH_OPTIONS = {
     "server_host_key_algs": "+ssh-rsa",
     "signature_algs": "+ssh-rsa",
 }
+_CISCO_LEGACY_ENCRYPTION_ALGS = ("aes256-cbc", "aes192-cbc", "aes128-cbc")
 _LEGACY_CBC_ENCRYPTION_ALGS = "+aes256-cbc,aes192-cbc,aes128-cbc"
 
 
@@ -295,7 +296,7 @@ async def _connect_ssh(device, username, db, *, password, client_keys):
         )
         legacy_options = dict(_CISCO_LEGACY_SSH_OPTIONS)
         if any(marker in str(exc).lower() for marker in ("encryption", "cipher")):
-            legacy_options["encryption_algs"] = _LEGACY_CBC_ENCRYPTION_ALGS
+            legacy_options["encryption_algs"] = _CISCO_LEGACY_ENCRYPTION_ALGS
         return await asyncssh.connect(**options, **legacy_options)
 
 

@@ -10,7 +10,15 @@ from app.device_gateway import terminal_executor
     ("vendor", "platform", "error", "retries_with_legacy_algorithms", "retries_with_legacy_encryption"),
     [
         ("cisco", "IOS-XE", "No matching key exchange algorithm found", True, False),
-        ("cisco", "IOS-XE", "No matching encryption algorithm found", True, True),
+        (
+            "cisco",
+            "IOS-XE",
+            "No matching encryption algorithm found, sent chacha20-poly1305@openssh.com,"
+            "aes256-ctr,aes192-ctr,aes128-ctr, received "
+            "aes128-cbc,3des-cbc,arcfour,aes192-cbc,aes256-cbc",
+            True,
+            True,
+        ),
         ("cisco", "IOS-XE", "Permission denied", False, False),
         ("juniper", "Junos", "No matching key exchange algorithm found", False, False),
         ("juniper", "Junos", "Permission denied", False, False),
@@ -46,7 +54,7 @@ async def test_ssh_legacy_algorithm_retry_is_cisco_only_and_negotiation_only(
         assert calls[1]["server_host_key_algs"] == "+ssh-rsa"
         assert calls[1]["signature_algs"] == "+ssh-rsa"
         if retries_with_legacy_encryption:
-            assert calls[1]["encryption_algs"] == "+aes256-cbc,aes192-cbc,aes128-cbc"
+            assert calls[1]["encryption_algs"] == ("aes256-cbc", "aes192-cbc", "aes128-cbc")
         else:
             assert "encryption_algs" not in calls[1]
         assert calls[1]["password"] == "secret"
