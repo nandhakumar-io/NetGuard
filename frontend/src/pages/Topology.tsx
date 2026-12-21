@@ -444,7 +444,7 @@ export default function Topology() {
     dependent_device_ids: string[];
   } | null>(null);
   const [showIpLabels, setShowIpLabels] = useState(false);
-  const [showPortLabels, setShowPortLabels] = useState(false);
+  const [showPortLabels, setShowPortLabels] = useState(true);
   useEffect(() => {
     setTagDraft("");
     setTagSaveError(null);
@@ -1368,7 +1368,7 @@ export default function Topology() {
           </label>
           <label
             className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
-            title="Show local and neighbor interface names on confirmed links. Labels also appear when a device or link is hovered or selected."
+            title="Show endpoint interface names on links. Inferred links are labeled when no physical port data exists."
           >
             <input type="checkbox" checked={showPortLabels} onChange={(e) => setShowPortLabels(e.target.checked)} />
             Show port labels
@@ -1805,15 +1805,21 @@ export default function Topology() {
                     // single dashed/solid inference line they always did.
                     const members = e.members && e.members.length > 0 ? e.members : null;
                     const downMemberCount = members ? members.filter((m) => m.status === "down").length : 0;
-                    const portPairs = members
-                      ? members
-                          .filter((member) => member.local_port || member.neighbor_port)
-                          .map((member) => `${member.local_port || "?"} \u2194 ${member.neighbor_port || "?"}`)
-                      : e.local_port || e.neighbor_port
-                      ? [`${e.local_port || "?"} \u2194 ${e.neighbor_port || "?"}`]
-                      : [];
+                    const memberPortPairs = (members || [])
+                      .filter((member) => member.local_port || member.neighbor_port)
+                      .map((member) => `${member.local_port || "?"} \u2194 ${member.neighbor_port || "?"}`);
+                    const portPairs =
+                      memberPortPairs.length > 0
+                        ? memberPortPairs
+                        : e.local_port || e.neighbor_port
+                        ? [`${e.local_port || "?"} \u2194 ${e.neighbor_port || "?"}`]
+                        : [];
                     const visiblePortLabels =
-                      portPairs.length > 3 ? [...portPairs.slice(0, 2), `+${portPairs.length - 2} more`] : portPairs;
+                      portPairs.length > 3
+                        ? [...portPairs.slice(0, 2), `+${portPairs.length - 2} more`]
+                        : portPairs.length > 0
+                        ? portPairs
+                        : [isInferredLink ? "inferred · no port data" : "physical ports not reported"];
                     const dx = b.x - a.x;
                     const dy = b.y - a.y;
                     const segLen = Math.hypot(dx, dy) || 1;
@@ -2007,10 +2013,11 @@ export default function Topology() {
                           </>
                         )}
 
-                        {!isInferredLink && showPortLabelsForLink &&
+                        {showPortLabelsForLink &&
                           visiblePortLabels.map((portPair, index) => {
                             const labelY = midY + 10 + index * 14;
-                            const labelWidth = portPair.length * 5.4 + 8;
+                            const labelWidth = portPair.length * 5.8 + 12;
+                            const noPortData = portPair.includes("no port data") || portPair.includes("not reported");
                             return (
                               <g
                                 key={`${key}-port-${index}`}
@@ -2019,21 +2026,21 @@ export default function Topology() {
                               >
                                 <rect
                                   x={-labelWidth / 2}
-                                  y={-6.5}
+                                  y={-8}
                                   width={labelWidth}
-                                  height={13}
+                                  height={16}
                                   rx={4}
-                                  fill="white"
-                                  stroke="#cbd5e1"
-                                  strokeWidth={0.75}
-                                  opacity={0.98}
+                                  fill={noPortData ? "#fff7ed" : "#ffffff"}
+                                  stroke={noPortData ? "#fdba74" : "#94a3b8"}
+                                  strokeWidth={1}
+                                  opacity={1}
                                 />
                                 <text
-                                  y={3}
+                                  y={3.5}
                                   textAnchor="middle"
-                                  fontSize={8.5}
+                                  fontSize={9.5}
                                   fontWeight={700}
-                                  fill="#334155"
+                                  fill={noPortData ? "#9a3412" : "#0f172a"}
                                   fontFamily="ui-monospace, monospace"
                                   className="select-none"
                                 >
