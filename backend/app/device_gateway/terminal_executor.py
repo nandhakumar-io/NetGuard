@@ -37,6 +37,12 @@ SSH_CONNECT_TIMEOUT_SECONDS = 8
 TELNET_CONNECT_TIMEOUT_SECONDS = 8
 IDLE_TIMEOUT_SECONDS = 30 * 60  # hard cap on a single session's lifetime, matching Section 14
 
+_CISCO_LEGACY_SSH_OPTIONS = {
+    "kex_algs": "+diffie-hellman-group-exchange-sha1,diffie-hellman-group1-sha1",
+    "server_host_key_algs": "+ssh-rsa",
+    "signature_algs": "+ssh-rsa",
+}
+
 
 def _in_subject(session_id: str) -> str:
     return f"{TERMINAL_SESSION_SUBJECT_PREFIX}.{session_id}.in"
@@ -225,19 +231,53 @@ async def _pump_nats_to_device(
         pass
 
 
+def _is_cisco_device(device: Device) -> bool:
+    vendor = getattr(device.vendor, "value", device.vendor)
+    if str(vendor or "").strip().lower() == "cisco":
+        return True
+
+    platform = str(device.platform or "").strip().lower()
+    return platform.startswith(("cisco", "ios", "nx-os", "nxos", "nexus", "asa"))
+
+
+def _is_ssh_algorithm_negotiation_error(exc: asyncssh.Error) -> bool:
+    message = str(exc).lower()
+    return (
+        any(marker in message for marker in ("no matching", "no acceptable", "unable to negotiate"))
+        and any(marker in message for marker in ("algorithm", "key exchange", "host key", "signature"))
+    )
+
+
+async def _connect_ssh(device, username, db, *, password, client_keys):
+    options = {
+        "host": device.ip_address,
+        "username": username,
+        "password": password,
+        "known_hosts": None,
+        "client_factory": lambda: _PinningSSHClient(device, db),
+        "client_keys": client_keys,
+        "connect_timeout": SSH_CONNECT_TIMEOUT_SECONDS,
+    }
+
+    try:
+        return await asyncssh.connect(**options)
+    except asyncssh.Error as exc:
+        if not _is_cisco_device(device) or not _is_ssh_algorithm_negotiation_error(exc):
+            raise
+
+        logger.warning(
+            "Retrying Cisco SSH connection to %s with legacy algorithm compatibility",
+            device.hostname,
+        )
+        return await asyncssh.connect(**options, **_CISCO_LEGACY_SSH_OPTIONS)
+
+
 async def _try_ssh(
     nc, session_id, device, username, db, *, password, client_keys, guard_state, jit_elevation_id: str | None = None
 ) -> bool:
     try:
-        async with asyncssh.connect(
-            host=device.ip_address,
-            username=username,
-            password=password,
-            known_hosts=None,
-            client_factory=lambda: _PinningSSHClient(device, db),
-            client_keys=client_keys,
-            connect_timeout=SSH_CONNECT_TIMEOUT_SECONDS,
-        ) as conn:
+        conn = await _connect_ssh(device, username, db, password=password, client_keys=client_keys)
+        async with conn:
             process = await conn.create_process(term_type="xterm-256color", term_size=(120, 40))
             await _publish_ctl(nc, session_id, "connected", f"ssh:{device.ip_address}")
 
