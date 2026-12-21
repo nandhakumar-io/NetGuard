@@ -55,9 +55,11 @@ const VENDOR_META: Record<string, { label: string; accent: string }> = {
 interface LaidOutNode extends TopologyNode {
   x: number;
   y: number;
+  hierarchyTier?: string;
 }
 
 type Selection = { kind: "node"; node: LaidOutNode } | { kind: "edge"; edge: TopologyEdge } | null;
+type GroupedDevice = BlockGroup["data_centers"][number]["racks"][number]["devices"][number];
 
 const WIDTH = 1100;
 const HEIGHT = 680;
@@ -183,47 +185,142 @@ function layoutNodes(
   });
 }
 
-// Canonical role -> tier ordering for the layered layout (core at the top,
-// access at the bottom, mirroring how core/distribution/access is always
-// drawn on a whiteboard). Any device_role string not in this map -- or no
-// role at all -- falls into its own "Unassigned" tier below everything
-// else, so devices are never silently dropped just because nobody's
-// gotten around to tagging their role yet.
-const ROLE_TIERS = ["core", "distribution", "access"];
+const HIERARCHY_TIERS = ["core", "distribution", "access", "unconnected"] as const;
+type HierarchyTier = (typeof HIERARCHY_TIERS)[number];
 
-/** Layered/hierarchical layout: one horizontal row per role tier
- * (core -> distribution -> access -> unassigned), nodes spread evenly
- * left-to-right within their row. Deterministic and non-iterative (unlike
- * the force-directed layout above) -- for troubleshooting, "core is
- * always on top" matters more than minimizing edge crossings. */
-function layoutNodesLayered(nodes: TopologyNode[]): LaidOutNode[] {
+function explicitHierarchyTier(node: TopologyNode): HierarchyTier | null {
+  const role = (node.device_role || "").toLowerCase().replace(/[_-]+/g, " ");
+  if (node.is_uplink || /\b(core|backbone|border|gateway)\b/.test(role)) return "core";
+  if (/\b(distribution|aggregation|aggregate)\b/.test(role)) return "distribution";
+  if (/\b(access|leaf)\b/.test(role)) return "access";
+  return null;
+}
+
+/** Place core/uplink devices above their reachable neighbors. Explicit
+ * device roles take precedence; untagged devices are layered by shortest
+ * distance from a core or, when roles are absent, the most-connected node
+ * in each component. Confirmed cabling wins over inferred subnet edges. */
+function layoutNodesLayered(nodes: TopologyNode[], edges: TopologyEdge[]): LaidOutNode[] {
   if (nodes.length === 0) return [];
 
-  const tiers: string[] = [...ROLE_TIERS, "__unassigned__"];
-  const byTier = new Map<string, TopologyNode[]>(tiers.map((t) => [t, []]));
-  for (const node of nodes) {
-    const role = (node.device_role || "").toLowerCase().trim();
-    const tier = ROLE_TIERS.includes(role) ? role : "__unassigned__";
-    byTier.get(tier)!.push(node);
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const neighbors = new Map(nodes.map((node) => [node.id, new Set<string>()]));
+  const confirmedEdges = edges.filter((edge) => edge.link_source !== "subnet" && edge.link_source !== "mgmt_subnet");
+  const layoutEdges = confirmedEdges.length > 0 ? confirmedEdges : edges;
+  for (const edge of layoutEdges) {
+    if (!nodeById.has(edge.source) || !nodeById.has(edge.target)) continue;
+    neighbors.get(edge.source)!.add(edge.target);
+    neighbors.get(edge.target)!.add(edge.source);
   }
 
-  const activeTiers = tiers.filter((t) => (byTier.get(t)?.length ?? 0) > 0);
-  const rowHeight = HEIGHT / Math.max(activeTiers.length, 1);
+  const tierById = new Map<string, HierarchyTier>();
+  const unvisited = new Set(nodes.map((node) => node.id));
+  while (unvisited.size > 0) {
+    const seed = unvisited.values().next().value as string;
+    const component: string[] = [];
+    const queue = [seed];
+    unvisited.delete(seed);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      component.push(current);
+      for (const neighbor of neighbors.get(current)!) {
+        if (!unvisited.has(neighbor)) continue;
+        unvisited.delete(neighbor);
+        queue.push(neighbor);
+      }
+    }
+
+    if (component.length === 1 && neighbors.get(seed)!.size === 0) {
+      tierById.set(seed, explicitHierarchyTier(nodeById.get(seed)!) || "unconnected");
+      continue;
+    }
+
+    const roots = component.filter((id) => explicitHierarchyTier(nodeById.get(id)!) === "core");
+    if (roots.length === 0) {
+      roots.push(
+        [...component].sort((a, b) => {
+          const degree = neighbors.get(b)!.size - neighbors.get(a)!.size;
+          return degree || nodeById.get(a)!.hostname.localeCompare(nodeById.get(b)!.hostname);
+        })[0]
+      );
+    }
+
+    const componentDistances = new Map<string, number>();
+    const distanceQueue = [...roots];
+    roots.forEach((id) => componentDistances.set(id, 0));
+    for (let index = 0; index < distanceQueue.length; index++) {
+      const current = distanceQueue[index];
+      for (const neighbor of neighbors.get(current)!) {
+        if (componentDistances.has(neighbor)) continue;
+        componentDistances.set(neighbor, componentDistances.get(current)! + 1);
+        distanceQueue.push(neighbor);
+      }
+    }
+    const maxDistance = Math.max(...componentDistances.values());
+
+    for (const id of component) {
+      const node = nodeById.get(id)!;
+      const explicitTier = explicitHierarchyTier(node);
+      if (explicitTier) {
+        tierById.set(id, explicitTier);
+        continue;
+      }
+
+      const distance = componentDistances.get(id) ?? 0;
+      const normalizedDepth = maxDistance <= 1 ? (distance === 0 ? 0 : 2) : Math.round((distance / maxDistance) * 2);
+      tierById.set(id, HIERARCHY_TIERS[normalizedDepth]);
+    }
+  }
+
+  const byTier = new Map<HierarchyTier, TopologyNode[]>(HIERARCHY_TIERS.map((tier) => [tier, []]));
+  for (const node of nodes) {
+    byTier.get(tierById.get(node.id) || "unconnected")!.push(node);
+  }
+
+  const sortByNeighbors = (tier: HierarchyTier, neighborTier: HierarchyTier) => {
+    const neighborPositions = new Map(
+      byTier.get(neighborTier)!.map((node, index) => [node.id, index])
+    );
+    const barycenter = (node: TopologyNode) => {
+      const positions = [...neighbors.get(node.id)!]
+        .map((id) => neighborPositions.get(id))
+        .filter((position): position is number => position !== undefined);
+      return positions.length ? positions.reduce((sum, position) => sum + position, 0) / positions.length : Infinity;
+    };
+    byTier.get(tier)!.sort(
+      (a, b) => barycenter(a) - barycenter(b) || a.hostname.localeCompare(b.hostname)
+    );
+  };
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let index = 1; index < HIERARCHY_TIERS.length; index++) {
+      sortByNeighbors(HIERARCHY_TIERS[index], HIERARCHY_TIERS[index - 1]);
+    }
+    for (let index = HIERARCHY_TIERS.length - 2; index >= 0; index--) {
+      sortByNeighbors(HIERARCHY_TIERS[index], HIERARCHY_TIERS[index + 1]);
+    }
+  }
 
   const out: LaidOutNode[] = [];
+  const activeTiers = HIERARCHY_TIERS.filter((tier) => byTier.get(tier)!.length > 0);
   activeTiers.forEach((tier, rowIndex) => {
     const rowNodes = byTier.get(tier)!;
-    const y = rowHeight * (rowIndex + 0.5);
+    const y = (HEIGHT * (rowIndex + 0.5)) / activeTiers.length;
     const colWidth = WIDTH / (rowNodes.length + 1);
     rowNodes.forEach((node, colIndex) => {
-      out.push({ ...node, x: colWidth * (colIndex + 1), y });
+      out.push({
+        ...node,
+        x: colWidth * (colIndex + 1),
+        y,
+        hierarchyTier: tierById.get(node.id),
+      });
     });
   });
   return out;
 }
 
 function roleTierLabel(tier: string): string {
-  if (tier === "__unassigned__") return "Unassigned role";
+  if (tier === "unconnected") return "Other / inferred only";
   return tier.charAt(0).toUpperCase() + tier.slice(1);
 }
 
@@ -332,7 +429,7 @@ export default function Topology() {
     dependent_count: number;
     dependent_device_ids: string[];
   } | null>(null);
-  const [showIpLabels, setShowIpLabels] = useState(true);
+  const [showIpLabels, setShowIpLabels] = useState(false);
   // Live NOC wall-display feed (GET /topology/ws) -- pushes the graph the
   // instant a device status changes, moves rack/DC, or gets added/removed,
   // instead of requiring a manual refresh. Defaults on; a user actively
@@ -343,8 +440,9 @@ export default function Topology() {
   const [lastLiveUpdate, setLastLiveUpdate] = useState<Date | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
 
-  // --- view mode: force-directed graph vs. data center / rack grouping ---
-  const [viewMode, setViewMode] = useState<"graph" | "layered" | "groups">("graph");
+  // --- view mode: topology hierarchy, free graph, or physical inventory ---
+  const [viewMode, setViewMode] = useState<"graph" | "layered" | "groups">("layered");
+  const [topologyScope, setTopologyScope] = useState<{ label: string; deviceIds: string[] } | null>(null);
   const [colorByUtilization, setColorByUtilization] = useState(false);
   // Badges each node with its interface_error_rate reading (errors seen
   // since the previous SNMP poll) directly on the map -- the node-level
@@ -787,11 +885,24 @@ export default function Topology() {
     return Array.from(new Set(graph.nodes.map((n) => n.site || "Unassigned"))).sort();
   }, [graph]);
 
+  const topologyScopeIds = useMemo(
+    () => (topologyScope ? new Set(topologyScope.deviceIds) : null),
+    [topologyScope]
+  );
+
+  const scopeBoundaryLinkCount = useMemo(() => {
+    if (!graph || !topologyScopeIds) return 0;
+    return graph.edges.filter((edge) => topologyScopeIds.has(edge.source) !== topologyScopeIds.has(edge.target)).length;
+  }, [graph, topologyScopeIds]);
+
   const filteredNodes = useMemo(() => {
     if (!graph) return [];
-    if (siteFilter === "all") return graph.nodes;
-    return graph.nodes.filter((n) => (n.site || "Unassigned") === siteFilter);
-  }, [graph, siteFilter]);
+    return graph.nodes.filter(
+      (node) =>
+        (siteFilter === "all" || (node.site || "Unassigned") === siteFilter) &&
+        (!topologyScopeIds || topologyScopeIds.has(node.id))
+    );
+  }, [graph, siteFilter, topologyScopeIds]);
 
   const filteredNodeIds = useMemo(() => new Set(filteredNodes.map((n) => n.id)), [filteredNodes]);
 
@@ -819,9 +930,9 @@ export default function Topology() {
   const laidOut = useMemo(() => {
     const result =
       viewMode === "layered"
-        ? layoutNodesLayered(filteredNodes)
+        ? layoutNodesLayered(filteredNodes, filteredEdges)
         : layoutNodes(filteredNodes, filteredEdges, nodePositionsRef.current);
-    // Layered mode is deterministic from role alone, so it shouldn't seed
+    // Hierarchy mode is deterministic from roles and links, so it shouldn't seed
     // the force layout's cache -- only remember positions that actually
     // came from the force simulation.
     if (viewMode !== "layered") {
@@ -944,6 +1055,60 @@ export default function Topology() {
     setSelection({ kind: "node", node: first });
   };
 
+  const openTopologyScope = (label: string, deviceIds: string[]) => {
+    if (deviceIds.length === 0) return;
+    setTopologyScope({ label, deviceIds });
+    setSiteFilter("all");
+    setViewMode("layered");
+    setSelection(null);
+    resetView();
+  };
+
+  const clearTopologyScope = () => {
+    setTopologyScope(null);
+    setSiteFilter("all");
+    resetView();
+  };
+
+  const groupedLinkCount = (devices: GroupedDevice[]) => {
+    const ids = new Set(devices.map((device) => device.id));
+    return graph?.edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target)).length ?? 0;
+  };
+
+  const renderGroupedDevices = (devices: GroupedDevice[]) => (
+    <ul className="flex flex-col gap-1">
+      {devices.map((device) => {
+        const fullNode = graph?.nodes.find((node) => node.id === device.id);
+        return (
+          <li key={device.id}>
+            <button
+              type="button"
+              onClick={() =>
+                fullNode &&
+                setSelection({ kind: "node", node: { ...fullNode, x: 0, y: 0 } as LaidOutNode })
+              }
+              disabled={!fullNode}
+              className={`flex w-full items-center gap-2 rounded-md border px-2.5 py-2 text-left text-xs transition-colors disabled:cursor-default ${
+                selectedNodeId === device.id
+                  ? "border-blue-300 bg-blue-50"
+                  : "border-transparent hover:border-slate-200 hover:bg-white"
+              }`}
+            >
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: STATUS_COLOR[device.status] || STATUS_COLOR.unknown }}
+              />
+              <span className="min-w-0 flex-1 truncate font-semibold text-slate-700">{device.hostname}</span>
+              <span className="shrink-0 text-[10px] text-slate-400">
+                {fullNode?.device_role || device.device_type || "device"}
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+
   // --- export the current view as a PNG ----------------------------------
   // No server round-trip -- serialize the live SVG (already has every
   // color as an inline attribute, no external stylesheet needed), rasterize
@@ -1008,31 +1173,31 @@ export default function Topology() {
         <div>
           <h1 className="text-2xl font-bold text-navy">Network Topology</h1>
           <p className="text-sm text-slate-500 mt-1 max-w-2xl">
-            Devices and the links between them — green badges and solid lines are confirmed physical links (LLDP/CDP neighbor discovery
-            via SNMP, or imported GNS3 lab wiring). Gray labels and dashed lines are logical/inferred connections based on interfaces sharing the same
-            subnet. Click a device or a link for details. Scroll to zoom, drag to pan.
+            Explore the network from core to access, or open a site/block to inspect only its devices and links. Solid green links are
+            discovered physical connections; dashed gray links are inferred. Select a link for port details. Scroll to zoom, drag to pan.
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           <div className="flex items-center rounded-lg border border-slate-200 bg-white shadow-sm overflow-hidden text-xs font-bold">
             <button
-              onClick={() => setViewMode("graph")}
-              className={`px-3 py-2 transition-colors ${viewMode === "graph" ? "bg-brandblue text-white" : "text-slate-600 hover:bg-slate-50"}`}
+              onClick={() => setViewMode("layered")}
+              title="Hierarchy inferred from device roles and discovered links"
+              className={`px-3 py-2 transition-colors ${viewMode === "layered" ? "bg-brandblue text-white" : "text-slate-600 hover:bg-slate-50"}`}
             >
-              Graph
+              Hierarchy
             </button>
             <button
-              onClick={() => setViewMode("layered")}
-              title="Rows by device role: core on top, then distribution, then access"
-              className={`px-3 py-2 transition-colors border-l border-slate-200 ${viewMode === "layered" ? "bg-brandblue text-white" : "text-slate-600 hover:bg-slate-50"}`}
+              onClick={() => setViewMode("graph")}
+              title="Free-form force-directed layout"
+              className={`px-3 py-2 transition-colors border-l border-slate-200 ${viewMode === "graph" ? "bg-brandblue text-white" : "text-slate-600 hover:bg-slate-50"}`}
             >
-              Layered
+              Free layout
             </button>
             <button
               onClick={() => setViewMode("groups")}
               className={`px-3 py-2 transition-colors border-l border-slate-200 ${viewMode === "groups" ? "bg-brandblue text-white" : "text-slate-600 hover:bg-slate-50"}`}
             >
-              Data Center / Rack
+              Blocks & racks
             </button>
           </div>
 
@@ -1096,8 +1261,8 @@ export default function Topology() {
           </div>
           <button
             onClick={exportPng}
-            disabled={exporting || viewMode !== "graph"}
-            title="Export current graph view as PNG"
+            disabled={exporting || viewMode === "groups"}
+            title="Export the current topology map as PNG"
             className="flex items-center gap-1.5 text-xs font-bold rounded-lg px-2.5 py-2 shadow-sm border bg-white text-slate-600 border-slate-200 hover:bg-slate-50 disabled:opacity-40"
           >
             {exporting ? "Exporting…" : "⭳ Export PNG"}
@@ -1114,7 +1279,7 @@ export default function Topology() {
           </button>
           <label className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm">
             <input type="checkbox" checked={showIpLabels} onChange={(e) => setShowIpLabels(e.target.checked)} />
-            Show interface IPs
+            Show IP labels
           </label>
           <label
             className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
@@ -1163,7 +1328,7 @@ export default function Topology() {
           >
             {pathMode ? "Cancel path trace" : "Trace path"}
           </button>
-          {sites.length > 1 && (
+          {sites.length > 1 && !topologyScope && (
             <select
               value={siteFilter}
               onChange={(e) => setSiteFilter(e.target.value)}
@@ -1399,6 +1564,29 @@ export default function Topology() {
         </div>
       )}
 
+      {topologyScope && viewMode !== "groups" && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-blue-600">Scoped topology</p>
+            <p className="truncate text-sm font-semibold text-navy">{topologyScope.label}</p>
+            <p className="text-[11px] text-slate-500">
+              Showing internal links only
+              {scopeBoundaryLinkCount > 0
+                ? ` · ${scopeBoundaryLinkCount} link${scopeBoundaryLinkCount === 1 ? "" : "s"} to outside devices hidden`
+                : ""}
+              .
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={clearTopologyScope}
+            className="shrink-0 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-bold text-blue-700 hover:bg-blue-100"
+          >
+            Show full network
+          </button>
+        </div>
+      )}
+
       {!loading && !error && graph && graph.nodes.length > 0 && (
         <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
           <div ref={diagramContainerRef} className="xl:col-span-3 bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden relative">
@@ -1444,20 +1632,36 @@ export default function Topology() {
                 transform={`scale(${view.scale}) translate(${-view.x}, ${-view.y})`}
                 style={{ transformOrigin: `${WIDTH / 2}px ${HEIGHT / 2}px` }}
               >
-                {/* Layered view: row labels + divider lines for each device_role tier */}
+                {/* Hierarchy lanes */}
                 {viewMode === "layered" && (
                   <g>
                     {(() => {
-                      const tiersPresent = [...ROLE_TIERS, "__unassigned__"].filter((t) =>
-                        laidOut.some((n) => (ROLE_TIERS.includes((n.device_role || "").toLowerCase().trim()) ? (n.device_role || "").toLowerCase().trim() : "__unassigned__") === t)
+                      const tiersPresent = HIERARCHY_TIERS.filter((tier) =>
+                        laidOut.some((node) => node.hierarchyTier === tier)
                       );
                       const rowHeight = HEIGHT / Math.max(tiersPresent.length, 1);
                       return tiersPresent.map((tier, i) => (
                         <g key={tier}>
                           {i > 0 && (
-                            <line x1={0} y1={rowHeight * i} x2={WIDTH} y2={rowHeight * i} stroke="#e2e8f0" strokeWidth={1} strokeDasharray="4 4" />
+                            <line
+                              x1={0}
+                              y1={rowHeight * i}
+                              x2={WIDTH}
+                              y2={rowHeight * i}
+                              stroke="#cbd5e1"
+                              strokeWidth={1}
+                              strokeDasharray="5 6"
+                            />
                           )}
-                          <text x={12} y={rowHeight * i + 16} fontSize={10} fontWeight={700} fill="#94a3b8" className="pointer-events-none select-none">
+                          <text
+                            x={12}
+                            y={rowHeight * i + 18}
+                            fontSize={10}
+                            fontWeight={800}
+                            letterSpacing={1.2}
+                            fill="#64748b"
+                            className="pointer-events-none select-none"
+                          >
                             {roleTierLabel(tier).toUpperCase()}
                           </text>
                         </g>
@@ -1487,6 +1691,11 @@ export default function Topology() {
                     const utilColor = colorByUtilization ? utilizationColor(e.utilization_pct) : null;
                     const edgeAlerting = alertOverlay && edgeHasActiveAlert(e);
                     const isStaleLink = e.link_source !== "subnet" && e.stale;
+                    const isInferredLink = e.link_source === "subnet" || e.link_source === "mgmt_subnet";
+                    const showLinkLabel =
+                      selectedEdgeKey === key ||
+                      onTracedPath ||
+                      (hoveredEdgeTip !== null && edgeKey(hoveredEdgeTip.edge) === key);
                     const srcLabelPos = pointAlong(a.x, a.y, b.x, b.y, 30);
                     const tgtLabelPos = pointAlong(b.x, b.y, a.x, a.y, 30);
                     const midX = (a.x + b.x) / 2;
@@ -1521,8 +1730,8 @@ export default function Topology() {
                     const memberModes = members ? new Set(members.map((m) => m.port_mode).filter(Boolean)) : null;
                     const uniformMode = memberModes && memberModes.size === 1 ? [...memberModes][0] : null;
                     const linkLabel =
-                      e.link_source === "subnet"
-                        ? e.subnet || ""
+                      isInferredLink
+                        ? e.subnet || (e.link_source === "mgmt_subnet" ? "MGMT SUBNET" : "INFERRED")
                         : `${e.link_source.toUpperCase()}${members && members.length > 1 ? ` ×${members.length}` : ""}${
                             uniformMode ? ` · ${uniformMode}` : ""
                           }${downMemberCount > 0 ? ` (${downMemberCount} down)` : ""}${isStaleLink ? " ⚠ stale" : ""}`; // "LLDP" / "CDP" -- confirmed neighbor, no subnet to show
@@ -1629,9 +1838,19 @@ export default function Topology() {
                               y1={a.y}
                               x2={b.x}
                               y2={b.y}
-                              stroke={onTracedPath ? "#7c3aed" : edgeAlerting ? "#dc2626" : active ? "#2563eb" : e.is_uplink ? "#0f766e" : utilColor || "#94a3b8"}
-                              strokeWidth={active ? 2.75 : e.is_uplink ? 3 : 1.5}
-                              strokeDasharray={isStaleLink ? "5 3" : undefined}
+                              stroke={
+                                onTracedPath
+                                  ? "#7c3aed"
+                                  : edgeAlerting
+                                  ? "#dc2626"
+                                  : active
+                                  ? "#2563eb"
+                                  : e.is_uplink
+                                  ? "#0f766e"
+                                  : utilColor || (isInferredLink ? "#94a3b8" : "#16a34a")
+                              }
+                              strokeWidth={active ? 2.75 : e.is_uplink ? 3 : isInferredLink ? 1.75 : 2}
+                              strokeDasharray={isInferredLink ? "6 5" : isStaleLink ? "5 3" : undefined}
                             />
                             {e.traffic_state === "flowing" && (
                               <line
@@ -1657,30 +1876,33 @@ export default function Topology() {
                             <animate attributeName="opacity" values="0.55;0.05;0.55" dur="1.6s" repeatCount="indefinite" />
                           </line>
                         )}
-                        {/* subnet / link-source label at midpoint */}
-                        <rect
-                          x={midX - linkLabel.length * 3.1 - 4}
-                          y={midY - 15}
-                          width={linkLabel.length * 6.2 + 8}
-                          height={13}
-                          rx={3}
-                          fill={
-                            isStaleLink ? "#fef3c7" : e.link_source !== "subnet" ? "#dcfce7" : active ? "#dbeafe" : "#f1f5f9"
-                          }
-                          opacity={0.95}
-                        />
-                        <text
-                          x={midX}
-                          y={midY - 5.5}
-                          textAnchor="middle"
-                          className="pointer-events-none select-none"
-                          fontSize={9.5}
-                          fontWeight={600}
-                          fill={isStaleLink ? "#92400e" : e.link_source !== "subnet" ? "#166534" : active ? "#1e3a8a" : "#64748b"}
-                          fontFamily="ui-monospace, monospace"
-                        >
-                          {linkLabel}
-                        </text>
+                        {showLinkLabel && (
+                          <>
+                            <rect
+                              x={midX - linkLabel.length * 3.1 - 4}
+                              y={midY - 15}
+                              width={linkLabel.length * 6.2 + 8}
+                              height={13}
+                              rx={3}
+                              fill={
+                                isStaleLink ? "#fef3c7" : isInferredLink ? "#f1f5f9" : active ? "#dbeafe" : "#dcfce7"
+                              }
+                              opacity={0.98}
+                            />
+                            <text
+                              x={midX}
+                              y={midY - 5.5}
+                              textAnchor="middle"
+                              className="pointer-events-none select-none"
+                              fontSize={9.5}
+                              fontWeight={700}
+                              fill={isStaleLink ? "#92400e" : isInferredLink ? "#475569" : active ? "#1e3a8a" : "#166534"}
+                              fontFamily="ui-monospace, monospace"
+                            >
+                              {linkLabel}
+                            </text>
+                          </>
+                        )}
 
                         {/* per-endpoint interface IP chips -- only meaningful for subnet-inferred edges */}
                         {showIpLabels && hasIps && (
@@ -1763,6 +1985,7 @@ export default function Topology() {
                         onMouseEnter={() => setHoveredId(node.id)}
                         onClick={() => (pathMode ? handlePathClick(node.id) : setSelection({ kind: "node", node }))}
                       >
+                        <title>{`${node.hostname} · ${node.ip_address}${node.device_role ? ` · ${node.device_role}` : ""}`}</title>
                         {pathMode && (pathSourceId === node.id || pathTargetId === node.id || pathDeviceIds.includes(node.id)) && (
                           <circle r={26} fill="none" stroke="#7c3aed" strokeWidth={2.5} strokeDasharray="4 3" />
                         )}
@@ -1875,23 +2098,31 @@ export default function Topology() {
                         <text
                           y={32}
                           textAnchor="middle"
-                          fontSize={11}
+                          fontSize={10.5}
                           fontWeight={700}
                           fill="#1e293b"
+                          stroke="white"
+                          strokeWidth={3}
+                          paintOrder="stroke"
                           className="pointer-events-none select-none"
                         >
                           {node.hostname}
                         </text>
-                        <text
-                          y={44}
-                          textAnchor="middle"
-                          fontSize={9}
-                          fill="#94a3b8"
-                          fontFamily="ui-monospace, monospace"
-                          className="pointer-events-none select-none"
-                        >
-                          {node.ip_address}
-                        </text>
+                        {showIpLabels && (
+                          <text
+                            y={44}
+                            textAnchor="middle"
+                            fontSize={9}
+                            fill="#64748b"
+                            fontFamily="ui-monospace, monospace"
+                            stroke="white"
+                            strokeWidth={2.5}
+                            paintOrder="stroke"
+                            className="pointer-events-none select-none"
+                          >
+                            {node.ip_address}
+                          </text>
+                        )}
                         <text
                           x={-24}
                           y={4}
@@ -1914,6 +2145,7 @@ export default function Topology() {
               const e = hoveredEdgeTip.edge;
               const src = graph.nodes.find((n) => n.id === e.source);
               const tgt = graph.nodes.find((n) => n.id === e.target);
+              const inferredLink = e.link_source === "subnet" || e.link_source === "mgmt_subnet";
               // Summarize member port modes: if every member agrees, show
               // one mode chip; if they differ (mixed trunk/access on one
               // bundle), say "mixed" rather than picking one arbitrarily.
@@ -1939,10 +2171,10 @@ export default function Topology() {
                   <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                     <span
                       className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                        e.link_source === "subnet" ? "bg-slate-600" : "bg-emerald-600"
+                        inferredLink ? "bg-slate-600" : "bg-emerald-600"
                       }`}
                     >
-                      {e.link_source === "subnet" ? "inferred" : `${e.link_source.toUpperCase()} confirmed`}
+                      {inferredLink ? "inferred" : `${e.link_source.toUpperCase()} confirmed`}
                     </span>
                     {modeSummary && (
                       <span
@@ -1980,7 +2212,17 @@ export default function Topology() {
             })()}
 
             <div className="flex flex-wrap gap-4 items-center px-5 py-3 border-t border-slate-100 text-xs text-slate-500">
-              <span className="font-bold text-slate-400 uppercase tracking-wide text-[10px]">Status</span>
+              <span className="font-bold text-slate-400 uppercase tracking-wide text-[10px]">Links</span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-5 border-t-2 border-emerald-600" />
+                Confirmed physical
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-5 border-t-2 border-dashed border-slate-400" />
+                Inferred subnet
+              </span>
+              <span className="w-px h-3 bg-slate-200 mx-1" />
+              <span className="font-bold text-slate-400 uppercase tracking-wide text-[10px]">Device status</span>
               {Object.entries(STATUS_COLOR).map(([status, color]) => (
                 <span key={status} className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: color }} />
@@ -2042,80 +2284,99 @@ export default function Topology() {
                 <p className="text-sm text-slate-400">No devices in inventory yet.</p>
               )}
               {!groupsLoading && !groupsError && groups && groups.length > 0 && (
-                <div className="flex flex-col gap-6">
-                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-400 uppercase tracking-wide">
-                    <span>🏛️</span> Company
-                  </div>
-                  {groups.map((block) => (
-                    <div key={block.name} className="border border-slate-200 rounded-xl overflow-hidden">
-                      <div className="flex items-center justify-between px-4 py-2.5 bg-slate-50 border-b border-slate-200">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm">🏢</span>
-                          <h3 className="text-sm font-bold text-navy">{block.name}</h3>
-                        </div>
-                        <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wide">
-                          {block.device_count} device{block.device_count === 1 ? "" : "s"} ·{" "}
-                          {block.data_centers.reduce((n, dc) => n + dc.racks.length, 0)} rack
-                          {block.data_centers.reduce((n, dc) => n + dc.racks.length, 0) === 1 ? "" : "s"}
-                        </span>
-                      </div>
-                      <div className="p-4 flex flex-col gap-4">
-                        {block.data_centers.map((dc) => (
-                          <div key={dc.name}>
-                            {/* Data center is an optional middle tier between block
-                                and rack -- most orgs never set it, so every device
-                                lands in a single "Unassigned" data center and this
-                                header is skipped to avoid noise. */}
-                            {(dc.name !== "Unassigned" || block.data_centers.length > 1) && (
-                              <div className="flex items-center gap-1.5 mb-2">
-                                <span className="text-xs">🏗️</span>
-                                <span className="text-xs font-bold text-slate-500">{dc.name}</span>
-                              </div>
-                            )}
-                            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-                              {dc.racks.map((rack) => (
-                                <div key={rack.name} className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50/40">
-                                  <div className="flex items-center gap-1.5 px-3 py-1.5 bg-white border-b border-slate-200">
-                                    <span className="text-xs">🗄️</span>
-                                    <span className="text-xs font-bold text-slate-600">{rack.name}</span>
-                                    <span className="text-[10px] text-slate-400 ml-auto">{rack.devices.length}</span>
-                                  </div>
-                                  <ul className="p-2 flex flex-col gap-1">
-                                    {rack.devices.map((dv) => {
-                                      const fullNode = graph.nodes.find((n) => n.id === dv.id);
-                                      return (
-                                        <li
-                                          key={dv.id}
-                                          onClick={() =>
-                                            fullNode &&
-                                            setSelection({ kind: "node", node: { ...fullNode, x: 0, y: 0 } as LaidOutNode })
-                                          }
-                                          className={`flex items-center gap-2 text-xs rounded-md px-2 py-1.5 cursor-pointer border transition-colors ${
-                                            selectedNodeId === dv.id
-                                              ? "border-brandblue bg-blue-50"
-                                              : "border-transparent hover:bg-white hover:border-slate-200"
-                                          }`}
-                                        >
-                                          <span
-                                            className="w-2 h-2 rounded-full shrink-0"
-                                            style={{ backgroundColor: STATUS_COLOR[dv.status] || STATUS_COLOR.unknown }}
-                                          />
-                                          <span className="font-semibold text-slate-700 truncate">{dv.hostname}</span>
-                                          {dv.device_type && (
-                                            <span className="text-[10px] text-slate-400 ml-auto shrink-0">{dv.device_type}</span>
-                                          )}
-                                        </li>
-                                      );
-                                    })}
-                                  </ul>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
+                <div className="flex flex-col gap-4">
+                  <div className="flex flex-wrap items-end justify-between gap-2 border-b border-slate-200 pb-3">
+                    <div>
+                      <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Network inventory</p>
+                      <p className="mt-1 text-sm font-semibold text-navy">Block → data center → rack → device</p>
                     </div>
-                  ))}
+                    <p className="text-xs text-slate-500">Expand a block to drill down, or open its filtered topology map.</p>
+                  </div>
+                  {groups.map((block) => {
+                    const blockDevices = block.data_centers.flatMap((dc) =>
+                      dc.racks.flatMap((rack) => rack.devices)
+                    );
+                    const rackCount = block.data_centers.reduce((count, dc) => count + dc.racks.length, 0);
+                    return (
+                      <div key={block.name} className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+                        <div className="flex items-start gap-3 p-4">
+                          <details className="group/block min-w-0 flex-1">
+                            <summary className="flex cursor-pointer list-none items-center gap-3">
+                              <span className="text-xl transition-transform group-open/block:rotate-90" aria-hidden="true">›</span>
+                              <span className="min-w-0 flex-1">
+                                <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Block</span>
+                                <span className="block truncate text-sm font-bold text-navy">{block.name}</span>
+                              </span>
+                              <span className="hidden shrink-0 text-xs text-slate-500 sm:block">
+                                {block.device_count} devices · {rackCount} racks · {groupedLinkCount(blockDevices)} links
+                              </span>
+                            </summary>
+                            <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
+                              {block.data_centers.map((dc) => {
+                                const dataCenterDevices = dc.racks.flatMap((rack) => rack.devices);
+                                return (
+                                  <div key={`${block.name}-${dc.name}`} className="rounded-lg border border-slate-200 bg-slate-50/70">
+                                    <div className="flex items-start gap-3 p-3">
+                                      <details className="group/datacenter min-w-0 flex-1">
+                                        <summary className="flex cursor-pointer list-none items-center gap-2">
+                                          <span className="transition-transform group-open/datacenter:rotate-90" aria-hidden="true">›</span>
+                                          <span className="min-w-0 flex-1">
+                                            <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Data center</span>
+                                            <span className="block truncate text-xs font-bold text-slate-700">{dc.name}</span>
+                                          </span>
+                                          <span className="shrink-0 text-[10px] text-slate-500">
+                                            {dc.device_count} devices · {dc.racks.length} racks
+                                          </span>
+                                        </summary>
+                                        <div className="mt-3 grid grid-cols-1 gap-2 border-t border-slate-200 pt-3 lg:grid-cols-2">
+                                          {dc.racks.map((rack) => (
+                                            <details key={`${block.name}-${dc.name}-${rack.name}`} className="group/rack rounded-lg border border-slate-200 bg-white">
+                                              <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2">
+                                                <span className="transition-transform group-open/rack:rotate-90" aria-hidden="true">›</span>
+                                                <span className="min-w-0 flex-1 truncate text-xs font-semibold text-slate-700">
+                                                  {rack.name}
+                                                </span>
+                                                <span className="shrink-0 text-[10px] text-slate-400">
+                                                  {rack.devices.length} devices
+                                                </span>
+                                              </summary>
+                                              <div className="border-t border-slate-100 p-2">
+                                                {rack.devices.length > 0 ? (
+                                                  renderGroupedDevices(rack.devices)
+                                                ) : (
+                                                  <p className="px-2 py-2 text-xs text-slate-400">No devices assigned.</p>
+                                                )}
+                                              </div>
+                                            </details>
+                                          ))}
+                                        </div>
+                                      </details>
+                                      <button
+                                        type="button"
+                                        onClick={() => openTopologyScope(`${block.name} / ${dc.name}`, dataCenterDevices.map((device) => device.id))}
+                                        disabled={dataCenterDevices.length === 0}
+                                        className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[10px] font-bold text-brandblue hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        Map
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </details>
+                          <button
+                            type="button"
+                            onClick={() => openTopologyScope(block.name, blockDevices.map((device) => device.id))}
+                            disabled={blockDevices.length === 0}
+                            className="shrink-0 rounded-lg bg-brandblue px-3 py-2 text-xs font-bold text-white shadow-sm hover:bg-navy disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            Open map
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
