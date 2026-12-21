@@ -11,10 +11,11 @@ import {
   InterfaceCurrentStatus,
   InterfaceStatusHistoryEntry,
   DeviceMetric,
+  InterfaceMetricReading,
 } from "../lib/types";
 import Sparkline from "../components/Sparkline";
 import PacketCapturePanel, { PacketCaptureTarget } from "../components/PacketCapturePanel";
-import InterfaceTrafficPanel from "../components/InterfaceTrafficPanel";
+import InterfaceTrafficPanel, { formatBitrate } from "../components/InterfaceTrafficPanel";
 import InterfaceFlowPanel from "../components/InterfaceFlowPanel";
 import LinkTrafficPanel from "../components/LinkTrafficPanel";
 
@@ -239,6 +240,12 @@ function utilizationColor(pct: number | null | undefined): string | null {
   if (pct >= 80) return "#dc2626";
   if (pct >= 60) return "#d97706";
   return "#16a34a";
+}
+
+function interfaceUtilization(metric: InterfaceMetricReading): number | null {
+  const values = [metric.utilization_pct, metric.in_utilization_pct, metric.out_utilization_pct]
+    .filter((value): value is number => value !== null && value !== undefined);
+  return values.length ? Math.max(...values) : null;
 }
 
 /** Amber -> red for a node's interface-error badge: any errors at all is
@@ -506,6 +513,36 @@ export default function Topology() {
   const [ifaceHistoryFor, setIfaceHistoryFor] = useState<string | null>(null);
   const [metricHistory, setMetricHistory] = useState<DeviceMetric[] | null>(null);
   const [metricHistoryLoading, setMetricHistoryLoading] = useState(false);
+  const [interfaceMetrics, setInterfaceMetrics] = useState<InterfaceMetricReading[] | null>(null);
+  const [interfaceMetricsLoading, setInterfaceMetricsLoading] = useState(false);
+  const [interfaceMetricsError, setInterfaceMetricsError] = useState<string | null>(null);
+
+  const topInterfaces = useMemo(() => {
+    const bandwidth = (metric: InterfaceMetricReading) => Math.max(metric.in_bps ?? 0, metric.out_bps ?? 0);
+
+    return [...(interfaceMetrics ?? [])]
+      .filter((metric) =>
+        interfaceUtilization(metric) !== null || metric.in_bps != null || metric.out_bps != null
+      )
+      .sort((a, b) => {
+        const aUtilization = interfaceUtilization(a);
+        const bUtilization = interfaceUtilization(b);
+        if (aUtilization !== null || bUtilization !== null) {
+          return (bUtilization ?? -1) - (aUtilization ?? -1);
+        }
+        return bandwidth(b) - bandwidth(a);
+      })
+      .slice(0, 5);
+  }, [interfaceMetrics]);
+  const latestInterfacePollAt = useMemo(
+    () =>
+      (interfaceMetrics ?? []).reduce<string | null>(
+        (latest, metric) =>
+          !latest || Date.parse(metric.polled_at) > Date.parse(latest) ? metric.polled_at : latest,
+        null
+      ),
+    [interfaceMetrics]
+  );
 
   useEffect(() => {
     setDetailTab("overview");
@@ -529,6 +566,44 @@ export default function Topology() {
       .then((res) => setMetricHistory(res.data))
       .catch(() => setMetricHistory([]))
       .finally(() => setMetricHistoryLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selection?.kind === "node" ? selection.node.id : null]);
+
+  useEffect(() => {
+    const deviceId = selection?.kind === "node" ? selection.node.id : null;
+    setInterfaceMetrics(null);
+    setInterfaceMetricsError(null);
+    if (!deviceId) {
+      setInterfaceMetricsLoading(false);
+      return;
+    }
+
+    let active = true;
+    const load = () => {
+      api
+        .get<InterfaceMetricReading[]>(`/devices/${deviceId}/metrics/interfaces`)
+        .then((res) => {
+          if (!active) return;
+          setInterfaceMetrics(res.data);
+          setInterfaceMetricsError(null);
+        })
+        .catch((err) => {
+          if (!active) return;
+          const detail = err?.response?.data?.detail;
+          setInterfaceMetricsError(typeof detail === "string" ? detail : "Failed to load interface traffic.");
+        })
+        .finally(() => {
+          if (active) setInterfaceMetricsLoading(false);
+        });
+    };
+
+    setInterfaceMetricsLoading(true);
+    load();
+    const refresh = window.setInterval(load, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(refresh);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selection?.kind === "node" ? selection.node.id : null]);
 
@@ -2130,6 +2205,81 @@ export default function Topology() {
                     <dd className="text-slate-700">{selection.node.has_config_on_file ? "Yes" : "No"}</dd>
                   </div>
                 </dl>
+                <section className="border border-slate-200 rounded-lg p-2.5 bg-slate-50">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-[11px] font-bold uppercase text-slate-500 tracking-wide">
+                      Top Interface Utilization & Bandwidth
+                    </h4>
+                    <button
+                      onClick={() => setDetailTab("interfaces")}
+                      className="shrink-0 text-[10px] font-semibold text-brandblue hover:underline"
+                    >
+                      All interfaces →
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[10px] text-slate-400">
+                    Highest utilization · refreshes every 30 seconds
+                    {latestInterfacePollAt && ` · latest poll ${new Date(latestInterfacePollAt).toLocaleTimeString()}`}
+                  </p>
+                  {interfaceMetricsLoading && !interfaceMetrics && (
+                    <p className="mt-2 text-[11px] text-slate-400">Loading interface metrics…</p>
+                  )}
+                  {interfaceMetricsError && (
+                    <p className="mt-2 text-[11px] text-riskcrit">{interfaceMetricsError}</p>
+                  )}
+                  {!interfaceMetricsLoading && !interfaceMetricsError && interfaceMetrics && topInterfaces.length === 0 && (
+                    <p className="mt-2 text-[11px] text-slate-400">
+                      No interface bandwidth samples are available for this switch yet.
+                    </p>
+                  )}
+                  {topInterfaces.length > 0 && (
+                    <div className="mt-2">
+                      <div className="grid grid-cols-[minmax(0,1.3fr)_42px_minmax(0,1fr)_minmax(0,1fr)] gap-1 px-1 text-[9px] font-bold uppercase tracking-wide text-slate-400">
+                        <span>Interface</span>
+                        <span className="text-right">Util.</span>
+                        <span className="text-right">Rx</span>
+                        <span className="text-right">Tx</span>
+                      </div>
+                      <ul className="mt-1 space-y-0.5">
+                        {topInterfaces.map((metric) => {
+                          const utilization = interfaceUtilization(metric);
+                          return (
+                            <li
+                              key={metric.if_index}
+                              className="grid grid-cols-[minmax(0,1.3fr)_42px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-1 rounded px-1 py-1 text-[10px] hover:bg-white"
+                            >
+                              <button
+                                onClick={() =>
+                                  setTrafficTarget({
+                                    deviceId: selection.node.id,
+                                    hostname: selection.node.hostname,
+                                    ifDescr: metric.if_descr,
+                                  })
+                                }
+                                title={`Open traffic details for ${metric.if_descr}`}
+                                className="truncate text-left font-semibold text-brandblue hover:underline"
+                              >
+                                {metric.if_descr}
+                              </button>
+                              <span
+                                className="text-right font-mono font-bold"
+                                style={{ color: utilizationColor(utilization) || "#64748b" }}
+                              >
+                                {utilization === null ? "—" : `${utilization.toFixed(utilization < 10 ? 2 : 1)}%`}
+                              </span>
+                              <span className="truncate text-right font-mono text-slate-600" title="Inbound bandwidth">
+                                {formatBitrate(metric.in_bps)}
+                              </span>
+                              <span className="truncate text-right font-mono text-slate-600" title="Outbound bandwidth">
+                                {formatBitrate(metric.out_bps)}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                </section>
                 {selection.node.flagged_unstable && (
                   <p className="text-[11px] bg-red-50 border border-red-200 text-riskcrit rounded-lg px-2.5 py-1.5">
                     Flagged unstable — automated deploys blocked pending manual review.

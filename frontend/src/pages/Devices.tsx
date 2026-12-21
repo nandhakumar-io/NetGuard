@@ -41,6 +41,7 @@ import SnmpCredentialsModal from "../components/SnmpCredentialsModal";
 import InterfaceTrafficPanel, { formatBitrate } from "../components/InterfaceTrafficPanel";
 import SshCredentialsModal from "../components/SshCredentialsModal";
 import BulkRotateCredentialsModal from "../components/BulkRotateCredentialModal";
+import BulkEditDeviceModal from "../components/BulkEditDeviceModal";
 import { ImpactClassificationBadge, ImpactClassification } from "../components/ImpactClassificationBadge";
 import { VENDOR_CATALOG, getEffectiveCapabilities } from "../lib/deviceCatalog";
 
@@ -2489,6 +2490,7 @@ export default function Devices() {
   const [bulkRackValue, setBulkRackValue] = useState("");
   const [bulkRoleValue, setBulkRoleValue] = useState("");
   const [showBulkRotateModal, setShowBulkRotateModal] = useState(false);
+  const [showBulkEditModal, setShowBulkEditModal] = useState(false);
 
   const toggleSelected = (id: string) => {
     setSelectedIds((prev) => {
@@ -4343,6 +4345,13 @@ export default function Devices() {
           </div>
 
           <button
+            onClick={() => setShowBulkEditModal(true)}
+            disabled={bulkBusy}
+            className="text-xs font-semibold bg-accent text-navy hover:bg-white px-3 py-1.5 rounded-full disabled:opacity-40 whitespace-nowrap"
+          >
+            Bulk edit details
+          </button>
+          <button
             onClick={() => setShowBulkRotateModal(true)}
             disabled={bulkBusy}
             className="text-xs font-semibold bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full disabled:opacity-40 whitespace-nowrap"
@@ -5128,6 +5137,22 @@ export default function Devices() {
               } else {
                 setBulkError(null);
               }
+            }}
+          />
+        )}
+
+        {showBulkEditModal && (
+          <BulkEditDeviceModal
+            devices={devices.filter((device) => selectedIds.has(device.id))}
+            onClose={() => setShowBulkEditModal(false)}
+            onDone={(result) => {
+              const notices = [
+                result.settingsUpdated > 0 && `Settings updated on ${result.settingsUpdated} device(s)`,
+                result.credentialsUpdated > 0 && `credentials updated on ${result.credentialsUpdated} device(s)`,
+              ].filter(Boolean);
+              setBulkNotice(notices.length ? `${notices.join("; ")}.` : null);
+              setBulkError(result.failures.length ? `Bulk edit errors: ${result.failures.join("; ")}` : null);
+              load();
             }}
           />
         )}

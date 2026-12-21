@@ -32,6 +32,107 @@ const fmtTime = (t: string | null) => (t ? new Date(t).toLocaleString() : "—")
 const errorText = (err: any, fallback: string) =>
   typeof err?.response?.data?.detail === "string" ? err.response.data.detail : fallback;
 
+function SavedPolicyReference({
+  policies,
+  destinations,
+}: {
+  policies: RetentionPolicy[];
+  destinations: BackupDestination[];
+}) {
+  if (!policies.length) return null;
+
+  const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  const schedule = (policy: RetentionPolicy) => {
+    if (policy.frequency === "interval") return `Every ${policy.interval_hours} hours`;
+    const time = `${String(policy.hour_utc).padStart(2, "0")}:00 UTC`;
+    return policy.frequency === "weekly"
+      ? `Every ${weekdays[policy.day_of_week] ?? "week"} at ${time}`
+      : `Daily at ${time}`;
+  };
+  const destinationSummary = (policy: RetentionPolicy) => {
+    if (!policy.archive_enabled) return "Off";
+    if (!policy.destination_ids?.length) return "All enabled destinations";
+    return policy.destination_ids
+      .map((id) => {
+        const destination = destinations.find((item) => item.id === id);
+        if (!destination) return "Unknown destination";
+        return destination.enabled ? destination.name : `${destination.name} (disabled)`;
+      })
+      .join(", ");
+  };
+
+  return (
+    <section className={`${card} mb-5`}>
+      <div className="mb-3">
+        <h2 className="text-sm font-bold text-navy dark:text-white">Saved Policy Reference</h2>
+        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          Read-only summary of the last saved settings. Unsaved edits above are not reflected here.
+        </p>
+      </div>
+      <div className="grid gap-3 lg:grid-cols-2">
+        {policies.map((policy) => (
+          <div key={policy.kind} className="rounded-lg border border-slate-200 dark:border-slate-700 p-3">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-navy dark:text-white">{TITLES[policy.kind]}</h3>
+              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                policy.enabled
+                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+              }`}>
+                {policy.enabled ? "Enabled" : "Disabled"}
+              </span>
+            </div>
+            <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-[11px] sm:grid-cols-2">
+              <div>
+                <dt className="font-semibold text-slate-400">Schedule</dt>
+                <dd className="mt-0.5 text-slate-700 dark:text-slate-200">{schedule(policy)}</dd>
+              </div>
+              <div>
+                <dt className="font-semibold text-slate-400">Archive format</dt>
+                <dd className="mt-0.5 text-slate-700 dark:text-slate-200">{policy.compression}</dd>
+              </div>
+              {policy.kind === "terminal_recordings" && (
+                <div>
+                  <dt className="font-semibold text-slate-400">Compress recordings on disk</dt>
+                  <dd className="mt-0.5 text-slate-700 dark:text-slate-200">
+                    {policy.compress_local ? `After ${policy.compress_after_days} days` : "Off"}
+                  </dd>
+                </div>
+              )}
+              <div>
+                <dt className="font-semibold text-slate-400">Local purge</dt>
+                <dd className="mt-0.5 text-slate-700 dark:text-slate-200">
+                  {policy.purge_enabled ? `Delete after ${policy.retention_days} days` : "Disabled"}
+                </dd>
+              </div>
+              <div>
+                <dt className="font-semibold text-slate-400">Remote backup</dt>
+                <dd className="mt-0.5 text-slate-700 dark:text-slate-200">{destinationSummary(policy)}</dd>
+              </div>
+              <div>
+                <dt className="font-semibold text-slate-400">Require off-site copy before purge</dt>
+                <dd className="mt-0.5 text-slate-700 dark:text-slate-200">
+                  {policy.require_archive_before_purge ? "Yes" : "No"}
+                </dd>
+              </div>
+              <div>
+                <dt className="font-semibold text-slate-400">Last run</dt>
+                <dd className="mt-0.5 text-slate-700 dark:text-slate-200">
+                  {fmtTime(policy.last_run_at)}{policy.last_run_status ? ` · ${policy.last_run_status}` : ""}
+                </dd>
+              </div>
+              <div>
+                <dt className="font-semibold text-slate-400">Next run</dt>
+                <dd className="mt-0.5 text-slate-700 dark:text-slate-200">{fmtTime(policy.next_run_at)}</dd>
+              </div>
+            </dl>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function PolicyCard({
   policy,
   destinations,
@@ -299,6 +400,8 @@ export default function Retention() {
           <PolicyCard key={p.kind} policy={p} destinations={destinations} onChanged={load} />
         ))}
       </div>
+
+      <SavedPolicyReference policies={policies} destinations={destinations} />
 
       <div className={`${card} overflow-x-auto`}>
         <table className="w-full text-xs min-w-[760px] text-slate-600 dark:text-slate-300">

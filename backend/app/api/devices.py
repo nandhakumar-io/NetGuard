@@ -630,12 +630,16 @@ def bulk_device_action(
     payload: BulkDeviceActionRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(INVENTORY_MANAGER_ROLES),
+    tenant_id=Depends(get_tenant_scope),
 ):
     """Applies one action to many devices at once from the Inventory
     page's multi-select toolbar. See BulkDeviceActionRequest docstring
     for the `params` shape each action expects.
     """
-    devices = db.query(Device).filter(Device.id.in_(payload.device_ids)).all()
+    query = db.query(Device).filter(Device.id.in_(payload.device_ids))
+    if tenant_id is not None:
+        query = query.filter(Device.tenant_id == tenant_id)
+    devices = query.all()
     found = {d.id: d for d in devices}
     missing = set(payload.device_ids) - set(found.keys())
     failed: dict[str, str] = {str(m): "Device not found" for m in missing}
@@ -888,6 +892,7 @@ def update_device(
     db: Session = Depends(get_db),
     current_user: User = Depends(INVENTORY_MANAGER_ROLES),
     _opa: User = Depends(require_opa_authz("device:write")),
+    tenant_id=Depends(get_tenant_scope),
 ):
     """Partial update -- e.g. enabling SNMP monitoring on a device that was
     added before its community string / SNMPv3 credentials were set up, or
@@ -895,7 +900,7 @@ def update_device(
     or bulk move). Only fields present in the request body are changed.
     """
     device = db.get(Device, device_id)
-    if not device:
+    if not device or (tenant_id is not None and device.tenant_id != tenant_id):
         raise HTTPException(status_code=404, detail="Device not found")
 
     updates = payload.model_dump(exclude_unset=True)

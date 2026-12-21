@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api import captures as captures_api
+from app.api import devices as devices_api
 from app.api import wireless as wireless_api
 from app.core.config import Settings, settings
 from app.core.database import Base, get_db
@@ -21,6 +22,7 @@ from app.main import app
 from app.models.device import Device, DeviceVendor
 from app.models.tenant import Tenant
 from app.models.user import User, UserRole
+from app.schemas.device import DeviceUpdate
 from app.services import capture_service
 
 
@@ -135,6 +137,85 @@ def test_cached_discovery_enforces_tenant_isolation(test_env):
     app.dependency_overrides[get_current_user] = lambda: scoped_user
     resp = client.get(f"/api/v1/devices/{other_dev_id}/discovery/cached")
     assert resp.status_code == 404
+
+
+def test_bulk_credential_rotation_is_limited_to_user_tenant(test_env):
+    client, Session, tenant = test_env
+    other_tenant = Tenant(id=uuid.uuid4(), name="Other", slug="other")
+    db = Session()
+    db.add(other_tenant)
+    db.commit()
+    own_device = Device(
+        id=uuid.uuid4(),
+        hostname="own-sw",
+        ip_address="10.1.1.1",
+        vendor=DeviceVendor.CISCO,
+        tenant_id=tenant.id,
+    )
+    other_device = Device(
+        id=uuid.uuid4(),
+        hostname="other-sw",
+        ip_address="10.2.2.2",
+        vendor=DeviceVendor.JUNIPER,
+        tenant_id=other_tenant.id,
+    )
+    db.add_all([own_device, other_device])
+    db.commit()
+    own_id, other_id = str(own_device.id), str(other_device.id)
+    db.close()
+
+    admin = _make_user(UserRole.NETWORK_ADMIN, tenant.id)
+    app.dependency_overrides[get_current_user] = lambda: admin
+    response = client.post(
+        "/api/v1/devices/bulk",
+        json={
+            "device_ids": [own_id, other_id],
+            "action": "rotate_credentials",
+            "params": {"ssh_password": "updated-secret"},
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["affected_device_ids"] == [own_id]
+    assert payload["failed"] == {other_id: "Device not found"}
+
+    db = Session()
+    assert db.get(Device, uuid.UUID(own_id)).ssh_password_encrypted
+    assert db.get(Device, uuid.UUID(other_id)).ssh_password_encrypted is None
+    db.close()
+
+
+def test_device_update_is_limited_to_user_tenant(test_env):
+    _client, Session, tenant = test_env
+    other_tenant = Tenant(id=uuid.uuid4(), name="Other", slug="other")
+    db = Session()
+    db.add(other_tenant)
+    db.commit()
+    other_device = Device(
+        id=uuid.uuid4(),
+        hostname="other-sw",
+        ip_address="10.2.2.2",
+        vendor=DeviceVendor.JUNIPER,
+        tenant_id=other_tenant.id,
+    )
+    db.add(other_device)
+    db.commit()
+
+    admin = _make_user(UserRole.NETWORK_ADMIN, tenant.id)
+    with pytest.raises(HTTPException) as exc:
+        devices_api.update_device(
+            device_id=other_device.id,
+            payload=DeviceUpdate(site="unauthorized"),
+            db=db,
+            current_user=admin,
+            _opa=admin,
+            tenant_id=tenant.id,
+        )
+    assert exc.value.status_code == 404
+    db.refresh(other_device)
+    assert other_device.site is None
+    db.close()
 
 
 @pytest.mark.parametrize("bad_ip", ["127.0.0.1", "::1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "not-an-ip"])
