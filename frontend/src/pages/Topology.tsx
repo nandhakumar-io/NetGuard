@@ -3189,8 +3189,8 @@ export default function Topology() {
                     ) : (!e.local_port || !e.neighbor_port) && (
                       <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-relaxed text-amber-900">
                         {e.link_source === "subnet" || e.link_source === "mgmt_subnet"
-                          ? "This connection is inferred from a shared subnet; subnet discovery has no physical interface or port numbers. Run LLDP/CDP neighbor discovery on both devices to populate them."
-                          : "No endpoint port names were reported by this link discovery. Run LLDP/CDP neighbor discovery on both devices to refresh the physical link details."}
+                          ? "This connection is inferred from a shared subnet; it has no physical port data. A single LLDP/CDP discovery on either endpoint can add the port pair."
+                          : "No endpoint port names were reported. A single LLDP/CDP discovery on either endpoint can provide the port pair; discovering both ends can fill in missing peer port names."}
                       </div>
                     )}
 
