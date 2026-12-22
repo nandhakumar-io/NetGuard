@@ -152,6 +152,19 @@ async def _run_demo_terminal_session(websocket: WebSocket, device: Device, user:
         with contextlib.suppress(Exception):
             await websocket.close(code=1000, reason="demo_session_ended")
 
+LEGACY_COMPAT_ENCRYPTION_ALGS = (
+    "chacha20-poly1305@openssh.com",
+    "aes256-gcm@openssh.com",
+    "aes128-gcm@openssh.com",
+    "aes256-ctr",
+    "aes192-ctr",
+    "aes128-ctr",
+    "aes256-cbc",
+    "aes192-cbc",
+    "aes128-cbc",
+)
+
+
 async def _run_real_terminal_session(
     websocket: WebSocket, device: Device, user: User, db: Session,
     recorder: "session_recording_service.SessionRecorder",

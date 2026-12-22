@@ -701,6 +701,42 @@ def _device_tags(raw_tags: str | None) -> list[str]:
     return [str(tag) for tag in tags] if isinstance(tags, list) else []
 
 
+def _prefer_port_name(primary: str | None, fallback: str | None) -> str | None:
+    if not primary:
+        return fallback
+    if primary.strip().isdigit() and fallback and not fallback.strip().isdigit():
+        return fallback
+    return primary
+
+
+def _merge_reciprocal_port_names(
+    source_id: str,
+    a_id: str,
+    row_a: DiscoveredNeighbor,
+    row_b: DiscoveredNeighbor,
+) -> tuple[str | None, str | None]:
+    """Prefer each endpoint's own LLDP local-port name over the peer's
+    possibly numeric or differently formatted neighbor-port value."""
+    if source_id == a_id:
+        return (
+            _prefer_port_name(row_a.local_port, row_b.neighbor_port),
+            _prefer_port_name(row_b.local_port, row_a.neighbor_port),
+        )
+    return (
+        _prefer_port_name(row_b.local_port, row_a.neighbor_port),
+        _prefer_port_name(row_a.local_port, row_b.neighbor_port),
+    )
+
+
+def _orient_neighbor_ports(
+    source_id: str,
+    row: DiscoveredNeighbor,
+) -> tuple[str | None, str | None]:
+    if str(row.device_id) == source_id:
+        return row.local_port, row.neighbor_port
+    return row.neighbor_port, row.local_port
+
+
 def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyGraph:
     """Builds the topology graph: one node per device, edges inferred
     from shared interface subnets across each device's latest config
@@ -872,7 +908,7 @@ def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyG
         # neighbor_port anyway -- correctly collapses both sides' rows
         # for the same cable even when the cross-resolution above failed.
         used_b: set[int] = set()
-        deduped_rows: list[DiscoveredNeighbor] = []
+        deduped_rows: list[tuple[DiscoveredNeighbor, str | None, str | None]] = []
         for ra in rows_a:
             ra_lp, ra_np = _norm_port(ra.local_port), _norm_port(ra.neighbor_port)
             match_idx = None
@@ -887,34 +923,43 @@ def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyG
                 used_b.add(match_idx)
                 rb = rows_b[match_idx]
                 # Either row describes the same physical cable -- keep
-                # whichever side confirmed it more recently.
-                deduped_rows.append(
+                # the newest timestamp, but merge port names from both
+                # reports. One switch may advertise the peer port as a
+                # numeric ID while the peer's own LLDP report has its
+                # actual interface name.
+                representative = (
                     ra
                     if (ra.discovered_at or datetime.min.replace(tzinfo=timezone.utc))
                     >= (rb.discovered_at or datetime.min.replace(tzinfo=timezone.utc))
                     else rb
                 )
+                local_port, neighbor_port = _merge_reciprocal_port_names(
+                    source_id, a_id, ra, rb
+                )
+                deduped_rows.append((representative, local_port, neighbor_port))
             else:
-                deduped_rows.append(ra)
+                local_port, neighbor_port = _orient_neighbor_ports(source_id, ra)
+                deduped_rows.append((ra, local_port, neighbor_port))
         for i, rb in enumerate(rows_b):
             if i not in used_b:
-                deduped_rows.append(rb)
+                local_port, neighbor_port = _orient_neighbor_ports(source_id, rb)
+                deduped_rows.append((rb, local_port, neighbor_port))
 
-        for row in deduped_rows:
+        for row, local_port, neighbor_port in deduped_rows:
             confirmed_at = row.discovered_at
             is_stale = bool(
                 confirmed_at
                 and datetime.now(timezone.utc) - confirmed_at.replace(tzinfo=confirmed_at.tzinfo or timezone.utc)
                 > timedelta(days=LINK_STALE_AFTER_DAYS)
             )
-            member_device_id = str(row.device_id)
-            member_neighbor_id = str(row.neighbor_device_id)
-            status, member_util = _member_port_state(db, member_device_id, row.local_port)
+            member_device_id = source_id
+            member_neighbor_id = target_id
+            status, member_util = _member_port_state(db, member_device_id, local_port)
             port_mode, vlan, trunk_vlans = _member_switchport_info(
-                devices_by_id, switchport_cache, member_device_id, row.local_port
+                devices_by_id, switchport_cache, member_device_id, local_port
             )
-            local_duplex = _member_port_duplex(devices_by_id, duplex_cache, member_device_id, row.local_port)
-            neighbor_duplex = _member_port_duplex(devices_by_id, duplex_cache, member_neighbor_id, row.neighbor_port)
+            local_duplex = _member_port_duplex(devices_by_id, duplex_cache, member_device_id, local_port)
+            neighbor_duplex = _member_port_duplex(devices_by_id, duplex_cache, member_neighbor_id, neighbor_port)
             duplex_mismatch = (
                 local_duplex in ("half", "full")
                 and neighbor_duplex in ("half", "full")
@@ -929,7 +974,7 @@ def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyG
             # at all never gets flagged, same "don't invent data we
             # don't have" posture as duplex_mismatch above.
             neighbor_port_mode, _neighbor_vlan, neighbor_trunk_vlans = _member_switchport_info(
-                devices_by_id, switchport_cache, member_neighbor_id, row.neighbor_port
+                devices_by_id, switchport_cache, member_neighbor_id, neighbor_port
             )
             vlan_mismatch = False
             vlan_mismatch_vlans: list[str] | None = None
@@ -940,8 +985,8 @@ def build_topology(db: Session, tenant_id: uuid.UUID | None = None) -> TopologyG
                     vlan_mismatch_vlans = sorted(diff, key=lambda v: int(v) if v.isdigit() else 0)
             members.append(
                 LinkMember(
-                    local_port=row.local_port,
-                    neighbor_port=row.neighbor_port,
+                    local_port=local_port,
+                    neighbor_port=neighbor_port,
                     protocol=row.protocol,
                     last_confirmed_at=confirmed_at.isoformat() if confirmed_at else None,
                     stale=is_stale,
