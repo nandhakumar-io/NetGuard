@@ -59,6 +59,9 @@ def test_clean_zero_change_scans_do_not_inflate_drift_counts_or_trends(db_sessio
     assert summary["rollback_recommended_count"] == 0
 
     assert drift_service.list_drifts(db_session) == []
+    clean_history = drift_service.list_drifts(db_session, include_clean=True)
+    assert len(clean_history) == 3
+    assert all(drift.added_lines == 0 and drift.removed_lines == 0 for drift in clean_history)
     assert sum(p["total"] for p in drift_service.drift_trend(db_session)) == 0
     assert drift_service.flapping_devices(db_session, min_events=1) == []
 

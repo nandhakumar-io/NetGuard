@@ -677,40 +677,56 @@ export default function Dashboard() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <input
-                    type="search"
-                    value={historyDeviceSearch}
-                    onChange={(e) => setHistoryDeviceSearch(e.target.value)}
-                    aria-label="Search devices for metric history"
-                    placeholder="Search name, IP, or site…"
-                    className="h-8 w-44 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 px-2.5 outline-none focus:ring-2 focus:ring-brandblue/40"
-                  />
-                  <select
-                    value={selectedDeviceId}
-                    onChange={(e) => setSelectedDeviceId(e.target.value)}
-                    aria-label="Select device for metrics history"
-                    className="h-8 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 px-2.5 max-w-[210px] outline-none focus:ring-2 focus:ring-brandblue/40"
-                  >
-                    {devices.length === 0 && <option value="">No devices</option>}
-                    {selectedDevice && !filteredHistoryDevices.some((device) => device.id === selectedDevice.id) && (
-                      <optgroup label="Current selection">
-                        <option value={selectedDevice.id}>{selectedDevice.hostname}</option>
-                      </optgroup>
+                  <div className="relative w-56">
+                    <input
+                      type="search"
+                      value={historyDeviceSearch}
+                      onChange={(e) => setHistoryDeviceSearch(e.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") setHistoryDeviceSearch("");
+                        if (event.key === "Enter" && filteredHistoryDevices[0]) {
+                          event.preventDefault();
+                          setSelectedDeviceId(filteredHistoryDevices[0].id);
+                          setHistoryDeviceSearch("");
+                        }
+                      }}
+                      aria-label="Search devices for metric history"
+                      aria-controls="metric-history-device-results"
+                      aria-expanded={Boolean(historyDeviceSearch.trim())}
+                      placeholder={selectedDevice ? `${selectedDevice.hostname} · ${selectedDevice.ip_address}` : "Search by name or IP…"}
+                      className="h-8 w-full text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 px-2.5 outline-none focus:ring-2 focus:ring-brandblue/40"
+                    />
+                    {historyDeviceSearch.trim() && (
+                      <div
+                        id="metric-history-device-results"
+                        role="listbox"
+                        aria-label="Matching devices"
+                        className="absolute left-0 right-0 top-full z-30 mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-900"
+                      >
+                        {filteredHistoryDevices.length ? filteredHistoryDevices.map((device) => (
+                          <button
+                            key={device.id}
+                            type="button"
+                            role="option"
+                            aria-selected={device.id === selectedDeviceId}
+                            onClick={() => {
+                              setSelectedDeviceId(device.id);
+                              setHistoryDeviceSearch("");
+                            }}
+                            className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <span className="min-w-0 truncate text-xs font-semibold text-slate-700 dark:text-slate-200">
+                              {device.status === "online" ? "● " : "○ "}
+                              {device.hostname}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-slate-400">{device.ip_address}</span>
+                          </button>
+                        )) : (
+                          <p className="px-3 py-2 text-xs text-slate-400">No devices match that name or IP.</p>
+                        )}
+                      </div>
                     )}
-                    {filteredHistoryDevices.length > 0 && (
-                      <optgroup label={historyDeviceSearch.trim() ? "Matching devices" : "Devices"}>
-                        {filteredHistoryDevices.map((d) => (
-                          <option key={d.id} value={d.id}>
-                            {d.status === "online" ? "● " : "○ "}
-                            {d.hostname}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                    {devices.length > 0 && filteredHistoryDevices.length === 0 && (
-                      <option value="" disabled>No matching devices</option>
-                    )}
-                  </select>
+                  </div>
                   <div className="flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-700">
                     {HISTORY_RANGES.map((r) => (
                       <button

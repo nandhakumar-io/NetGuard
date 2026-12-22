@@ -213,14 +213,15 @@ def get_flapping_devices(
 def list_all_drifts(
     status: DriftStatus | None = None,
     severity: str | None = None,
+    include_clean: bool = False,
     db: Session = Depends(get_db),
     _=Depends(get_current_user),
 ):
-    """Fleet-wide drift feed for the Drift page, newest first."""
+    """Fleet-wide drift feed, optionally including scans with no changes."""
     from app.models.config_drift import DriftSeverity
 
     sev = DriftSeverity(severity) if severity else None
-    return drift_service.list_drifts(db, status=status, severity=sev)
+    return drift_service.list_drifts(db, status=status, severity=sev, include_clean=include_clean)
 
 
 @router.get("/drift/report/weekly-golden-config", response_model=WeeklyGoldenDriftReport)

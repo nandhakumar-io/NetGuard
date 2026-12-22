@@ -39,6 +39,7 @@ export default function DriftPage() {
 
   const [summary, setSummary] = useState<DriftFleetSummary | null>(null);
   const [drifts, setDrifts] = useState<Drift[]>([]);
+  const [scanHistory, setScanHistory] = useState<Drift[]>([]);
   const [devices, setDevices] = useState<Device[]>([]);
   const [selected, setSelected] = useState<Drift | null>(null);
   const [detail, setDetail] = useState<DriftScanResponse["drift"] | null>(null);
@@ -214,13 +215,15 @@ export default function DriftPage() {
     Promise.all([
       api.get<DriftFleetSummary>("/drift/summary"),
       api.get<Drift[]>("/drift"),
+      api.get<Drift[]>("/drift", { params: { include_clean: true } }),
       api.get<Device[]>("/devices"),
       api.get<DriftTrendResponse>("/drift/trends", { params: { days: 90, bucket_days: 7 } }),
       api.get<FlappingDevicesResponse>("/drift/flapping", { params: { days: 30, min_events: 3 } }),
     ])
-      .then(([summaryRes, driftRes, devRes, trendRes, flappingRes]) => {
+      .then(([summaryRes, driftRes, scanHistoryRes, devRes, trendRes, flappingRes]) => {
         setSummary(summaryRes.data);
         setDrifts(driftRes.data);
+        setScanHistory(scanHistoryRes.data);
         setDevices(devRes.data);
         setTrend(trendRes.data);
         setFlapping(flappingRes.data);
@@ -510,6 +513,62 @@ export default function DriftPage() {
         </button>
         {scanError && <p className="text-riskcrit text-sm w-full">{scanError}</p>}
       </form>
+
+      <section className="mt-6 rounded-xl border border-slate-200 bg-white p-5">
+        <div className="mb-3">
+          <h2 className="text-sm font-bold text-navy">Recent Drift Scan History</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Latest 100 completed scans, including scans where the live configuration matched its baseline.
+          </p>
+        </div>
+        {initialLoading ? (
+          <p className="py-5 text-center text-xs text-slate-400">Loading scan history…</p>
+        ) : scanHistory.length === 0 ? (
+          <p className="py-5 text-center text-xs text-slate-400">No completed drift scans yet.</p>
+        ) : (
+          <div className="max-h-80 overflow-auto rounded-lg border border-slate-100">
+            <table className="w-full min-w-[560px] text-sm">
+              <thead className="sticky top-0 bg-slate-50 text-xs uppercase text-slate-500">
+                <tr>
+                  <th className="px-3 py-2 text-left font-semibold">Device</th>
+                  <th className="px-3 py-2 text-left font-semibold">Baseline</th>
+                  <th className="px-3 py-2 text-left font-semibold">Result</th>
+                  <th className="px-3 py-2 text-left font-semibold">Scanned</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {scanHistory.map((scan) => {
+                  const clean = scan.added_lines === 0 && scan.removed_lines === 0;
+                  return (
+                    <tr
+                      key={scan.id}
+                      onClick={() => setSelected(scan)}
+                      className={`cursor-pointer hover:bg-blue-50 ${
+                        selected?.id === scan.id ? "bg-blue-50" : ""
+                      }`}
+                    >
+                      <td className="px-3 py-2 font-medium text-navy">{hostnameFor(scan.device_id)}</td>
+                      <td className="px-3 py-2 capitalize text-slate-600">{scan.baseline.replace(/_/g, " ")}</td>
+                      <td className="px-3 py-2">
+                        {clean ? (
+                          <span className="font-medium text-risklow">No changes</span>
+                        ) : (
+                          <span className="text-slate-700">
+                            {scan.severity} · +{scan.added_lines}/-{scan.removed_lines} lines · {scan.status.replace(/_/g, " ")}
+                          </span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-xs text-slate-500">
+                        {new Date(scan.detected_at).toLocaleString()}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       <div className="mt-6 bg-white border border-slate-200 rounded-xl p-5">
         <div className="flex items-center justify-between flex-wrap gap-2">
