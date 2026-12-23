@@ -161,6 +161,8 @@ def detect_intent_node(state: OrchestratorState) -> OrchestratorState:
 
         if any(w in low for w in _INVENTORY_WORDS):
             scores["monitoring"] = scores.get("monitoring", 0) + 4
+        if any(w in low for w in ("cve", "vulnerab", "eol", "eos", "end of life", "end of support", "compliance", "telnet", "weak snmp", "hardening", "exploit")):
+            scores["analytics"] = scores.get("analytics", 0) + 5
 
         if scores:
             intents = [k for k, _ in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)]

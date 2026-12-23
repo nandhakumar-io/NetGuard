@@ -235,6 +235,65 @@ def get_troubleshooting_advisor(
     )
 
 
+def get_config_compliance_summary(
+    db: Session,
+    params: dict[str, Any],
+    tenant_id: uuid.UUID | None = None,
+) -> ToolResult:
+    from app.services import compliance_rules_service
+
+    data = compliance_rules_service.get_fleet_compliance_summary(db, tenant_id=tenant_id)
+    summary = (
+        f"Config compliance fleet score: {data['fleet_score']}% "
+        f"({data['passing_devices']} passing, {data['failing_devices']} failing, "
+        f"{data['without_backup']} without backup)."
+        if data["fleet_score"] is not None
+        else "No config backups available yet to evaluate compliance rules."
+    )
+    return ToolResult(
+        tool_name="get_config_compliance_summary",
+        category="analytics",
+        summary=summary,
+        data=data,
+        sources=[{
+            "source_type": "config_compliance",
+            "title": "Rule-Based Config Compliance (Read-Only)",
+            "summary": summary,
+            "url": "/drift",
+            "score": 9.0,
+        }],
+    )
+
+
+def get_cve_eol_exposure(
+    db: Session,
+    params: dict[str, Any],
+    tenant_id: uuid.UUID | None = None,
+) -> ToolResult:
+    from app.services import cve_service
+
+    data = cve_service.get_fleet_exposure_summary(db, tenant_id=tenant_id)
+    summary = (
+        f"Offline CVE/EoL scan ({data['database_entries']} rules, mode={data['mode']}): "
+        f"{data['affected_device_count']}/{data['total_devices']} devices at risk "
+        f"({data['critical_cve_matches']} critical CVE matches, {data['high_cve_matches']} high, "
+        f"{data['eol_device_count']} EoL, {data['eos_device_count']} EoS)."
+    )
+    return ToolResult(
+        tool_name="get_cve_eol_exposure",
+        category="analytics",
+        summary=summary,
+        data=data,
+        sources=[{
+            "source_type": "cve_eol",
+            "title": "Offline CVE & EoL Exposure (Air-Gapped)",
+            "summary": summary,
+            "url": "/devices",
+            "score": 9.5,
+        }],
+    )
+
+
 TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="get_anomaly_findings",
@@ -263,5 +322,19 @@ TOOLS: tuple[ToolSpec, ...] = (
         description="Cross-domain read-only root-cause correlator and safe troubleshooting suggestion engine.",
         keywords=("troubleshoot", "diagnose", "debug", "suggest", "recommend", "why", "fix", "investigate", "help", "root cause", "next step"),
         fn=get_troubleshooting_advisor,
+    ),
+    ToolSpec(
+        name="get_config_compliance_summary",
+        category="analytics",
+        description="Evaluate backed-up device configs against security hygiene rules (telnet, weak SNMP, HTTP, SSH v2, NTP, syslog, admin VLANs, banner).",
+        keywords=("compliance", "telnet", "weak snmp", "community", "ntp", "syslog", "ssh v2", "banner", "hardening", "audit", "score"),
+        fn=get_config_compliance_summary,
+    ),
+    ToolSpec(
+        name="get_cve_eol_exposure",
+        category="analytics",
+        description="Check polled device OS versions against the offline air-gapped CVE and EoL/EoS database.",
+        keywords=("cve", "cves", "vulnerability", "vulnerabilities", "vulnerable", "eol", "eos", "end of life", "end of support", "exploit", "security"),
+        fn=get_cve_eol_exposure,
     ),
 )

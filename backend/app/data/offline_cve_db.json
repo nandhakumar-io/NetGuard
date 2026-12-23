@@ -1,0 +1,103 @@
+[
+  {
+    "cve_id": "CVE-2023-36844",
+    "vendor": "juniper",
+    "platform": "Junos OS (EX/SRX)",
+    "affected_prefixes": ["20.4", "21.1", "21.2", "21.3", "21.4R1", "21.4R2", "21.4R3-S1", "21.4R3-S2", "21.4R3-S3", "22.1", "22.2", "22.3", "22.4R1", "22.4R2", "23.2R1"],
+    "severity": "critical",
+    "cvss": 9.8,
+    "summary": "J-Web PHP external variable modification allowing unauthenticated RCE on exposed EX/SRX devices (often chained with CVE-2023-36845).",
+    "fixed_in": "21.4R3-S5 / 22.2R3-S2 / 22.4R2-S2 / 23.2R1-S1",
+    "note": "Disable J-Web on untrusted interfaces or upgrade immediately."
+  },
+  {
+    "cve_id": "CVE-2023-36845",
+    "vendor": "juniper",
+    "platform": "Junos OS (EX/SRX)",
+    "affected_prefixes": ["20.4", "21.1", "21.2", "21.3", "21.4R1", "21.4R2", "21.4R3-S1", "21.4R3-S2", "21.4R3-S3", "22.1", "22.2", "22.3", "22.4R1", "22.4R2", "23.2R1"],
+    "severity": "high",
+    "cvss": 7.5,
+    "summary": "J-Web PHPRC environment variable manipulation enabling unauthenticated modification of PHP config.",
+    "fixed_in": "21.4R3-S5 / 22.2R3-S2 / 22.4R2-S2 / 23.2R1-S1"
+  },
+  {
+    "cve_id": "CVE-2024-21591",
+    "vendor": "juniper",
+    "platform": "Junos OS (EX/SRX)",
+    "affected_prefixes": ["20.4", "21.2", "21.4R1", "21.4R2", "21.4R3-S1", "21.4R3-S2", "21.4R3-S3", "21.4R3-S4", "22.1", "22.2", "22.3", "22.4R1", "22.4R2", "23.2R1"],
+    "severity": "critical",
+    "cvss": 9.8,
+    "summary": "Out-of-bounds write in J-Web allowing unauthenticated remote code execution.",
+    "fixed_in": "21.4R3-S5 / 22.2R3-S3 / 22.4R2-S2 / 23.2R1-S2"
+  },
+  {
+    "cve_id": "CVE-2023-22395",
+    "vendor": "juniper",
+    "platform": "Junos OS",
+    "affected_prefixes": ["19.4", "20.2", "20.4", "21.1", "21.2", "21.3", "21.4R1", "21.4R2", "22.1", "22.2"],
+    "severity": "high",
+    "cvss": 7.5,
+    "summary": "RPD crash/DoS via crafted BGP UPDATE packet.",
+    "fixed_in": "21.4R3-S2 / 22.2R3 / 22.4R1"
+  },
+  {
+    "cve_id": "CVE-2024-39514",
+    "vendor": "juniper",
+    "platform": "Junos OS",
+    "affected_prefixes": ["21.2", "21.4", "22.2", "22.3", "22.4", "23.2"],
+    "severity": "high",
+    "cvss": 7.5,
+    "summary": "SNMP daemon crash leading to DoS when receiving crafted SNMP packets.",
+    "fixed_in": "21.4R3-S7 / 22.4R3-S2 / 23.4R2"
+  },
+  {
+    "cve_id": "CVE-2023-20198",
+    "vendor": "cisco",
+    "platform": "IOS XE",
+    "affected_prefixes": ["16.12", "17.3", "17.6", "17.9.1", "17.9.2", "17.9.3", "17.9.4"],
+    "severity": "critical",
+    "cvss": 10.0,
+    "summary": "Cisco IOS XE Web UI privilege escalation allowing unauthenticated creation of a level-15 admin account.",
+    "fixed_in": "17.9.4a / 17.6.6a / 17.3.8a"
+  },
+  {
+    "cve_id": "CVE-2023-20273",
+    "vendor": "cisco",
+    "platform": "IOS XE",
+    "affected_prefixes": ["16.12", "17.3", "17.6", "17.9.1", "17.9.2", "17.9.3", "17.9.4"],
+    "severity": "high",
+    "cvss": 7.2,
+    "summary": "IOS XE Web UI command injection enabling root privilege escalation (commonly chained with CVE-2023-20198).",
+    "fixed_in": "17.9.4a / 17.6.6a / 17.3.8a"
+  },
+  {
+    "cve_id": "CVE-2024-20353",
+    "vendor": "cisco",
+    "platform": "IOS / IOS XE",
+    "affected_prefixes": ["15.2", "15.5", "16.9", "16.12", "17.3"],
+    "severity": "high",
+    "cvss": 8.6,
+    "summary": "Management interface reload / DoS vulnerability in Cisco IOS/IOS XE.",
+    "fixed_in": "17.9.5+"
+  },
+  {
+    "cve_id": "CVE-2024-20399",
+    "vendor": "cisco",
+    "platform": "NX-OS",
+    "affected_prefixes": ["9.3", "10.2", "10.3", "10.4"],
+    "severity": "high",
+    "cvss": 6.0,
+    "summary": "CLI command injection in Cisco NX-OS allowing authenticated admin to execute arbitrary OS commands.",
+    "fixed_in": "9.3(13) / 10.2(7) / 10.3(5) / 10.4(3)"
+  },
+  {
+    "cve_id": "CVE-2023-24505",
+    "vendor": "arista",
+    "platform": "Arista EOS",
+    "affected_prefixes": ["4.26", "4.27", "4.28", "4.29"],
+    "severity": "high",
+    "cvss": 7.5,
+    "summary": "Crafted BGP/EVPN control-plane packet may trigger routing agent restart.",
+    "fixed_in": "4.29.4M / 4.30.1F"
+  }
+]

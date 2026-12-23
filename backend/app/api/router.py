@@ -15,6 +15,7 @@ from app.api import (
     chatops,
     cloud,
     compliance_baselines,
+    security_hygiene,
     config_intents,
     config_management,
     config_search,
@@ -101,6 +102,7 @@ api_router.include_router(terminal.router)
 api_router.include_router(terminal_recordings.router)
 api_router.include_router(retention.router)
 api_router.include_router(compliance_baselines.router)
+api_router.include_router(security_hygiene.router)
 api_router.include_router(config_templates.router)
 api_router.include_router(syslog.router)
 api_router.include_router(path_trace.router)

@@ -18,6 +18,7 @@ import { api } from "../lib/api";
 import { DashboardSummary, Alert, DeviceGroup, Device, FleetAvailabilitySummary, UnstableDevice, DashboardPreferenceResponse, DashboardLayoutEntry, DashboardWidgetInfo, DashboardThresholds, MetricThreshold, TimelineEvent } from "../lib/types";
 import Sparkline from "../components/Sparkline";
 import NetworkLoader from "../components/NetworkLoader";
+import SecurityHygieneCard from "../components/SecurityHygieneCard";
 import DashboardCustomizePanel from "../components/DashboardCustomizePanel"; // Trigger HMR
 import { useAuth } from "../lib/auth";
 
@@ -1680,6 +1681,8 @@ export default function Dashboard() {
           </div>
         );
       })()}
+
+      <SecurityHygieneCard />
 
       {showCustomize && (
         <DashboardCustomizePanel
