@@ -273,6 +273,17 @@ def check_device(db: Session, device: Device) -> DeviceStatus:
             category="Device Unreachable",
             message=msg,
         )
+        if not was_offline_now:
+            try:
+                from app.services import ai_outage_summary_service
+
+                ai_outage_summary_service.trigger_for_device_down(
+                    db,
+                    device,
+                    reachability_summary=" | ".join(parts),
+                )
+            except Exception:  # noqa: BLE001
+                pass
     elif was_offline_now:
         resolved_alert = alert_service.auto_resolve(
             db,
@@ -280,7 +291,11 @@ def check_device(db: Session, device: Device) -> DeviceStatus:
             category="Device Unreachable",
             note=f"{device.hostname} ({device.ip_address}) is responding again",
         )
-        for category in ("Scheduled Configuration Backup Skipped", "Scheduled Drift Scan Skipped"):
+        for category in (
+            "Device Outage AI Summary",
+            "Scheduled Configuration Backup Skipped",
+            "Scheduled Drift Scan Skipped",
+        ):
             alert_service.auto_resolve(
                 db,
                 device_id=device.id,

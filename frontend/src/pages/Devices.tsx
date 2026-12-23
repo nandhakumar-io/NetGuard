@@ -4283,6 +4283,13 @@ export default function Devices() {
                           Terminal
                         </button>
                         <button
+                          onClick={() => navigate(`/devices/${d.id}`)}
+                          title="Open diagnostics & optical power telemetry"
+                          className="text-[11px] uppercase tracking-wider text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 rounded shadow-sm hover:bg-emerald-100 font-bold shrink-0"
+                        >
+                          Diagnostics
+                        </button>
+                        <button
                           onClick={() => startEdit(d)}
                           className="text-[11px] uppercase tracking-wider text-brandblue border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-2 py-1 rounded shadow-sm hover:bg-blue-100 font-bold shrink-0"
                         >
@@ -4798,6 +4805,13 @@ export default function Devices() {
                                         Terminal
                                       </button>
                                       <button
+                                        onClick={() => navigate(`/devices/${d.id}`)}
+                                        title="Open diagnostics & optical power telemetry"
+                                        className="text-[11px] uppercase tracking-wider text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 rounded shadow-sm hover:bg-emerald-100 font-bold"
+                                      >
+                                        Diagnostics
+                                      </button>
+                                      <button
                                         onClick={() => startEdit(d)}
                                         className="text-[11px] uppercase tracking-wider text-brandblue border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-2 py-1 rounded shadow-sm hover:bg-blue-100 font-bold"
                                       >
@@ -5114,6 +5128,16 @@ export default function Devices() {
                         className="text-[11px] uppercase tracking-wider text-slate-100 border border-slate-700 bg-slate-800 px-2 py-1 rounded shadow-sm hover:bg-slate-700 font-bold"
                       >
                         Terminal
+                      </button>
+                      <button
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/devices/${d.id}`);
+                        }}
+                        title="Open diagnostics & optical power telemetry"
+                        className="text-[11px] uppercase tracking-wider text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 rounded shadow-sm hover:bg-emerald-100 font-bold"
+                      >
+                        Diagnostics
                       </button>
                       <button
                         onClick={(e) => {

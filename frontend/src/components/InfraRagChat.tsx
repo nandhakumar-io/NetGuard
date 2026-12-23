@@ -169,6 +169,22 @@ export default function InfraRagChat({
   const [savingLlm, setSavingLlm] = useState(false);
   const [llmMsg, setLlmMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // --- AI Outage Summary alert settings ---
+  const [showOutagePanel, setShowOutagePanel] = useState(false);
+  const [outageCfg, setOutageCfg] = useState({
+    enabled: true,
+    include_affected_links: true,
+    include_downstream_devices: true,
+    include_protocol_status: true,
+    include_suggested_checks: true,
+    notify_channel: true,
+    attach_to_alert: true,
+    cooldown_minutes: 15,
+    custom_prompt: "",
+  });
+  const [savingOutage, setSavingOutage] = useState(false);
+  const [outageMsg, setOutageMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) ?? threads[0],
     [threads, activeThreadId]
@@ -496,7 +512,35 @@ export default function InfraRagChat({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => setShowLlmPanel((v) => !v)}
+            onClick={() => {
+              const next = !showOutagePanel;
+              setShowOutagePanel(next);
+              setShowLlmPanel(false);
+              setOutageMsg(null);
+              if (next) {
+                api
+                  .get("/ai/outage-summary/config")
+                  .then((res) => setOutageCfg((prev) => ({ ...prev, ...res.data })))
+                  .catch(() => {});
+              }
+            }}
+            className={`text-xs px-2 py-1 rounded-lg border transition-colors ${
+              showOutagePanel
+                ? "bg-brandblue text-white border-brandblue"
+                : outageCfg.enabled
+                ? "text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:border-brandblue"
+                : "text-slate-500 border-slate-200 dark:border-noc-border hover:border-brandblue"
+            }`}
+            title="Configure automatic AI Outage Summary alerts when a switch goes down"
+          >
+            Outage AI
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowLlmPanel((v) => !v);
+              setShowOutagePanel(false);
+            }}
             className={`text-xs px-2 py-1 rounded-lg border transition-colors ${
               showLlmPanel
                 ? "bg-brandblue text-white border-brandblue"
@@ -535,6 +579,90 @@ export default function InfraRagChat({
           </button>
         </div>
       </div>
+
+      {/* Collapsible AI Outage Summary Settings */}
+      {showOutagePanel && (
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-noc-border bg-slate-50 dark:bg-slate-900/70 text-xs flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 font-semibold text-navy dark:text-white cursor-pointer">
+              <input
+                type="checkbox"
+                checked={outageCfg.enabled}
+                onChange={(e) => setOutageCfg((p) => ({ ...p, enabled: e.target.checked }))}
+              />
+              Auto-generate AI outage summary when a switch goes down (read-only)
+            </label>
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-500">
+              Cooldown (min)
+              <input
+                type="number"
+                min={1}
+                max={1440}
+                value={outageCfg.cooldown_minutes}
+                onChange={(e) =>
+                  setOutageCfg((p) => ({ ...p, cooldown_minutes: Number(e.target.value) || 15 }))
+                }
+                className="w-16 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5 text-xs"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+            {[
+              ["include_affected_links", "Affected links"],
+              ["include_downstream_devices", "Neighbors"],
+              ["include_protocol_status", "Ping/SNMP/NETCONF/SSH"],
+              ["include_suggested_checks", "Suggested checks"],
+              ["attach_to_alert", "Attach as Alert"],
+              ["notify_channel", "Send Notification"],
+            ].map(([key, label]) => (
+              <label key={key} className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean((outageCfg as any)[key])}
+                  onChange={(e) => setOutageCfg((p) => ({ ...p, [key]: e.target.checked }))}
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              value={outageCfg.custom_prompt}
+              onChange={(e) => setOutageCfg((p) => ({ ...p, custom_prompt: e.target.value }))}
+              placeholder="Optional custom focus (e.g. Highlight core uplinks and VLAN impact)"
+              className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs"
+            />
+            <button
+              type="button"
+              disabled={savingOutage}
+              onClick={async () => {
+                setSavingOutage(true);
+                setOutageMsg(null);
+                try {
+                  const res = await api.put("/ai/outage-summary/config", outageCfg);
+                  setOutageCfg((prev) => ({ ...prev, ...res.data }));
+                  setOutageMsg({ ok: true, text: "Saved outage alert settings." });
+                } catch (err: any) {
+                  setOutageMsg({
+                    ok: false,
+                    text: err?.response?.data?.detail || "Admin role required to save.",
+                  });
+                } finally {
+                  setSavingOutage(false);
+                }
+              }}
+              className="px-3 py-1.5 rounded-lg bg-brandblue text-white font-semibold hover:opacity-90 disabled:opacity-50"
+            >
+              {savingOutage ? "Saving…" : "Save"}
+            </button>
+          </div>
+          {outageMsg && (
+            <span className={outageMsg.ok ? "text-emerald-600 text-[11px]" : "text-red-500 text-[11px]"}>
+              {outageMsg.text}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Collapsible LLM Settings */}
       {showLlmPanel && (

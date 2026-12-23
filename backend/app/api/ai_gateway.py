@@ -131,3 +131,51 @@ def ai_chat(
         raise HTTPException(status_code=503, detail=str(exc))
     except ai_gateway.QueueTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc))
+
+
+class OutageSummaryConfigRequest(BaseModel):
+    enabled: bool | None = None
+    include_affected_links: bool | None = None
+    include_downstream_devices: bool | None = None
+    include_protocol_status: bool | None = None
+    include_suggested_checks: bool | None = None
+    notify_channel: bool | None = None
+    attach_to_alert: bool | None = None
+    cooldown_minutes: int | None = Field(default=None, ge=1, le=1440)
+    custom_prompt: str | None = Field(default=None, max_length=1000)
+
+
+@router.get("/outage-summary/config")
+def get_outage_summary_config(_: User = Depends(get_current_user)):
+    from app.services import ai_outage_summary_service
+
+    return ai_outage_summary_service.get_config()
+
+
+@router.put("/outage-summary/config")
+def update_outage_summary_config(
+    payload: OutageSummaryConfigRequest,
+    _: User = Depends(require_roles(UserRole.NETWORK_ADMIN)),
+):
+    from app.services import ai_outage_summary_service
+
+    return ai_outage_summary_service.save_config(payload.model_dump(exclude_unset=True))
+
+
+@router.post("/outage-summary/test/{device_id}")
+def test_outage_summary(
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles(UserRole.NETWORK_ADMIN)),
+):
+    from app.models.device import Device
+    from app.services import ai_outage_summary_service
+
+    device = db.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found.")
+    return ai_outage_summary_service.generate_outage_summary(
+        db,
+        device,
+        reachability_summary="Test preview (no alert/notification dispatched)",
+    )
