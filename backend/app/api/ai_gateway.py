@@ -125,6 +125,8 @@ def ai_chat(
             detail=str(exc),
             headers={"Retry-After": str(exc.retry_after_seconds)},
         )
+    except ai_gateway.PromptInjectionBlockedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except ai_gateway.QueueFullError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except ai_gateway.QueueTimeoutError as exc:

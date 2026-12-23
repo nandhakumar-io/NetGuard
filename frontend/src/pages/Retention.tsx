@@ -74,12 +74,19 @@ function SavedPolicyReference({
           <div key={policy.kind} className="rounded-lg border border-slate-200 dark:border-slate-700 p-3">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h3 className="text-xs font-bold text-navy dark:text-white">{TITLES[policy.kind]}</h3>
-              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                policy.enabled
-                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                  : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
-              }`}>
-                {policy.enabled ? "Enabled" : "Disabled"}
+              <span
+                title={
+                  policy.enabled
+                    ? "Scheduled archival runs are active."
+                    : "Check 'Schedule enabled' above and click Save to activate automatic runs."
+                }
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                  policy.enabled
+                    ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                    : "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                }`}
+              >
+                {policy.enabled ? "Enabled" : "Disabled (Schedule off)"}
               </span>
             </div>
             <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-[11px] sm:grid-cols-2">

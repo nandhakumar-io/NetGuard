@@ -723,10 +723,32 @@ def run_fleet_config_backup(
                 category="Scheduled Configuration Backup Skipped",
                 note=f"{device.hostname} was backed up successfully.",
             )
+            alert_service.auto_resolve(
+                db,
+                device_id=device.id,
+                category="Configuration Backup Failed",
+                note=f"{device.hostname} was backed up successfully.",
+            )
         except DeviceBackupError as exc:
             failed[device.hostname] = str(exc)
+            alert_service.raise_alert(
+                db,
+                device_id=device.id,
+                severity=AlertSeverity.CRITICAL,
+                source=AlertSource.PROTOCOL_FAILURE,
+                category="Configuration Backup Failed",
+                message=f"Configuration backup failed for {device.hostname}: {exc}",
+            )
         except Exception as exc:  # pragma: no cover - defensive, mirrors bulk_device_action's catch-all
             failed[device.hostname] = str(exc)
+            alert_service.raise_alert(
+                db,
+                device_id=device.id,
+                severity=AlertSeverity.CRITICAL,
+                source=AlertSource.PROTOCOL_FAILURE,
+                category="Configuration Backup Failed",
+                message=f"Configuration backup failed for {device.hostname}: {exc}",
+            )
 
     from app.services import audit_service as _audit_service
 

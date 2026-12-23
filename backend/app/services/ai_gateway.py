@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.services import ai_orchestrator
 from app.services.ai_tools import get_tools_by_category, list_tools
+from app.services.ai_tools.safety import (
+    PromptInjectionBlockedError,
+    sanitize_history,
+    sanitize_user_prompt,
+)
 
 
 class RateLimitExceededError(Exception):
@@ -202,6 +207,9 @@ def route_chat_request(
         _queue.record_rate_limit_rejection()
         raise
 
+    safe_question = sanitize_user_prompt(question)
+    safe_history = sanitize_history(history)
+
     max_conc = max(1, int(settings.AI_GATEWAY_MAX_CONCURRENCY or 4))
     max_q = max(0, int(settings.AI_GATEWAY_MAX_QUEUE_SIZE or 16))
     timeout = max(1.0, float(settings.AI_GATEWAY_QUEUE_TIMEOUT_SECONDS or 30.0))
@@ -209,8 +217,8 @@ def route_chat_request(
     with _queue.slot(max_concurrency=max_conc, max_queue_size=max_q, timeout_seconds=timeout) as wait_ms:
         result = ai_orchestrator.orchestrate_query(
             db,
-            question,
-            history=history,
+            safe_question,
+            history=safe_history,
             tenant_id=tenant_id,
             device_id=device_id,
             max_sources=max_sources,

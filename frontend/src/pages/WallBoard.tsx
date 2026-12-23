@@ -775,17 +775,83 @@ function AlertsPanel({
   onCallNames: string[] | null;
   openIncidents: number;
 }) {
+  const sevRank: Record<string, number> = { critical: 3, warning: 2, info: 1 };
+  const groupedAlerts = (() => {
+    type AlertGroup = {
+      key: string;
+      deviceLabel: string;
+      severity: "critical" | "warning" | "info";
+      tenantName: string | null;
+      latestAt: string | null;
+      latestMs: number;
+      critCount: number;
+      warnCount: number;
+      infoCount: number;
+      categories: string[];
+      totalCount: number;
+    };
+    const map = new Map<string, AlertGroup>();
+    for (const a of alerts) {
+      const msgPrefix = (a.message || "").split(":")[0]?.trim();
+      const hasDevicePrefix = Boolean(msgPrefix && !msgPrefix.includes(" ") && msgPrefix.length <= 64);
+      const deviceLabel = a.device_id
+        ? (hasDevicePrefix ? msgPrefix : a.device_id.slice(0, 8))
+        : (hasDevicePrefix ? msgPrefix : "System / Global");
+      const key = a.device_id || `lbl:${deviceLabel.toLowerCase()}`;
+      const ts = a.last_seen_at || null;
+      const ms = ts ? Date.parse(ts) || 0 : 0;
+
+      let grp = map.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          deviceLabel,
+          severity: a.severity,
+          tenantName: a.tenant_name || null,
+          latestAt: ts,
+          latestMs: ms,
+          critCount: 0,
+          warnCount: 0,
+          infoCount: 0,
+          categories: [],
+          totalCount: 0,
+        };
+        map.set(key, grp);
+      }
+
+      if ((sevRank[a.severity] || 0) > (sevRank[grp.severity] || 0)) {
+        grp.severity = a.severity;
+      }
+      if (a.severity === "critical") grp.critCount += 1;
+      else if (a.severity === "warning") grp.warnCount += 1;
+      else grp.infoCount += 1;
+
+      grp.totalCount += 1;
+      if (ms > grp.latestMs) {
+        grp.latestMs = ms;
+        grp.latestAt = ts;
+      }
+      if (a.category && !grp.categories.includes(a.category)) {
+        grp.categories.push(a.category);
+      }
+    }
+    return [...map.values()].sort(
+      (x, y) =>
+        (sevRank[y.severity] || 0) - (sevRank[x.severity] || 0) ||
+        y.totalCount - x.totalCount ||
+        y.latestMs - x.latestMs
+    );
+  })();
+
   return (
     <div className="h-full flex flex-col gap-4 min-h-0">
       {/* Section Header */}
       <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
         <h2 className="text-sm font-extrabold text-slate-600 dark:text-slate-300 uppercase tracking-wider flex items-center gap-2">
           Top Active Alerts
-          {total > alerts.length && (
-            <span className="text-xs font-medium normal-case text-slate-400 dark:text-slate-500">
-              (showing {alerts.length} of {total})
-            </span>
-          )}
+          <span className="text-xs font-medium normal-case text-slate-400 dark:text-slate-500">
+            ({groupedAlerts.length} device{groupedAlerts.length === 1 ? "" : "s"} · {total} alert{total === 1 ? "" : "s"})
+          </span>
         </h2>
         <div className="flex items-center gap-2">
           <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${criticalCount > 0 ? SEVERITY_BADGE.critical : "bg-slate-100 text-slate-400 border-slate-200 dark:bg-slate-800 dark:text-slate-500 dark:border-slate-700"}`}>
@@ -800,42 +866,52 @@ function AlertsPanel({
         </div>
       </div>
 
-      {/* Alert Cards */}
+      {/* Grouped Alert Cards (1 card per device; highest severity wins) */}
       <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-4">
-        {alerts.length === 0 ? (
+        {groupedAlerts.length === 0 ? (
           <div className="flex-1 min-h-[140px] rounded-2xl border-2 border-dashed border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/10 flex flex-col items-center justify-center gap-2">
             <span className="text-3xl">✅</span>
             <p className="text-lg font-bold text-emerald-700 dark:text-emerald-400">No active alerts — fleet is quiet.</p>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 content-start">
-            {alerts.map((a) => (
+            {groupedAlerts.map((grp) => (
               <div
-                key={a.id}
-                className={`rounded-xl border border-l-4 px-4 py-3.5 shadow-sm flex items-start gap-3 ${SEVERITY_ROW[a.severity]}`}
+                key={grp.key}
+                className={`rounded-xl border border-l-4 px-4 py-3 shadow-sm flex items-start gap-3 ${SEVERITY_ROW[grp.severity]}`}
               >
-                <span className={`w-2.5 h-2.5 rounded-full mt-1.5 shrink-0 ${SEVERITY_DOT[a.severity]}`} />
+                <span className={`w-2.5 h-2.5 rounded-full mt-1.5 shrink-0 ${SEVERITY_DOT[grp.severity]}`} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-extrabold text-sm text-navy dark:text-white truncate">{a.category}</span>
-                      <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border shrink-0 ${SEVERITY_BADGE[a.severity]}`}>
-                        {a.severity}
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <span className="font-extrabold text-sm text-navy dark:text-white truncate">
+                        {grp.deviceLabel}
                       </span>
-                      {a.tenant_name && (
+                      <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border shrink-0 ${SEVERITY_BADGE[grp.severity]}`}>
+                        {grp.severity}
+                      </span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900/10 dark:bg-white/10 text-slate-700 dark:text-slate-200 shrink-0">
+                        {grp.totalCount} alert{grp.totalCount === 1 ? "" : "s"}
+                      </span>
+                      {grp.tenantName && (
                         <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 px-1.5 py-0.5 rounded shrink-0">
-                          {a.tenant_name}
+                          {grp.tenantName}
                         </span>
                       )}
                     </div>
                     <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
-                      {timeAgo(a.last_seen_at || null)} ago
+                      {timeAgo(grp.latestAt)} ago
                     </span>
                   </div>
-                  <p className="text-sm text-slate-700 dark:text-slate-200 mt-1 line-clamp-2 leading-snug">{a.message}</p>
-                  {a.occurrence_count && a.occurrence_count > 1 && (
-                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-1.5">
-                      ×{a.occurrence_count} occurrences
+                  <p className="text-xs text-slate-700 dark:text-slate-200 mt-1 line-clamp-2 leading-snug">
+                    {grp.categories.slice(0, 4).join(" · ")}
+                    {grp.categories.length > 4 ? ` · +${grp.categories.length - 4} more` : ""}
+                  </p>
+                  {(grp.critCount > 0 || grp.warnCount > 0) && grp.totalCount > 1 && (
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-2">
+                      {grp.critCount > 0 && <span className="text-red-600 dark:text-red-400">{grp.critCount} critical</span>}
+                      {grp.warnCount > 0 && <span className="text-amber-600 dark:text-amber-400">{grp.warnCount} warning</span>}
+                      {grp.infoCount > 0 && <span>{grp.infoCount} info</span>}
                     </div>
                   )}
                 </div>

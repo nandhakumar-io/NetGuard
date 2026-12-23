@@ -439,6 +439,12 @@ def _finish_job(db: Session, policy: RetentionPolicy, job: ArchiveJob, *, error:
             db, actor=actor, action=f"{label} Archive Failed", result="Failed", detail=error[:500],
         )
         _safe_notify(f"{label} Archive Failed", error, "critical")
+        _safe_alert(
+            db,
+            severity="critical",
+            category=f"{label} Archive Failed",
+            message=f"{label} archive run failed: {error[:400]}",
+        )
         return
 
     offsite = _load_offsite(job)
@@ -453,6 +459,42 @@ def _finish_job(db: Session, policy: RetentionPolicy, job: ArchiveJob, *, error:
         db, actor=actor, action=f"{label} Archive Run",
         result="Success" if not failed else "Partial Failure", detail=detail,
     )
+    if failed:
+        err_summary = "; ".join(f"{r.get('name')}: {r.get('error') or 'upload failed'}" for r in failed[:3])
+        _safe_alert(
+            db,
+            severity="critical",
+            category=f"{label} Archive Failed",
+            message=f"{label} off-site archive failed for {len(failed)}/{len(offsite)} destination(s): {err_summary[:350]}",
+        )
+    else:
+        _safe_resolve_alert(db, category=f"{label} Archive Failed", note=f"{label} archive run completed cleanly.")
+
+
+def _safe_alert(db: Session, *, severity: str, category: str, message: str) -> None:
+    try:
+        from app.models.alert import AlertSource
+        from app.services import alert_service
+
+        alert_service.raise_alert(
+            db,
+            device_id=None,
+            severity=severity,
+            source=AlertSource.PROTOCOL_FAILURE,
+            category=category,
+            message=message,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("Failed to raise archive alert (%s)", category, exc_info=True)
+
+
+def _safe_resolve_alert(db: Session, *, category: str, note: str) -> None:
+    try:
+        from app.services import alert_service
+
+        alert_service.auto_resolve(db, device_id=None, category=category, note=note)
+    except Exception:  # noqa: BLE001
+        logger.warning("Failed to auto-resolve archive alert (%s)", category, exc_info=True)
 
 
 def _load_offsite(job: ArchiveJob) -> list[dict]:
