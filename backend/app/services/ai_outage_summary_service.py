@@ -238,10 +238,26 @@ def trigger_for_device_down(
     *,
     reachability_summary: str = "",
 ) -> dict[str, Any] | None:
-    """Called when a device transitions to OFFLINE. Respects enabled flag & cooldown."""
+    """Called when a device transitions to OFFLINE. Respects enabled flag,
+    active maintenance windows (device / site / fleet), and cooldown."""
     cfg = get_config()
     if not cfg.get("enabled"):
         return None
+
+    # Auto-mute AI Outage Summaries during planned maintenance windows
+    try:
+        from app.services import maintenance_window_service
+
+        active_window = maintenance_window_service.find_active_window(db, device.id)
+        if active_window is not None:
+            logger.info(
+                "Skipping AI outage summary for %s: covered by active maintenance window '%s'",
+                device.hostname,
+                active_window.name,
+            )
+            return None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Maintenance window check failed for %s: %s", device.hostname, exc)
 
     key = str(device.id)
     now = time.monotonic()

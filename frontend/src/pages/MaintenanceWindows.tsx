@@ -4,6 +4,7 @@ import { api } from "../lib/api";
 import { Device, MaintenanceScope, MaintenanceWindow } from "../lib/types";
 import { useAuth } from "../lib/auth";
 import { useConfirm } from "../lib/confirm";
+import NetworkLoader from "../components/NetworkLoader";
 
 const emptyForm = {
   name: "",
@@ -109,7 +110,7 @@ export default function MaintenanceWindowsPage() {
         <div>
           <h1 className="text-2xl font-semibold text-slate-900">Maintenance Windows</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Schedule planned work so alerts for the covered device, site, or fleet are suppressed instead of paging.
+            Schedule planned work so alerts <strong>and AI Outage Summaries</strong> for the covered device, site, or fleet are automatically muted instead of paging.
           </p>
         </div>
         {canManage && (
@@ -143,8 +144,8 @@ export default function MaintenanceWindowsPage() {
           <tbody className="divide-y divide-slate-100">
             {loading && (
               <tr>
-                <td colSpan={8} className="px-4 py-6 text-center text-slate-400">
-                  Loading…
+                <td colSpan={8} className="px-4 py-10">
+                  <NetworkLoader size="md" label="Loading maintenance windows…" />
                 </td>
               </tr>
             )}

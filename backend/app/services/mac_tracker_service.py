@@ -222,8 +222,13 @@ def list_device_mac_table(db: Session, device_id, *, include_trunks: bool = True
 
 
 def locate_endpoint(db: Session, query: str, *, tenant_id=None, include_trunks: bool = False) -> list[dict]:
-    """Fleet-wide IP / MAC / port end-host locator. Access ports are sorted
-    first (non-trunk edges where the endpoint is physically plugged in)."""
+    """Fleet-wide IP / MAC / hostname / port switchport mapper.
+    Access ports are sorted first (non-trunk edges where the endpoint is
+    physically plugged in). Enriches each hit with latest interface status,
+    LLDP/CDP neighbor info, and IPAM hostname/OS/vendor when available."""
+    from app.models.interface_status import InterfaceStatus
+    from app.models.subnet import SubnetScannedHost
+
     raw = (query or "").strip()
     if not raw:
         return []
@@ -233,9 +238,23 @@ def locate_endpoint(db: Session, query: str, *, tenant_id=None, include_trunks: 
     mac_pattern = f"%{norm_mac}%" if ":" in norm_mac else f"%{raw.lower()}%"
     plain_pattern = f"%{raw.lower()}%"
 
-    q = db.query(MacAddressEntry, Device.hostname, Device.ip_address).join(
-        Device, MacAddressEntry.device_id == Device.id
-    )
+    # Allow searching by IPAM hostname (maps matching hostnames -> IPs)
+    ipam_matched_ips = [
+        ip
+        for (ip,) in db.query(SubnetScannedHost.ip_address)
+        .filter(func.lower(func.coalesce(SubnetScannedHost.hostname, "")).like(plain_pattern))
+        .limit(50)
+        .all()
+        if ip
+    ]
+
+    q = db.query(
+        MacAddressEntry,
+        Device.hostname,
+        Device.ip_address,
+        Device.site,
+        Device.status,
+    ).join(Device, MacAddressEntry.device_id == Device.id)
     if tenant_id is not None:
         q = q.filter(Device.tenant_id == tenant_id)
     if not include_trunks:
@@ -245,7 +264,10 @@ def locate_endpoint(db: Session, query: str, *, tenant_id=None, include_trunks: 
         func.lower(MacAddressEntry.mac_address).like(mac_pattern),
         func.lower(func.coalesce(MacAddressEntry.ip_address, "")).like(plain_pattern),
         func.lower(func.coalesce(MacAddressEntry.interface_name, "")).like(plain_pattern),
+        func.lower(Device.hostname).like(plain_pattern),
     ]
+    if ipam_matched_ips:
+        filters.append(MacAddressEntry.ip_address.in_(ipam_matched_ips))
     if len(hex_only) >= 4:
         colon_partial = ":".join(hex_only[i:i + 2] for i in range(0, len(hex_only), 2))
         filters.append(func.lower(MacAddressEntry.mac_address).like(f"%{colon_partial}%"))
@@ -255,18 +277,82 @@ def locate_endpoint(db: Session, query: str, *, tenant_id=None, include_trunks: 
         MacAddressEntry.last_seen_at.desc(),
     ).limit(100).all()
 
-    return [
-        {
-            "device_id": str(entry.device_id),
-            "switch_hostname": switch_host,
-            "switch_ip": switch_ip,
-            "mac_address": entry.mac_address,
-            "ip_address": entry.ip_address,
-            "vlan_id": entry.vlan_id,
-            "if_index": entry.if_index,
-            "interface_name": entry.interface_name,
-            "is_trunk": entry.is_trunk,
-            "last_seen_at": entry.last_seen_at,
-        }
-        for entry, switch_host, switch_ip in rows
-    ]
+    if not rows:
+        return []
+
+    device_ids = list({entry.device_id for entry, *_ in rows})
+    ips = list({entry.ip_address for entry, *_ in rows if entry.ip_address})
+
+    # Batch-fetch latest interface oper status per (device_id, if_index/if_descr)
+    status_by_idx: dict[tuple, str] = {}
+    status_by_descr: dict[tuple, str] = {}
+    for st in (
+        db.query(InterfaceStatus)
+        .filter(InterfaceStatus.device_id.in_(device_ids))
+        .order_by(InterfaceStatus.changed_at.desc())
+        .all()
+    ):
+        val = st.status.value if hasattr(st.status, "value") else str(st.status)
+        if st.if_index and (st.device_id, str(st.if_index)) not in status_by_idx:
+            status_by_idx[(st.device_id, str(st.if_index))] = val
+        if st.if_descr:
+            key = (st.device_id, st.if_descr.strip().lower())
+            if key not in status_by_descr:
+                status_by_descr[key] = val
+
+    # Batch-fetch LLDP/CDP neighbors per (device_id, local_port)
+    nbr_by_port: dict[tuple, DiscoveredNeighbor] = {}
+    for nb in (
+        db.query(DiscoveredNeighbor)
+        .filter(DiscoveredNeighbor.device_id.in_(device_ids))
+        .all()
+    ):
+        if nb.local_port:
+            nbr_by_port[(nb.device_id, nb.local_port.strip().lower())] = nb
+
+    # Batch-fetch IPAM host enrichment by IP
+    ipam_by_ip: dict[str, SubnetScannedHost] = {}
+    if ips:
+        for h in db.query(SubnetScannedHost).filter(SubnetScannedHost.ip_address.in_(ips)).all():
+            ipam_by_ip[h.ip_address] = h
+
+    results: list[dict] = []
+    for entry, switch_host, switch_ip, switch_site, switch_status in rows:
+        port_norm = (entry.interface_name or "").strip().lower()
+        nb = nbr_by_port.get((entry.device_id, port_norm)) if port_norm else None
+        iface_status = (
+            status_by_idx.get((entry.device_id, str(entry.if_index)))
+            if entry.if_index is not None
+            else None
+        ) or (status_by_descr.get((entry.device_id, port_norm)) if port_norm else None)
+        ipam = ipam_by_ip.get(entry.ip_address) if entry.ip_address else None
+        port_mode = (nb.port_mode if nb and nb.port_mode else ("trunk" if entry.is_trunk else "access"))
+        sw_status_val = switch_status.value if hasattr(switch_status, "value") else str(switch_status)
+
+        results.append(
+            {
+                "device_id": str(entry.device_id),
+                "switch_hostname": switch_host,
+                "switch_ip": switch_ip,
+                "switch_site": switch_site,
+                "switch_status": sw_status_val,
+                "mac_address": entry.mac_address,
+                "ip_address": entry.ip_address,
+                "vlan_id": entry.vlan_id,
+                "if_index": entry.if_index,
+                "interface_name": entry.interface_name,
+                "interface_status": iface_status,
+                "is_trunk": entry.is_trunk,
+                "port_mode": port_mode,
+                "trunk_vlans": nb.trunk_vlans if nb else None,
+                "neighbor_name": nb.neighbor_name if nb else None,
+                "neighbor_port": nb.neighbor_port if nb else None,
+                "neighbor_platform": nb.neighbor_platform if nb else None,
+                "endpoint_hostname": ipam.hostname if ipam else None,
+                "endpoint_os": ipam.os_guess if ipam else None,
+                "endpoint_device_type": ipam.device_type if ipam else None,
+                "mac_vendor": ipam.mac_vendor if ipam else None,
+                "last_seen_at": entry.last_seen_at,
+            }
+        )
+    return results
