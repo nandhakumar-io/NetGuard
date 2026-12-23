@@ -469,6 +469,7 @@ def run_scheduled_backup_sweep_task() -> str:
         return "not_due"
     run_scheduled_config_backup_task.delay(
         include_database=bool(schedule["include_database"]),
+        include_metrics=bool(schedule["include_metrics"]),
         retention_days=int(schedule["retention_days"]),
     )
     return "queued"
@@ -476,7 +477,7 @@ def run_scheduled_backup_sweep_task() -> str:
 
 @celery_app.task(name="app.tasks.run_scheduled_config_backup_task")
 def run_scheduled_config_backup_task(
-    include_database: bool = False, retention_days: int = 30
+    include_database: bool = False, include_metrics: bool = False, retention_days: int = 30
 ) -> dict:
     """Runs scheduled device backups, with an optional application DB dump."""
     from app.services import backup_service
@@ -492,6 +493,7 @@ def run_scheduled_config_backup_task(
                 db,
                 triggered_by_email="system:scheduled-backup",
                 retention_days=retention_days,
+                include_metrics=include_metrics,
             )
             database_status = job.status
         return {"device_backups": result, "database_backup_status": database_status}

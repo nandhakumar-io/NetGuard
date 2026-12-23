@@ -445,6 +445,7 @@ export default function Topology() {
   } | null>(null);
   const [showIpLabels, setShowIpLabels] = useState(false);
   const [showPortLabels, setShowPortLabels] = useState(true);
+  const [showInferredRoutes, setShowInferredRoutes] = useState(true);
   useEffect(() => {
     setTagDraft("");
     setTagSaveError(null);
@@ -927,8 +928,13 @@ export default function Topology() {
 
   const filteredEdges = useMemo(() => {
     if (!graph) return [];
-    return graph.edges.filter((e) => filteredNodeIds.has(e.source) && filteredNodeIds.has(e.target));
-  }, [graph, filteredNodeIds]);
+    return graph.edges.filter((e) => {
+      if (!filteredNodeIds.has(e.source) || !filteredNodeIds.has(e.target)) return false;
+      const inferred = e.link_source === "subnet" || e.link_source === "mgmt_subnet";
+      if (!showInferredRoutes && inferred) return false;
+      return true;
+    });
+  }, [graph, filteredNodeIds, showInferredRoutes]);
 
   // "Link" (edge) count collapses every physical cable between the same
   // device pair into one line on the map -- this is the actual count of
@@ -1368,11 +1374,34 @@ export default function Topology() {
           </label>
           <label
             className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
-            title="Show endpoint interface names on links. Inferred links are labeled when no physical port data exists."
+            title="Show endpoint interface names on both sides of every physical link."
           >
             <input type="checkbox" checked={showPortLabels} onChange={(e) => setShowPortLabels(e.target.checked)} />
             Show port labels
           </label>
+          <label
+            className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
+            title="Toggle dashed L3/subnet-inferred routes and paths. Uncheck to view only confirmed physical LLDP/CDP/GNS3 links."
+          >
+            <input
+              type="checkbox"
+              checked={showInferredRoutes}
+              onChange={(e) => setShowInferredRoutes(e.target.checked)}
+            />
+            <svg width="20" height="10" viewBox="0 0 20 10">
+              <line x1="0" y1="5" x2="20" y2="5" stroke="#6366f1" strokeWidth="2" strokeDasharray="4 3" />
+            </svg>
+            Inferred routes
+          </label>
+          <div
+            className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
+            title="Solid green/teal line = confirmed physical cable (LLDP/CDP/GNS3). Dashed indigo line = subnet/route inferred path."
+          >
+            <svg width="20" height="10" viewBox="0 0 20 10">
+              <line x1="0" y1="5" x2="20" y2="5" stroke="#16a34a" strokeWidth="2.75" />
+            </svg>
+            Physical link
+          </div>
           <label
             className="flex items-center gap-1.5 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-2 shadow-sm"
             title="Colors each link by the busier endpoint's SNMP interface utilization (green <60%, amber 60-79%, red 80%+). Links with no recent poll on either end keep the default gray."
@@ -1958,10 +1987,11 @@ export default function Topology() {
                                   ? "#2563eb"
                                   : e.is_uplink
                                   ? "#0f766e"
-                                  : utilColor || (isInferredLink ? "#94a3b8" : "#16a34a")
+                                  : utilColor || (isInferredLink ? "#6366f1" : "#16a34a")
                               }
-                              strokeWidth={active ? 2.75 : e.is_uplink ? 3 : isInferredLink ? 1.75 : 2}
-                              strokeDasharray={isInferredLink ? "6 5" : isStaleLink ? "5 3" : undefined}
+                              strokeWidth={active ? 3 : e.is_uplink ? 3.25 : isInferredLink ? 1.75 : 2.5}
+                              strokeDasharray={isInferredLink ? "8 5" : isStaleLink ? "5 3" : undefined}
+                              strokeOpacity={isInferredLink && !active ? 0.72 : 1}
                             />
                             {e.traffic_state === "flowing" && (
                               <line
@@ -1996,7 +2026,7 @@ export default function Topology() {
                               height={13}
                               rx={3}
                               fill={
-                                isStaleLink ? "#fef3c7" : isInferredLink ? "#f1f5f9" : active ? "#dbeafe" : "#dcfce7"
+                                isStaleLink ? "#fef3c7" : isInferredLink ? "#eef2ff" : active ? "#dbeafe" : "#dcfce7"
                               }
                               opacity={0.98}
                             />
@@ -2007,7 +2037,7 @@ export default function Topology() {
                               className="pointer-events-none select-none"
                               fontSize={9.5}
                               fontWeight={700}
-                              fill={isStaleLink ? "#92400e" : isInferredLink ? "#475569" : active ? "#1e3a8a" : "#166534"}
+                              fill={isStaleLink ? "#92400e" : isInferredLink ? "#4338ca" : active ? "#1e3a8a" : "#166534"}
                               fontFamily="ui-monospace, monospace"
                             >
                               {linkLabel}
@@ -2015,8 +2045,83 @@ export default function Topology() {
                           </>
                         )}
 
-                        {!isInferredLink && showPortLabelsForLink &&
-                          visiblePortLabels.map((portPair, index) => {
+                        {!isInferredLink && showPortLabelsForLink && (() => {
+                          const primaryLocal =
+                            (members && members.find((m) => m.local_port)?.local_port) || e.local_port || null;
+                          const primaryRemote =
+                            (members && members.find((m) => m.neighbor_port)?.neighbor_port) || e.neighbor_port || null;
+                          const renderEndpointPill = (
+                            pos: { x: number; y: number },
+                            label: string,
+                            side: "src" | "tgt"
+                          ) => {
+                            const w = label.length * 5.8 + 10;
+                            return (
+                              <g
+                                key={`${key}-${side}-port`}
+                                transform={`translate(${pos.x}, ${pos.y})`}
+                                className="pointer-events-none"
+                              >
+                                <rect
+                                  x={-w / 2}
+                                  y={-8}
+                                  width={w}
+                                  height={15}
+                                  rx={4}
+                                  fill="#ffffff"
+                                  stroke="#16a34a"
+                                  strokeWidth={1}
+                                  opacity={0.97}
+                                />
+                                <text
+                                  y={3}
+                                  textAnchor="middle"
+                                  fontSize={9}
+                                  fontWeight={700}
+                                  fill="#14532d"
+                                  fontFamily="ui-monospace, monospace"
+                                  className="select-none"
+                                >
+                                  {label}
+                                </text>
+                              </g>
+                            );
+                          };
+
+                          if (primaryLocal || primaryRemote) {
+                            return (
+                              <>
+                                {primaryLocal && renderEndpointPill(srcLabelPos, primaryLocal, "src")}
+                                {primaryRemote && renderEndpointPill(tgtLabelPos, primaryRemote, "tgt")}
+                                {members && members.length > 1 && showLinkLabel && (
+                                  <g transform={`translate(${midX}, ${midY + 12})`} className="pointer-events-none">
+                                    <rect
+                                      x={-26}
+                                      y={-7}
+                                      width={52}
+                                      height={14}
+                                      rx={3}
+                                      fill="#f0fdf4"
+                                      stroke="#86efac"
+                                      strokeWidth={0.8}
+                                    />
+                                    <text
+                                      y={3}
+                                      textAnchor="middle"
+                                      fontSize={8.5}
+                                      fontWeight={700}
+                                      fill="#166534"
+                                      fontFamily="ui-monospace, monospace"
+                                    >
+                                      {`${members.length} links`}
+                                    </text>
+                                  </g>
+                                )}
+                              </>
+                            );
+                          }
+
+                          return visiblePortLabels.map((portPair, index) => {
                             const labelY = midY + 10 + index * 14;
                             const labelWidth = portPair.length * 5.8 + 12;
                             const noPortData = portPair.includes("no port data") || portPair.includes("not reported");
@@ -2050,7 +2155,8 @@ export default function Topology() {
                                 </text>
                               </g>
                             );
-                          })}
+                          });
+                        })()}
 
                         {/* per-endpoint interface IP chips -- only meaningful for subnet-inferred edges */}
                         {showIpLabels && hasIps && (

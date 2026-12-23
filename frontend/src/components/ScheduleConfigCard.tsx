@@ -8,6 +8,7 @@ interface ScheduleConfig {
   interval_hours: number;
   baseline?: string;
   include_database?: boolean;
+  include_metrics?: boolean;
   retention_days?: number;
   last_run_at: string | null;
 }
@@ -67,7 +68,8 @@ export default function ScheduleConfigCard({
       (kind === "drift" && savedCfg.baseline !== cfg.baseline) ||
       (kind === "backups" &&
         (savedCfg.retention_days !== cfg.retention_days ||
-          Boolean(savedCfg.include_database) !== Boolean(cfg.include_database)))
+          Boolean(savedCfg.include_database) !== Boolean(cfg.include_database) ||
+          Boolean(savedCfg.include_metrics) !== Boolean(cfg.include_metrics)))
     );
   }, [savedCfg, cfg, kind]);
 
@@ -103,6 +105,7 @@ export default function ScheduleConfigCard({
             hour_utc: next.hour_utc,
             interval_hours: next.interval_hours,
             include_database: Boolean(next.include_database),
+            include_metrics: Boolean(next.include_metrics),
             retention_days: next.retention_days ?? 30,
           };
     try {
@@ -259,10 +262,26 @@ export default function ScheduleConfigCard({
                 type="checkbox"
                 disabled={!canEdit}
                 checked={Boolean(cfg.include_database)}
-                onChange={(e) => setCfg({ ...cfg, include_database: e.target.checked })}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    include_database: e.target.checked,
+                    include_metrics: e.target.checked ? cfg.include_metrics : false,
+                  })
+                }
                 className="accent-brandblue rounded"
               />
               Include DB
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!canEdit || !cfg.include_database}
+                checked={Boolean(cfg.include_metrics)}
+                onChange={(e) => setCfg({ ...cfg, include_metrics: e.target.checked })}
+                className="accent-brandblue rounded"
+              />
+              Include VictoriaMetrics
             </label>
           </>
         )}
@@ -325,6 +344,17 @@ export default function ScheduleConfigCard({
                   {savedCfg.include_database ? "Included" : "Configs only"}
                 </strong>
               </span>
+              {savedCfg.include_database && (
+                <>
+                  <span className="text-slate-300 dark:text-slate-600">•</span>
+                  <span>
+                    VictoriaMetrics:{" "}
+                    <strong className="text-slate-800 dark:text-slate-100">
+                      {savedCfg.include_metrics ? "Included" : "Not included"}
+                    </strong>
+                  </span>
+                </>
+              )}
             </>
           )}
         </div>

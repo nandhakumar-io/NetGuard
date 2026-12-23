@@ -272,6 +272,8 @@ export default function Dashboard() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
   const [historyDeviceSearch, setHistoryDeviceSearch] = useState("");
+  const [autoRotate, setAutoRotate] = useState<boolean>(true);
+  const [rotationIdx, setRotationIdx] = useState<number>(0);
   const [historyHours, setHistoryHours] = useState<number>(24);
   const [historyMode, setHistoryMode] = useState<"preset" | "custom">("preset");
   const [customStartAt, setCustomStartAt] = useState(() => formatLocalDateTimeInput(new Date(Date.now() - 60 * 60_000)));
@@ -458,6 +460,43 @@ export default function Dashboard() {
     setHistoryMode("custom");
     setAppliedCustomRange({ start_at: start.toISOString(), end_at: end.toISOString() });
   };
+
+  const topResourceDevices = useMemo(() => {
+    const scoreByHost = new Map<string, number>();
+    const bump = (hostname: string | undefined, weight: number) => {
+      if (!hostname) return;
+      scoreByHost.set(hostname, (scoreByHost.get(hostname) || 0) + weight);
+    };
+    (summary?.top_cpu_devices || []).forEach((d, idx) => {
+      bump(d.hostname, (d.cpu || 0) + Math.max(0, 10 - idx));
+    });
+    (summary?.top_memory_devices || []).forEach((d, idx) => {
+      bump(d.hostname, (d.memory || 0) + Math.max(0, 10 - idx));
+    });
+    (summary?.top_bandwidth_devices || []).forEach((d, idx) => {
+      bump(d.hostname, (d.bandwidth || 0) + Math.max(0, 10 - idx));
+    });
+
+    const byHost = new Map(devices.map((d) => [d.hostname, d]));
+    const ranked: Device[] = [];
+    for (const [host] of [...scoreByHost.entries()].sort((a, b) => b[1] - a[1])) {
+      const dev = byHost.get(host);
+      if (dev) ranked.push(dev);
+    }
+    if (ranked.length > 0) return ranked.slice(0, 8);
+    return devices.filter((d) => d.status === "online").slice(0, 8);
+  }, [summary, devices]);
+
+  useEffect(() => {
+    if (!autoRotate || historyDeviceSearch.trim() || topResourceDevices.length === 0) return;
+    const safeIdx = rotationIdx % topResourceDevices.length;
+    setSelectedDeviceId(topResourceDevices[safeIdx].id);
+    if (topResourceDevices.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setRotationIdx((prev) => (prev + 1) % topResourceDevices.length);
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [autoRotate, historyDeviceSearch, topResourceDevices, rotationIdx]);
 
   const selectedDevice = useMemo(
     () => devices.find((d) => d.id === selectedDeviceId) || null,
@@ -677,6 +716,29 @@ export default function Dashboard() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
+                  {topResourceDevices.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoRotate((prev) => !prev);
+                        setHistoryDeviceSearch("");
+                      }}
+                      title={
+                        autoRotate
+                          ? "Rotating through top resource-consuming devices every 10s (click to pause)"
+                          : "Click to resume auto-rotating through top resource-consuming devices"
+                      }
+                      className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                        autoRotate
+                          ? "bg-brandblue/10 text-brandblue border-brandblue/30"
+                          : "bg-slate-50 dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-slate-700 hover:border-brandblue"
+                      }`}
+                    >
+                      {autoRotate
+                        ? `↻ Top ${(rotationIdx % topResourceDevices.length) + 1}/${topResourceDevices.length}`
+                        : "↻ Auto"}
+                    </button>
+                  )}
                   <div className="relative w-56">
                     <input
                       type="search"
@@ -686,6 +748,7 @@ export default function Dashboard() {
                         if (event.key === "Escape") setHistoryDeviceSearch("");
                         if (event.key === "Enter" && filteredHistoryDevices[0]) {
                           event.preventDefault();
+                          setAutoRotate(false);
                           setSelectedDeviceId(filteredHistoryDevices[0].id);
                           setHistoryDeviceSearch("");
                         }
@@ -710,6 +773,7 @@ export default function Dashboard() {
                             role="option"
                             aria-selected={device.id === selectedDeviceId}
                             onClick={() => {
+                              setAutoRotate(false);
                               setSelectedDeviceId(device.id);
                               setHistoryDeviceSearch("");
                             }}

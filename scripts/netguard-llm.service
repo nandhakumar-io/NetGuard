@@ -1,0 +1,27 @@
+[Unit]
+Description=NetGuard Local LLM Server (Qwen3.5-9B via llama.cpp CUDA)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/netguard-llm
+EnvironmentFile=/etc/netguard-llm.env
+ExecStart=/usr/bin/python3 /opt/netguard-llm/run_local_llm.py \
+  --host ${LLAMA_CPP_HOST} \
+  --port ${LLAMA_CPP_PORT} \
+  --models-dir ${LLM_MODELS_DIR} \
+  --repo ${LLM_HF_REPO} \
+  --file ${LLAMA_CPP_MODEL_FILE} \
+  --alias ${LLAMA_CPP_MODEL} \
+  --ctx-size ${LLAMA_CPP_NUM_CTX} \
+  --gpu-layers ${LLAMA_CPP_GPU_LAYERS} \
+  --mode ${LLAMA_CPP_MODE}
+ExecStop=/bin/sh -c 'docker stop netguard-llama-cpp 2>/dev/null || true'
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

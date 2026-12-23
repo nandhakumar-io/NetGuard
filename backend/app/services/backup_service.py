@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import io
 import json
 import logging
+import os
 import subprocess
+import tarfile
 import tempfile
 import uuid
 from pathlib import Path
@@ -30,6 +33,7 @@ from urllib.parse import unquote, urlsplit
 
 from sqlalchemy.orm import Session
 
+from app.core import vm_client
 from app.core.config import settings
 from app.models.backup_destination import BackupDestination
 from app.models.backup_job import BackupJob
@@ -127,13 +131,64 @@ def _reconcile_stuck_jobs(db: Session) -> None:
         db.commit()
 
 
+def _write_metrics_bundle(
+    dest_path: Path,
+    database_dump: Path,
+    metrics_export: Path,
+    *,
+    started_at: datetime.datetime,
+    metrics_start: datetime.datetime,
+    metrics_end: datetime.datetime,
+    series_count: int,
+    sample_count: int,
+) -> None:
+    part_path = dest_path.with_name(dest_path.name + ".part")
+    manifest = {
+        "format": "netguard-database-backup-v1",
+        "created_at": started_at.isoformat(),
+        "database": "postgres/database.sql.gz",
+        "victoriametrics": {
+            "file": "victoriametrics/metrics.jsonl.gz",
+            "format": "VictoriaMetrics native JSON-lines export",
+            "window_start": metrics_start.isoformat(),
+            "window_end": metrics_end.isoformat(),
+            "series": series_count,
+            "samples": sample_count,
+        },
+        "restore": [
+            "Extract this archive.",
+            "Restore postgres/database.sql.gz with psql.",
+            "Import victoriametrics/metrics.jsonl.gz through VictoriaMetrics /api/v1/import.",
+        ],
+    }
+    try:
+        with tarfile.open(part_path, mode="w:gz", compresslevel=6) as archive:
+            archive.add(database_dump, arcname=manifest["database"], recursive=False)
+            archive.add(metrics_export, arcname=manifest["victoriametrics"]["file"], recursive=False)
+            manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
+            manifest_info = tarfile.TarInfo("manifest.json")
+            manifest_info.size = len(manifest_bytes)
+            manifest_info.mtime = int(started_at.timestamp())
+            manifest_info.mode = 0o600
+            archive.addfile(manifest_info, io.BytesIO(manifest_bytes))
+        os.chmod(part_path, 0o600)
+        os.replace(part_path, dest_path)
+    except BaseException:
+        part_path.unlink(missing_ok=True)
+        raise
+
+
 def run_database_backup(
-    db: Session, *, triggered_by_email: str, retention_days: int | None = None
+    db: Session,
+    *,
+    triggered_by_email: str,
+    retention_days: int | None = None,
+    include_metrics: bool = False,
 ) -> BackupJob:
-    """Runs pg_dump against the NetGuard application database, gzips the
-    output, and records the result as a BackupJob row. Never raises for a
-    dump failure (pg_dump missing binary, auth failure, timeout) -- those
-    are captured on the row as status="failed" so the caller (POST
+    """Backs up PostgreSQL and optionally the currently retained
+    VictoriaMetrics time series in one downloadable archive. Never raises
+    for a dump/export failure (missing binary, auth failure, timeout) --
+    those are captured on the row as status="failed" so the caller (POST
     /backups/database) can still return 200 with the row showing what went
     wrong, matching the Backups page's existing "failed" rows in the
     archive history rather than surfacing a 500. Only raises BackupError
@@ -146,9 +201,19 @@ def run_database_backup(
 
     started_at = datetime.datetime.now(datetime.timezone.utc)
     timestamp = started_at.strftime("%Y-%m-%dT%H-%M-%S")
-    dest_path = storage_dir / f"netguard-db-{timestamp}.sql.gz"
+    dest_path = storage_dir / (
+        f"netguard-db-metrics-{timestamp}.tar.gz"
+        if include_metrics
+        else f"netguard-db-{timestamp}.sql.gz"
+    )
 
-    job = BackupJob(id=uuid.uuid4(), status="running", triggered_by=triggered_by_email, started_at=started_at)
+    job = BackupJob(
+        id=uuid.uuid4(),
+        status="running",
+        triggered_by=triggered_by_email,
+        started_at=started_at,
+        includes_metrics=include_metrics,
+    )
     db.add(job)
     db.commit()
     db.refresh(job)
@@ -165,16 +230,52 @@ def run_database_backup(
     ]
 
     try:
-        with gzip.open(dest_path, "wb") as gz_out:
-            result = subprocess.run(
-                cmd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=settings.BACKUP_PGDUMP_TIMEOUT_SECONDS,
-                check=True,
-            )
-            gz_out.write(result.stdout)
+        if include_metrics:
+            with tempfile.TemporaryDirectory(prefix="netguard-backup-", dir=storage_dir) as temp_dir:
+                temp_path = Path(temp_dir)
+                database_dump = temp_path / "database.sql.gz"
+                metrics_export = temp_path / "metrics.jsonl.gz"
+                with gzip.open(database_dump, "wb") as gz_out:
+                    result = subprocess.run(
+                        cmd,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=settings.BACKUP_PGDUMP_TIMEOUT_SECONDS,
+                        check=True,
+                    )
+                    gz_out.write(result.stdout)
+
+                metrics_retention_days = (
+                    vm_client.parse_retention_period_days(settings.VM_RETENTION_PERIOD) or 30
+                )
+                metrics_end = started_at
+                metrics_start = metrics_end - datetime.timedelta(days=metrics_retention_days)
+                with gzip.open(metrics_export, "wb") as metrics_out:
+                    series_count, sample_count, _raw_bytes = vm_client.export_range(
+                        metrics_start, metrics_end, metrics_out
+                    )
+                _write_metrics_bundle(
+                    dest_path,
+                    database_dump,
+                    metrics_export,
+                    started_at=started_at,
+                    metrics_start=metrics_start,
+                    metrics_end=metrics_end,
+                    series_count=series_count,
+                    sample_count=sample_count,
+                )
+        else:
+            with gzip.open(dest_path, "wb") as gz_out:
+                result = subprocess.run(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=settings.BACKUP_PGDUMP_TIMEOUT_SECONDS,
+                    check=True,
+                )
+                gz_out.write(result.stdout)
 
         completed_at = datetime.datetime.now(datetime.timezone.utc)
         job.status = "completed"
@@ -198,6 +299,8 @@ def run_database_backup(
     except subprocess.CalledProcessError as exc:
         stderr_tail = (exc.stderr or b"").decode(errors="replace")[-1000:]
         _fail_job(db, job, dest_path, stderr_tail or "pg_dump exited with a non-zero status.")
+    except vm_client.VMExportError as exc:
+        _fail_job(db, job, dest_path, str(exc))
     except Exception as exc:  # noqa: BLE001 - deliberately broad: anything else
         # (storage_dir not writable, disk full mid-gzip-write, a DB hiccup
         # committing the "completed" row, etc.) must still resolve this job

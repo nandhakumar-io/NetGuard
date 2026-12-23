@@ -32,6 +32,7 @@ from app.schemas.dashboard_preference import (
     DashboardWidgetInfo,
 )
 from app.services import (
+    alert_ignore_service,
     dashboard_widgets,
     event_bus,
     flow_service,
@@ -566,6 +567,12 @@ def _compute_summary(db: Session) -> dict:
         .limit(10)
         .all()
     )
+    rules_by_device = alert_ignore_service.load_enabled_rules_by_device(db)
+
+    flap_rows = [
+        r for r in flap_rows
+        if not alert_ignore_service.is_interface_flapping_ignored(rules_by_device.get(r.device_id, []), r.if_descr)
+    ]
     flapping_interfaces = [
         {
             "hostname": r.hostname,
@@ -577,21 +584,14 @@ def _compute_summary(db: Session) -> dict:
         for r in flap_rows
     ]
 
-    # 9. Severity-weighted fleet health -- devices_online/devices_total
-    # (and the top "Online" stat card) only answer "is it reachable right
-    # now", so a device that's technically online but has a port flapping
-    # every few minutes, a down interface, or is already flagged by the
-    # instability circuit-breaker counts as a full "healthy" device -- the
-    # 100% tile can lie. This blends those already-tracked signals into
-    # one score: a clean online device is worth 1.0, an online-but-flaky
-    # one (flagged unstable, has a currently-down port, or an interface
-    # that's flapped >1x in the last 24h) is worth 0.5, DEGRADED is worth
-    # 0.5, UNKNOWN is worth 0.25 (no recent poll to vouch for it), and
-    # OFFLINE is worth 0.
-    flapping_device_ids = {r.device_id for r in flap_rows}
-    down_port_device_ids = {
-        r.device_id
-        for r in db.query(InterfaceStatus.device_id)
+    # 9. Severity-weighted fleet health -- blends reachability with
+    # flapping, down ports, and instability flags, while respecting active
+    # AlertIgnoreRule exemptions so accepted/unused ports don't inflate
+    # Degraded counts.
+    raw_flapping_device_ids = {r.device_id for r in flap_rows}
+    flapping_device_ids = raw_flapping_device_ids
+    down_port_rows = (
+        db.query(InterfaceStatus.device_id, InterfaceStatus.if_descr)
         .join(
             latest_if_subq,
             (InterfaceStatus.device_id == latest_if_subq.c.device_id)
@@ -600,10 +600,21 @@ def _compute_summary(db: Session) -> dict:
         )
         .filter(InterfaceStatus.status == "down")
         .all()
+    )
+    raw_down_port_device_ids = {r.device_id for r in down_port_rows}
+    down_port_device_ids = {
+        r.device_id
+        for r in down_port_rows
+        if not alert_ignore_service.is_interface_down_ignored(rules_by_device.get(r.device_id, []), r.if_descr)
     }
-    flagged_unstable_ids = {d.id for d in db.query(Device.id).filter(Device.flagged_unstable == True).all()}
+    raw_flagged_unstable_ids = {d.id for d in db.query(Device.id).filter(Device.flagged_unstable == True).all()}
+    flagged_unstable_ids = {
+        dev_id
+        for dev_id in raw_flagged_unstable_ids
+        if not alert_ignore_service.is_unstable_ignored(rules_by_device.get(dev_id, []))
+    }
 
-    healthy_count = degraded_count = offline_count = unknown_count = 0
+    healthy_count = degraded_count = offline_count = unknown_count = ignored_suppressed_count = 0
     weighted_sum = 0.0
     for d in all_devices.values():
         if d.status == DeviceStatus.OFFLINE:
@@ -615,10 +626,12 @@ def _compute_summary(db: Session) -> dict:
             degraded_count += 1
             weighted_sum += 0.5
         elif d.id in flagged_unstable_ids or d.id in flapping_device_ids or d.id in down_port_device_ids:
-            # ONLINE by reachability, but flaky by one of the signals above.
+            # ONLINE by reachability, but flaky by one of the non-ignored signals above.
             degraded_count += 1
             weighted_sum += 0.5
         else:
+            if d.id in raw_down_port_device_ids or d.id in raw_flagged_unstable_ids:
+                ignored_suppressed_count += 1
             healthy_count += 1
             weighted_sum += 1.0
     fleet_health_weighted_pct = round((weighted_sum / devices_total) * 100, 1) if devices_total else 100.0
@@ -662,6 +675,7 @@ def _compute_summary(db: Session) -> dict:
             "degraded": degraded_count,
             "offline": offline_count,
             "unknown": unknown_count,
+            "ignored_suppressed": ignored_suppressed_count,
         },
     }
     redis_cache.set_dashboard_summary_cache(summary, ttl_seconds=10)

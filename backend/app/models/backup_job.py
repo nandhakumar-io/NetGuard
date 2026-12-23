@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Column, DateTime, Integer, String, Text, func
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.core.database import Base
@@ -29,6 +29,7 @@ class BackupJob(Base):
     file_path = Column(String, nullable=True)  # absolute path under settings.BACKUP_STORAGE_DIR once completed
     size_bytes = Column(Integer, nullable=True)
     error_message = Column(Text, nullable=True)  # e.g. the pg_dump stderr tail on failure
+    includes_metrics = Column(Boolean, nullable=False, default=False, server_default="false")
 
     triggered_by = Column(String, nullable=True)  # requesting user's email, or "system" for a future scheduled sweep
 

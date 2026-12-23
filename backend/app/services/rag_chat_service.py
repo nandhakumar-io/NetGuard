@@ -234,7 +234,8 @@ def test_local_llm_connection(*, provider: str, base_url: str) -> dict[str, Any]
         else:
             # OpenAI-compatible local server (LM Studio, vLLM, llama.cpp, LocalAI)
             endpoint = f"{url_base}/models" if url_base.endswith("/v1") else f"{url_base}/v1/models"
-            resp = httpx.get(endpoint, timeout=8.0)
+            headers = {"Authorization": f"Bearer {settings.OPENAI_API_KEY}"} if settings.OPENAI_API_KEY else {}
+            resp = httpx.get(endpoint, headers=headers, timeout=8.0)
             resp.raise_for_status()
             data = resp.json()
             models = [m.get("id") for m in (data.get("data") or []) if m.get("id")]

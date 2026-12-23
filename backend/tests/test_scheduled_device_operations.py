@@ -156,7 +156,7 @@ def test_scheduled_backup_sweep_dispatches_saved_database_options(monkeypatch):
     monkeypatch.setattr(
         maintenance_schedule_service,
         "claim_due_schedule",
-        lambda _section: {"include_database": True, "retention_days": 14},
+        lambda _section: {"include_database": True, "include_metrics": True, "retention_days": 14},
     )
     monkeypatch.setattr(
         tasks.run_scheduled_config_backup_task,
@@ -165,7 +165,7 @@ def test_scheduled_backup_sweep_dispatches_saved_database_options(monkeypatch):
     )
 
     assert tasks.run_scheduled_backup_sweep_task.run() == "queued"
-    assert dispatched == [{"include_database": True, "retention_days": 14}]
+    assert dispatched == [{"include_database": True, "include_metrics": True, "retention_days": 14}]
 
 
 def test_scheduled_config_backup_skips_offline_and_honors_database_option(db_session, monkeypatch):
@@ -184,11 +184,14 @@ def test_scheduled_config_backup_skips_offline_and_honors_database_option(db_ses
         lambda _db, **kwargs: calls.update(database=kwargs) or type("Job", (), {"status": "completed"})(),
     )
 
-    result = tasks.run_scheduled_config_backup_task.run(include_database=True, retention_days=14)
+    result = tasks.run_scheduled_config_backup_task.run(
+        include_database=True, include_metrics=True, retention_days=14
+    )
 
     assert calls["skip_unreachable"] is True
     assert calls["database"] == {
         "triggered_by_email": "system:scheduled-backup",
         "retention_days": 14,
+        "include_metrics": True,
     }
     assert result["database_backup_status"] == "completed"

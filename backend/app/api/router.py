@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api import (
+    ai_gateway,
     alert_ignore_rules,
     alert_rules,
     alert_snoozes,
@@ -122,3 +123,4 @@ api_router.include_router(wireless.router)
 api_router.include_router(cloud.router)
 api_router.include_router(captures.router)
 api_router.include_router(rag_chat.router)
+api_router.include_router(ai_gateway.router)

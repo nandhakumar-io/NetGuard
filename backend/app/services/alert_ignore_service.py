@@ -97,6 +97,7 @@ def create_rule(
     db.commit()
     db.refresh(rule)
     _refresh_active_alerts(db, device_id)
+    _invalidate_dashboard_cache()
     return rule
 
 
@@ -110,7 +111,58 @@ def disable_rule(db: Session, rule_id: uuid.UUID, *, disabled_by: str) -> AlertI
         rule.disabled_at = datetime.now(timezone.utc)
         db.commit()
         _refresh_active_alerts(db, rule.device_id)
+        _invalidate_dashboard_cache()
     return rule
+
+
+def _invalidate_dashboard_cache() -> None:
+    try:
+        from app.services import redis_cache
+
+        redis_cache.invalidate_dashboard_summary_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def load_enabled_rules_by_device(db: Session) -> dict[uuid.UUID, list[AlertIgnoreRule]]:
+    """Fetch all enabled ignore rules grouped by device_id in a single query."""
+    rules_by_device: dict[uuid.UUID, list[AlertIgnoreRule]] = {}
+    rows = db.query(AlertIgnoreRule).filter(AlertIgnoreRule.enabled.is_(True)).all()
+    for rule in rows:
+        rules_by_device.setdefault(rule.device_id, []).append(rule)
+    return rules_by_device
+
+
+def _matches_interface(rule: AlertIgnoreRule, if_descr: str | None) -> bool:
+    if not rule.interface_name:
+        return True
+    if not if_descr:
+        return False
+    return rule.interface_name.strip().lower() == if_descr.strip().lower()
+
+
+def is_interface_down_ignored(rules: list[AlertIgnoreRule], if_descr: str | None) -> bool:
+    for rule in rules:
+        cat = (rule.category or "").strip().lower()
+        if cat in ("interface down", "down port", "degraded", "all") and _matches_interface(rule, if_descr):
+            return True
+    return False
+
+
+def is_interface_flapping_ignored(rules: list[AlertIgnoreRule], if_descr: str | None) -> bool:
+    for rule in rules:
+        cat = (rule.category or "").strip().lower()
+        if cat in ("interface flapping", "flapping", "interface down", "degraded", "all") and _matches_interface(rule, if_descr):
+            return True
+    return False
+
+
+def is_unstable_ignored(rules: list[AlertIgnoreRule]) -> bool:
+    for rule in rules:
+        cat = (rule.category or "").strip().lower()
+        if cat in ("device unstable", "unstable", "flapping", "degraded", "all") and not rule.interface_name:
+            return True
+    return False
 
 
 def list_rules(db: Session, *, device_ids: list[uuid.UUID] | None = None) -> list[AlertIgnoreRule]:

@@ -9,6 +9,7 @@ interface BackupJob {
   file_name: string | null;
   size_bytes: number | null;
   error_message: string | null;
+  includes_metrics: boolean;
   triggered_by: string | null;
   started_at: string | null;
   completed_at: string | null;
@@ -131,6 +132,8 @@ export default function Backups() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [showBackupOptions, setShowBackupOptions] = useState(false);
+  const [includeMetrics, setIncludeMetrics] = useState(false);
   const [actioningId, setActioningId] = useState<string | null>(null);
 
   const [destinations, setDestinations] = useState<BackupDestination[]>([]);
@@ -288,11 +291,11 @@ export default function Backups() {
     loadDeviceBackups();
   }, [isMspStaff]);
 
-  const runBackup = async () => {
+  const runBackup = async (withMetrics: boolean) => {
     setRunning(true);
     setError(null);
     try {
-      await api.post("/backups/database");
+      await api.post("/backups/database", { include_metrics: withMetrics });
       await load();
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to start backup");
@@ -337,7 +340,7 @@ export default function Backups() {
       <ScheduleConfigCard
         kind="backups"
         title="Scheduled Backups"
-        description="Automatically capture device configuration backups (and optionally the database) on a recurring schedule."
+        description="Automatically capture device configurations and optionally back up PostgreSQL and VictoriaMetrics on a recurring schedule."
         canEdit={user?.role === "network_admin" || Boolean(user?.is_msp_staff)}
       />
       {isMspStaff && (
@@ -361,7 +364,10 @@ export default function Backups() {
             </svg>
           </button>
           <button
-            onClick={runBackup}
+            onClick={() => {
+              setIncludeMetrics(false);
+              setShowBackupOptions(true);
+            }}
             disabled={running}
             className="flex items-center gap-1.5 bg-brandblue text-white font-bold px-4 py-2 rounded-lg hover:opacity-90 disabled:opacity-50"
           >
@@ -372,6 +378,62 @@ export default function Backups() {
           </button>
         </div>
       </div>
+
+      {showBackupOptions && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="database-backup-options-title"
+            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          >
+            <h2 id="database-backup-options-title" className="text-lg font-bold text-navy dark:text-white">
+              Database backup options
+            </h2>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Choose whether to include the VictoriaMetrics time-series data currently retained by this server.
+              Including it may increase backup size and duration.
+            </p>
+            <label className="mt-4 flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
+              <input
+                type="checkbox"
+                checked={includeMetrics}
+                onChange={(event) => setIncludeMetrics(event.target.checked)}
+                className="mt-0.5 accent-brandblue"
+              />
+              <span>
+                <span className="block font-semibold text-slate-800 dark:text-slate-100">
+                  Include VictoriaMetrics
+                </span>
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  Downloads as one archive containing the PostgreSQL dump and a restorable metrics export.
+                </span>
+              </span>
+            </label>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBackupOptions(false)}
+                disabled={running}
+                className="rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowBackupOptions(false);
+                  void runBackup(includeMetrics);
+                }}
+                disabled={running}
+                className="rounded-lg bg-brandblue px-3.5 py-2 text-sm font-bold text-white hover:opacity-90 disabled:opacity-50"
+              >
+                {running ? "Running…" : "Run Backup"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {error && <div className="mb-4 p-3 rounded-lg bg-red-50 text-red-700 text-sm">{error}</div>}
 
@@ -616,6 +678,11 @@ export default function Backups() {
                 <tr key={b.id} className="border-t border-slate-100 dark:border-slate-700/50">
                   <td className="py-2.5 px-4">
                     <div className="font-mono text-xs text-navy dark:text-white">{b.file_name || "—"}</div>
+                    {b.includes_metrics && (
+                      <div className="mt-1 inline-flex rounded bg-cyan-50 px-1.5 py-0.5 text-[10px] font-bold text-cyan-700 dark:bg-cyan-950/40 dark:text-cyan-300">
+                        PostgreSQL + VictoriaMetrics
+                      </div>
+                    )}
                     {b.status === "failed" && b.error_message && (
                       <div className="text-[11px] text-red-500 mt-0.5 max-w-md truncate" title={b.error_message}>{b.error_message}</div>
                     )}

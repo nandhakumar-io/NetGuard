@@ -413,6 +413,23 @@ class Settings(BaseSettings):
     RAG_MAX_SOURCES: int = 12
     RAG_MAX_CONTEXT_CHARS: int = 12000
 
+    # --- NetGuard AI Gateway (Auth, Routing, Rate Limiting, Bounded Queue) ---
+    AI_GATEWAY_ENABLED: bool = True
+    AI_GATEWAY_RATE_LIMIT_PER_MIN: int = 30
+    AI_GATEWAY_MAX_CONCURRENCY: int = 4
+    AI_GATEWAY_MAX_QUEUE_SIZE: int = 16
+    AI_GATEWAY_QUEUE_TIMEOUT_SECONDS: float = 30.0
+
+    # --- AI Orchestrator (LangGraph + Qwen3.5-9B via llama.cpp / CUDA / OpenAI-compatible API) ---
+    AI_ORCHESTRATOR_ENGINE: str = "langgraph"
+    AI_ORCHESTRATOR_DEFAULT_MODEL: str = "Qwen3.5-9B"
+    AI_ORCHESTRATOR_MAX_TOOL_CALLS: int = 6
+    AI_ORCHESTRATOR_TOOL_TIMEOUT_SECONDS: float = 15.0
+    LLAMA_CPP_BASE_URL: str = "http://llama-cpp:8080/v1"
+    LLAMA_CPP_MODEL: str = "Qwen3.5-9B"
+    LLAMA_CPP_TIMEOUT_SECONDS: float = 90.0
+    LLAMA_CPP_NUM_CTX: int = 8192
+
     # Multi-stage approval chain (Peer Review -> Manager Sign-off -> Admin
     # Approval) for Critical Risk / high blast-radius changes.
     APPROVAL_CHAIN_ENABLED: bool = True

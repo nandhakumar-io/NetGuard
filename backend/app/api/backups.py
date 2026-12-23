@@ -66,6 +66,10 @@ class DeviceConfigBackupRequest(BaseModel):
     destination_ids: list[uuid.UUID] | None = None
 
 
+class DatabaseBackupRequest(BaseModel):
+    include_metrics: bool = False
+
+
 def _serialize(job: BackupJob) -> dict:
     offsite_results = None
     if job.offsite_results:
@@ -79,6 +83,7 @@ def _serialize(job: BackupJob) -> dict:
         "file_name": job.file_path.rsplit("/", 1)[-1] if job.file_path else None,
         "size_bytes": job.size_bytes,
         "error_message": job.error_message,
+        "includes_metrics": bool(job.includes_metrics),
         "triggered_by": job.triggered_by,
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
@@ -109,6 +114,7 @@ class _BackupScheduleUpdate(BaseModel):
     hour_utc: int | None = Field(default=None, ge=0, le=23)
     interval_hours: int | None = Field(default=None, ge=1, le=720)
     include_database: bool | None = None
+    include_metrics: bool | None = None
     retention_days: int | None = Field(default=None, ge=1, le=365)
 
 
@@ -147,6 +153,7 @@ def run_backup_schedule_now(
             db,
             triggered_by_email=current_user.email,
             retention_days=schedule["retention_days"],
+            include_metrics=schedule["include_metrics"],
         )
         result["database_backup_status"] = job.status
     return result
@@ -171,13 +178,21 @@ def list_backups(db: Session = Depends(get_db), _: User = Depends(_msp_admin_onl
 
 
 @router.post("/database", status_code=201)
-def trigger_database_backup(db: Session = Depends(get_db), current_user: User = Depends(_msp_admin_only)):
+def trigger_database_backup(
+    payload: DatabaseBackupRequest | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_msp_admin_only),
+):
     """Runs a pg_dump of the NetGuard database right now and returns the
     resulting row -- status is "completed" or "failed" on the same
     response (see backup_service.run_database_backup's docstring for why
     a dump failure doesn't raise an HTTP error here)."""
     try:
-        job = backup_service.run_database_backup(db, triggered_by_email=current_user.email)
+        job = backup_service.run_database_backup(
+            db,
+            triggered_by_email=current_user.email,
+            include_metrics=bool(payload and payload.include_metrics),
+        )
     except backup_service.BackupError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
     return _serialize(job)

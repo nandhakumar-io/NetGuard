@@ -54,6 +54,7 @@ def _defaults() -> dict[str, Any]:
             "hour_utc": 3,
             "interval_hours": 24,
             "include_database": False,
+            "include_metrics": False,
             "retention_days": 30,
             "last_run_at": None,
             "_next_run_at": None,
@@ -177,7 +178,7 @@ def update_schedule(section: str, updates: dict[str, Any]) -> dict[str, Any]:
             # Never allow callers to forge last_run_at or inject unknown keys
             if v is None or k.startswith("_") or k == "last_run_at" or k not in cur:
                 continue
-            if k in ("enabled", "include_database"):
+            if k in ("enabled", "include_database", "include_metrics"):
                 if not isinstance(v, bool):
                     raise ValueError(f"{k} must be a boolean")
                 cadence_changed = cadence_changed or (k == "enabled" and cur[k] != v)
