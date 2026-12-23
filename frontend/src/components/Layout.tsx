@@ -137,10 +137,6 @@ const groups: NavGroup[] = [
         icon: <svg {...iconProps}><rect x="3" y="4" width="18" height="6" rx="1" /><rect x="3" y="14" width="18" height="6" rx="1" /><path d="M7 10v4M11 10v4M15 10v4" /></svg>,
       },
       {
-        to: "/switchport-mapping", label: "Switchport Mapping",
-        icon: <svg {...iconProps}><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10v4M10 10v4M14 10v4M18 10v4" /></svg>,
-      },
-      {
         to: "/config-search", label: "Config Search",
         icon: <svg {...iconProps}><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>,
       },

@@ -33,7 +33,6 @@ const SyslogViewer = lazy(() => import("./pages/SyslogViewer"));
 const TrafficAnalysis = lazy(() => import("./pages/TrafficAnalysis"));
 const PathTracePage = lazy(() => import("./pages/PathTrace"));
 const MaintenanceWindowsPage = lazy(() => import("./pages/MaintenanceWindows"));
-const SwitchportMappingPage = lazy(() => import("./pages/SwitchportMapping"));
 const FirmwareUpgradesPage = lazy(() => import("./pages/FirmwareUpgrades"));
 const Incidents = lazy(() => import("./pages/Incidents"));
 const JitAccess = lazy(() => import("./pages/JitAccess"));
@@ -81,7 +80,6 @@ export default function App() {
           <Route path="/devices/:deviceId" element={withSuspense(<DeviceDetail />)} />
           <Route path="/groups" element={withSuspense(<Groups />)} />
           <Route path="/ipam" element={withSuspense(<IPAMPage />)} />
-          <Route path="/switchport-mapping" element={withSuspense(<SwitchportMappingPage />)} />
           <Route path="/config-search" element={withSuspense(<ConfigSearchPage />)} />
           <Route path="/templates" element={withSuspense(<TemplatesPage />)} />
           <Route path="/topology" element={withSuspense(<Topology />)} />
