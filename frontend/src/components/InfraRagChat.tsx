@@ -59,14 +59,17 @@ interface ChatMessage {
   createdAt?: number;
 }
 
-interface ChatThread {
+interface ChatThreadMeta {
   id: string;
   title: string;
-  updatedAt: number;
-  messages: ChatMessage[];
+  created_at?: number;
+  updated_at: number;
+  message_count: number;
+  preview?: string;
 }
 
-const STORAGE_KEY = "netguard.ai.threads.v1";
+const LEGACY_STORAGE_KEY = "netguard.ai.threads.v1";
+const ACTIVE_THREAD_KEY = "netguard.ai.active_thread.v1";
 const POS_KEY = "netguard.ai.window.v1";
 
 const STARTER_PROMPTS = [
@@ -76,27 +79,22 @@ const STARTER_PROMPTS = [
   "Find topology chokepoints and single points of failure",
 ];
 
-function createEmptyThread(): ChatThread {
+function createEmptyThreadMeta(): ChatThreadMeta {
+  const now = Date.now();
   return {
-    id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: `t-${now}-${Math.random().toString(36).slice(2, 8)}`,
     title: "New chat",
-    updatedAt: Date.now(),
-    messages: [],
+    created_at: now,
+    updated_at: now,
+    message_count: 0,
+    preview: "",
   };
 }
 
-function loadThreads(): ChatThread[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [createEmptyThread()];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return parsed;
-    }
-  } catch {
-    // ignore corrupted storage
-  }
-  return [createEmptyThread()];
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -119,9 +117,22 @@ export default function InfraRagChat({
 }) {
   const navigate = useNavigate();
 
-  // --- Threads & history (persisted in localStorage) ---
-  const [threads, setThreads] = useState<ChatThread[]>(() => loadThreads());
-  const [activeThreadId, setActiveThreadId] = useState<string>(() => loadThreads()[0].id);
+  // --- Disk-backed threads (only lightweight metadata in RAM; messages lazy-loaded from disk) ---
+  const [threads, setThreads] = useState<ChatThreadMeta[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(ACTIVE_THREAD_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingThreads, setLoadingThreads] = useState(false);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [bytesOnDisk, setBytesOnDisk] = useState<number>(0);
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const migratedRef = useRef(false);
   const [showSidebar, setShowSidebar] = useState(true);
   const [historyFilter, setHistoryFilter] = useState("");
 
@@ -186,30 +197,25 @@ export default function InfraRagChat({
   const [outageMsg, setOutageMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const activeThread = useMemo(
-    () => threads.find((t) => t.id === activeThreadId) ?? threads[0],
+    () => threads.find((t) => t.id === activeThreadId) ?? threads[0] ?? null,
     [threads, activeThreadId]
   );
-  const messages = activeThread?.messages ?? [];
 
-  const filteredThreads = useMemo(() => {
-    const q = historyFilter.trim().toLowerCase();
-    const sorted = [...threads].sort((a, b) => b.updatedAt - a.updatedAt);
-    if (!q) return sorted;
-    return sorted.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.messages.some((m) => m.content.toLowerCase().includes(q))
-    );
-  }, [threads, historyFilter]);
+  // Server-side search handles message bodies on disk without loading them into browser RAM
+  const filteredThreads = useMemo(
+    () => [...threads].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0)),
+    [threads]
+  );
 
-  // Persist threads
+  // Remember only the active thread ID in localStorage (tiny string, zero message RAM)
   useEffect(() => {
+    if (!activeThreadId) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(threads.slice(0, 40)));
+      localStorage.setItem(ACTIVE_THREAD_KEY, activeThreadId);
     } catch {
-      // ignore quota errors
+      // ignore
     }
-  }, [threads]);
+  }, [activeThreadId]);
 
   // Persist window position
   useEffect(() => {
@@ -253,6 +259,42 @@ export default function InfraRagChat({
     };
   }, []);
 
+  const fetchThreads = async (search?: string) => {
+    setLoadingThreads(true);
+    try {
+      const q = (search ?? historyFilter).trim();
+      const res = await api.get<{
+        threads: ChatThreadMeta[];
+        total: number;
+        bytes_on_disk: number;
+      }>("/ai/threads", { params: q ? { q } : undefined });
+      const list = res.data.threads || [];
+      setBytesOnDisk(res.data.bytes_on_disk || 0);
+      setThreads(list);
+      return list;
+    } catch {
+      return [] as ChatThreadMeta[];
+    } finally {
+      setLoadingThreads(false);
+    }
+  };
+
+  const loadThreadMessages = async (threadId: string) => {
+    if (!threadId) {
+      setMessages([]);
+      return;
+    }
+    setLoadingMessages(true);
+    try {
+      const res = await api.get<{ messages?: ChatMessage[] }>(`/ai/threads/${threadId}`);
+      setMessages(Array.isArray(res.data.messages) ? res.data.messages : []);
+    } catch {
+      setMessages([]);
+    } finally {
+      setLoadingMessages(false);
+    }
+  };
+
   const loadStatusAndConfig = () => {
     api
       .get<RagStatus>("/ai/status")
@@ -278,7 +320,55 @@ export default function InfraRagChat({
     if (!open) return;
     setMinimized(false);
     loadStatusAndConfig();
+    (async () => {
+      // One-time migration of legacy localStorage chats to disk
+      if (!migratedRef.current) {
+        migratedRef.current = true;
+        try {
+          const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed.some((t: any) => t?.messages?.length)) {
+              await api.post("/ai/threads/import", { threads: parsed });
+            }
+            localStorage.removeItem(LEGACY_STORAGE_KEY);
+          }
+        } catch {
+          // ignore migration errors
+        }
+      }
+      const list = await fetchThreads("");
+      if (list.length === 0) {
+        const fresh = createEmptyThreadMeta();
+        try {
+          const created = await api.post<ChatThreadMeta>("/ai/threads", {
+            title: fresh.title,
+            thread_id: fresh.id,
+          });
+          setThreads([created.data]);
+          setActiveThreadId(created.data.id);
+          setMessages([]);
+        } catch {
+          setThreads([fresh]);
+          setActiveThreadId(fresh.id);
+          setMessages([]);
+        }
+      } else {
+        const pick = list.find((t) => t.id === activeThreadId)?.id || list[0].id;
+        setActiveThreadId(pick);
+        await loadThreadMessages(pick);
+      }
+    })();
   }, [open]);
+
+  // Debounced server-side search across disk-stored JSONL files
+  useEffect(() => {
+    if (!open) return;
+    const timer = setTimeout(() => {
+      fetchThreads(historyFilter);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [historyFilter, open]);
 
   useEffect(() => {
     if (!open || minimized) return;
@@ -307,38 +397,79 @@ export default function InfraRagChat({
     );
   }
 
-  const updateThread = (threadId: string, updater: (t: ChatThread) => ChatThread) => {
-    setThreads((prev) => prev.map((t) => (t.id === threadId ? updater(t) : t)));
+  const handleSelectThread = async (threadId: string) => {
+    if (threadId === activeThreadId) return;
+    setActiveThreadId(threadId);
+    setError(null);
+    setExpandedMsgIds({});
+    await loadThreadMessages(threadId);
   };
 
-  const handleNewChat = () => {
-    const fresh = createEmptyThread();
-    setThreads((prev) => [fresh, ...prev]);
-    setActiveThreadId(fresh.id);
+  const handleNewChat = async () => {
+    const fresh = createEmptyThreadMeta();
     setError(null);
     setInput("");
+    setMessages([]);
+    try {
+      const res = await api.post<ChatThreadMeta>("/ai/threads", {
+        title: fresh.title,
+        thread_id: fresh.id,
+      });
+      setThreads((prev) => [res.data, ...prev]);
+      setActiveThreadId(res.data.id);
+    } catch {
+      setThreads((prev) => [fresh, ...prev]);
+      setActiveThreadId(fresh.id);
+    }
   };
 
-  const handleDeleteThread = (threadId: string) => {
-    setThreads((prev) => {
-      const remaining = prev.filter((t) => t.id !== threadId);
-      if (remaining.length === 0) {
-        const fresh = createEmptyThread();
-        setActiveThreadId(fresh.id);
-        return [fresh];
-      }
-      if (activeThreadId === threadId) {
-        setActiveThreadId(remaining[0].id);
-      }
-      return remaining;
-    });
+  const handleRenameThread = async (threadId: string) => {
+    const nextTitle = editingTitle.trim();
+    setEditingThreadId(null);
+    if (!nextTitle) return;
+    try {
+      const res = await api.patch<ChatThreadMeta>(`/ai/threads/${threadId}`, {
+        title: nextTitle,
+      });
+      setThreads((prev) => prev.map((t) => (t.id === threadId ? res.data : t)));
+    } catch {
+      setError("Failed to rename chat.");
+    }
   };
 
-  const handleClearAllThreads = () => {
-    const fresh = createEmptyThread();
-    setThreads([fresh]);
-    setActiveThreadId(fresh.id);
+  const handleDeleteThread = async (threadId: string) => {
+    try {
+      await api.delete(`/ai/threads/${threadId}`);
+    } catch {
+      // ignore if already gone
+    }
+    const remaining = threads.filter((t) => t.id !== threadId);
+    if (remaining.length === 0) {
+      await handleNewChat();
+      fetchThreads();
+      return;
+    }
+    setThreads(remaining);
+    if (activeThreadId === threadId) {
+      const nextId = remaining[0].id;
+      setActiveThreadId(nextId);
+      await loadThreadMessages(nextId);
+    }
+    fetchThreads();
+  };
+
+  const handleClearAllThreads = async () => {
+    try {
+      await api.delete("/ai/threads");
+    } catch {
+      setError("Failed to clear chat history.");
+      return;
+    }
+    setThreads([]);
+    setMessages([]);
+    setBytesOnDisk(0);
     setError(null);
+    await handleNewChat();
   };
 
   const handleTestLlm = async () => {
@@ -401,11 +532,18 @@ export default function InfraRagChat({
 
   const sendQuestion = async (rawQuestion?: string, historyOverride?: ChatMessage[]) => {
     const q = (rawQuestion ?? input).trim();
-    if (!q || busy || !activeThread) return;
+    if (!q || busy) return;
     setError(null);
 
-    const threadId = activeThread.id;
-    const baseHistory = historyOverride ?? activeThread.messages;
+    let threadId = activeThread?.id;
+    if (!threadId) {
+      const fresh = createEmptyThreadMeta();
+      threadId = fresh.id;
+      setActiveThreadId(threadId);
+      setThreads([fresh]);
+    }
+
+    const baseHistory = historyOverride ?? messages;
     const userMsg: ChatMessage = {
       id: `${Date.now()}-u`,
       role: "user",
@@ -413,19 +551,14 @@ export default function InfraRagChat({
       createdAt: Date.now(),
     };
 
-    const nextMessages = [...baseHistory, userMsg];
-    updateThread(threadId, (t) => ({
-      ...t,
-      title: t.messages.length === 0 || t.title === "New chat" ? q.slice(0, 48) : t.title,
-      updatedAt: Date.now(),
-      messages: nextMessages,
-    }));
+    setMessages([...baseHistory, userMsg]);
     if (!rawQuestion) setInput("");
     setBusy(true);
 
     try {
       const res = await api.post("/ai/chat", {
         question: q,
+        thread_id: threadId,
         history: baseHistory.slice(-8).map((m) => ({ role: m.role, content: m.content })),
       });
       const assistantMsg: ChatMessage = {
@@ -439,11 +572,15 @@ export default function InfraRagChat({
         orchestrator: res.data.orchestrator,
         createdAt: Date.now(),
       };
-      updateThread(threadId, (t) => ({
-        ...t,
-        updatedAt: Date.now(),
-        messages: [...t.messages, assistantMsg],
-      }));
+      setMessages((prev) => [...prev, assistantMsg]);
+      if (res.data.thread) {
+        const meta: ChatThreadMeta = res.data.thread;
+        setThreads((prev) => {
+          const exists = prev.some((t) => t.id === meta.id);
+          return exists ? prev.map((t) => (t.id === meta.id ? meta : t)) : [meta, ...prev];
+        });
+      }
+      fetchThreads();
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to reach NetGuard AI Gateway.");
     } finally {
@@ -756,8 +893,15 @@ export default function InfraRagChat({
             </div>
 
             <div className="flex-1 overflow-y-auto p-1.5 flex flex-col gap-0.5">
+              {loadingThreads && threads.length === 0 && (
+                <div className="px-2.5 py-3 text-[11px] text-slate-400">Loading chats from disk…</div>
+              )}
+              {!loadingThreads && filteredThreads.length === 0 && (
+                <div className="px-2.5 py-3 text-[11px] text-slate-400">No matching chats.</div>
+              )}
               {filteredThreads.map((t) => {
                 const isActive = t.id === activeThread?.id;
+                const isEditing = editingThreadId === t.id;
                 return (
                   <div
                     key={t.id}
@@ -767,35 +911,82 @@ export default function InfraRagChat({
                         : "hover:bg-slate-200/50 dark:hover:bg-noc-panel/80 text-slate-600 dark:text-slate-300"
                     }`}
                     onClick={() => {
-                      setActiveThreadId(t.id);
-                      setError(null);
+                      if (!isEditing) handleSelectThread(t.id);
                     }}
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-medium truncate">{t.title}</div>
+                      {isEditing ? (
+                        <input
+                          autoFocus
+                          value={editingTitle}
+                          onChange={(e) => setEditingTitle(e.target.value)}
+                          onClick={(e) => e.stopPropagation()}
+                          onBlur={() => handleRenameThread(t.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleRenameThread(t.id);
+                            if (e.key === "Escape") setEditingThreadId(null);
+                          }}
+                          className="w-full text-xs rounded border border-brandblue bg-white dark:bg-noc-panel px-1.5 py-0.5 outline-none"
+                        />
+                      ) : (
+                        <div
+                          className="text-xs font-medium truncate"
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setEditingThreadId(t.id);
+                            setEditingTitle(t.title);
+                          }}
+                          title="Double-click to rename"
+                        >
+                          {t.title}
+                        </div>
+                      )}
                       <div className="text-[10px] text-slate-400">
-                        {formatRelativeTime(t.updatedAt)} · {t.messages.length} msg
+                        {formatRelativeTime(t.updated_at)} · {t.message_count} msg
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteThread(t.id);
-                      }}
-                      className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-500 text-xs px-1"
-                      title="Delete chat"
-                      aria-label="Delete chat"
-                    >
-                      ✕
-                    </button>
+                    {!isEditing && (
+                      <div className="flex items-center opacity-0 group-hover:opacity-100 transition-opacity">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingThreadId(t.id);
+                            setEditingTitle(t.title);
+                          }}
+                          className="text-slate-400 hover:text-brandblue text-[11px] px-1"
+                          title="Rename chat"
+                          aria-label="Rename chat"
+                        >
+                          ✎
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteThread(t.id);
+                          }}
+                          className="text-slate-400 hover:text-red-500 text-xs px-1"
+                          title="Delete chat"
+                          aria-label="Delete chat"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
 
-            {threads.length > 1 && (
-              <div className="p-2 border-t border-slate-200/70 dark:border-noc-border/70">
+            <div className="p-2 border-t border-slate-200/70 dark:border-noc-border/70 flex flex-col gap-1">
+              <div className="px-1 flex items-center justify-between text-[10px] text-slate-400">
+                <span title="Chats are stored on server disk and loaded on demand to save RAM">
+                  Disk · {formatBytes(bytesOnDisk)}
+                </span>
+                <span>{threads.length} chat{threads.length === 1 ? "" : "s"}</span>
+              </div>
+              {threads.length > 1 && (
                 <button
                   type="button"
                   onClick={handleClearAllThreads}
@@ -803,14 +994,17 @@ export default function InfraRagChat({
                 >
                   Clear all history
                 </button>
-              </div>
-            )}
+              )}
+            </div>
           </aside>
         )}
 
         {/* Main chat column */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 flex flex-col gap-5">
+            {loadingMessages && (
+              <div className="text-xs text-slate-400 text-center py-4">Loading conversation from disk…</div>
+            )}
             {messages.length === 0 && (
               <div className="my-auto flex flex-col items-center gap-4 py-6 text-center">
                 <div className="w-11 h-11 rounded-2xl bg-brandblue/10 text-brandblue flex items-center justify-center text-xl">

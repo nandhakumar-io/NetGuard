@@ -298,7 +298,7 @@ def fingerprint_subnet(db: Session, subnet: Subnet) -> dict:
 
     try:
         result = subprocess.run(
-            [nmap_path, "-O", "--osscan-guess", "-n", "-T4", "-oX", "-", str(net)],
+            [nmap_path, "--privileged", "-O", "--osscan-guess", "-n", "-T4", "-oX", "-", str(net)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=_SCAN_TIMEOUT_SECONDS,

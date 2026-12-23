@@ -32,6 +32,7 @@ class ChatTurn(BaseModel):
 class AIChatRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=2000)
     history: list[ChatTurn] = Field(default_factory=list, max_length=10)
+    thread_id: str | None = Field(default=None, max_length=80)
     device_id: uuid.UUID | None = None
     max_sources: int | None = Field(default=None, ge=1, le=25)
 
@@ -49,6 +50,23 @@ class LocalLLMTestRequest(BaseModel):
     base_url: str = Field(..., min_length=4, max_length=500)
 
 
+class ThreadCreateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=100)
+    thread_id: str | None = Field(default=None, max_length=80)
+
+
+class ThreadRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=100)
+
+
+class ThreadImportRequest(BaseModel):
+    threads: list[dict] = Field(default_factory=list, max_length=200)
+
+
+def _user_key(current_user: User) -> str:
+    return str(getattr(current_user, "id", None) or getattr(current_user, "username", "anonymous"))
+
+
 @router.get("/status")
 def get_ai_status(_: User = Depends(get_current_user)):
     return ai_gateway.get_gateway_status()
@@ -62,6 +80,105 @@ def get_ai_gateway_metrics(_: User = Depends(get_current_user)):
 @router.get("/tools")
 def get_ai_tools(_: User = Depends(get_current_user)):
     return ai_gateway.get_tool_catalog()
+
+
+@router.get("/threads")
+def list_chat_threads(
+    q: str | None = None,
+    limit: int = 100,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import ai_chat_history_service
+
+    return ai_chat_history_service.list_threads(_user_key(current_user), q=q, limit=limit)
+
+
+@router.post("/threads")
+def create_chat_thread(
+    payload: ThreadCreateRequest,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import ai_chat_history_service
+
+    try:
+        return ai_chat_history_service.create_thread(
+            _user_key(current_user),
+            title=payload.title,
+            thread_id=payload.thread_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/threads/{thread_id}")
+def get_chat_thread(
+    thread_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import ai_chat_history_service
+
+    try:
+        thread = ai_chat_history_service.get_thread(_user_key(current_user), thread_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if thread is None:
+        raise HTTPException(status_code=404, detail="Chat thread not found.")
+    return thread
+
+
+@router.patch("/threads/{thread_id}")
+def rename_chat_thread(
+    thread_id: str,
+    payload: ThreadRenameRequest,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import ai_chat_history_service
+
+    try:
+        updated = ai_chat_history_service.rename_thread(
+            _user_key(current_user),
+            thread_id,
+            payload.title,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Chat thread not found.")
+    return updated
+
+
+@router.delete("/threads/{thread_id}")
+def delete_chat_thread(
+    thread_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import ai_chat_history_service
+
+    try:
+        deleted = ai_chat_history_service.delete_thread(_user_key(current_user), thread_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Chat thread not found.")
+    return {"deleted": True, "id": thread_id}
+
+
+@router.delete("/threads")
+def clear_chat_threads(current_user: User = Depends(get_current_user)):
+    from app.services import ai_chat_history_service
+
+    removed = ai_chat_history_service.clear_all_threads(_user_key(current_user))
+    return {"cleared": True, "removed": removed}
+
+
+@router.post("/threads/import")
+def import_chat_threads(
+    payload: ThreadImportRequest,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services import ai_chat_history_service
+
+    return ai_chat_history_service.import_threads(_user_key(current_user), payload.threads)
 
 
 @router.get("/llm-config")
@@ -108,13 +225,28 @@ def ai_chat(
     if not settings.AI_GATEWAY_ENABLED:
         raise HTTPException(status_code=404, detail="NetGuard AI Gateway is disabled.")
 
-    user_key = str(getattr(current_user, "id", None) or getattr(current_user, "username", "anonymous"))
+    user_key = _user_key(current_user)
+    question = payload.question.strip()
+    history_payload = [t.model_dump() for t in payload.history]
+    if payload.thread_id and not history_payload:
+        from app.services import ai_chat_history_service
+
+        try:
+            existing = ai_chat_history_service.get_thread(user_key, payload.thread_id)
+            if existing and existing.get("messages"):
+                history_payload = [
+                    {"role": m["role"], "content": str(m["content"])[:2000]}
+                    for m in existing["messages"][-8:]
+                ]
+        except ValueError:
+            pass
+
     try:
-        return ai_gateway.route_chat_request(
+        result = ai_gateway.route_chat_request(
             db,
             user_key=user_key,
-            question=payload.question.strip(),
-            history=[t.model_dump() for t in payload.history],
+            question=question,
+            history=history_payload,
             tenant_id=tenant_id,
             device_id=payload.device_id,
             max_sources=payload.max_sources,
@@ -131,6 +263,36 @@ def ai_chat(
         raise HTTPException(status_code=503, detail=str(exc))
     except ai_gateway.QueueTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc))
+
+    if payload.thread_id:
+        import time as _time
+        from app.services import ai_chat_history_service
+
+        try:
+            now_ms = int(_time.time() * 1000)
+            thread_meta = ai_chat_history_service.append_messages(
+                user_key,
+                payload.thread_id,
+                [
+                    {"id": f"{now_ms}-u", "role": "user", "content": question, "createdAt": now_ms},
+                    {
+                        "id": f"{now_ms + 1}-a",
+                        "role": "assistant",
+                        "content": result.get("answer", ""),
+                        "sources": result.get("sources") or [],
+                        "llmUsed": bool(result.get("llm_used")),
+                        "provider": result.get("provider"),
+                        "model": result.get("model"),
+                        "orchestrator": result.get("orchestrator"),
+                        "createdAt": now_ms + 1,
+                    },
+                ],
+            )
+            result["thread"] = thread_meta
+        except ValueError:
+            pass
+
+    return result
 
 
 class OutageSummaryConfigRequest(BaseModel):
