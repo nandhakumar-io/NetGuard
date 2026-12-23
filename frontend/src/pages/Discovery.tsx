@@ -109,6 +109,8 @@ export default function Discovery() {
   const [importPollInterval, setImportPollInterval] = useState("300");
   const [suggestion, setSuggestion] = useState<CredentialSuggestion | null>(null);
   const [suggestionLoading, setSuggestionLoading] = useState(false);
+  const [selectedHostIds, setSelectedHostIds] = useState<Set<string>>(new Set());
+  const [bulkImporting, setBulkImporting] = useState(false);
 
   const [rescanTargetId, setRescanTargetId] = useState<string | null>(null);
   const [rescanCommunity, setRescanCommunity] = useState("");
@@ -136,6 +138,7 @@ export default function Discovery() {
     try {
       const res = await api.get<DiscoveredHost[]>(`/discovery/scans/${scanId}/hosts`);
       setHosts(res.data);
+      setSelectedHostIds(new Set());
     } catch (err: any) {
       setError(err?.response?.data?.detail || "Failed to load discovered hosts");
     } finally {
@@ -375,6 +378,65 @@ export default function Discovery() {
     }
   };
 
+  const importableHosts = hosts.filter((h) => !h.matched_device_id && !h.imported && !h.ignored);
+  const allImportableSelected =
+    importableHosts.length > 0 && importableHosts.every((h) => selectedHostIds.has(h.id));
+
+  const toggleHostSelection = (hostId: string) => {
+    setSelectedHostIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(hostId)) next.delete(hostId);
+      else next.add(hostId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllImportable = () => {
+    if (allImportableSelected) {
+      setSelectedHostIds(new Set());
+    } else {
+      setSelectedHostIds(new Set(importableHosts.map((h) => h.id)));
+    }
+  };
+
+  const bulkImportSelected = async () => {
+    const targets = importableHosts.filter((h) => selectedHostIds.has(h.id));
+    if (targets.length === 0 || bulkImporting) return;
+    setBulkImporting(true);
+    let ok = 0;
+    const failed: string[] = [];
+    for (const host of targets) {
+      const fallbackName =
+        host.hostname?.replace(/\.$/, "") ||
+        host.snmp_sys_name ||
+        `dev-${host.ip_address.replace(/\./g, "-")}`;
+      const descr = (host.snmp_sys_descr || "").toLowerCase();
+      const guessedType = descr.includes("switch")
+        ? "switch"
+        : descr.includes("router")
+        ? "router"
+        : descr.includes("firewall")
+        ? "firewall"
+        : undefined;
+      try {
+        await api.post(`/discovery/hosts/${host.id}/import`, {
+          hostname: fallbackName,
+          vendor: host.vendor_guess?.toLowerCase(),
+          device_type: guessedType,
+        });
+        ok += 1;
+      } catch (err: any) {
+        failed.push(`${host.ip_address}: ${err?.response?.data?.detail || "failed"}`);
+      }
+    }
+    setBulkImporting(false);
+    setSelectedHostIds(new Set());
+    if (selectedScan) await loadHosts(selectedScan.id);
+    if (failed.length > 0) {
+      alert(`Imported ${ok} device(s), ${failed.length} failed:\n${failed.slice(0, 6).join("\n")}`);
+    }
+  };
+
   if (!canView) {
     return (
       <div className="p-6">
@@ -594,22 +656,79 @@ export default function Discovery() {
                 : "No responsive hosts found in this range."}
             </div>
           ) : (
-            <table className="w-full text-sm">
-              <thead className="text-xs text-slate-500 border-b border-slate-100">
-                <tr>
-                  <th className="text-left px-4 py-2 font-medium">IP</th>
-                  <th className="text-left px-4 py-2 font-medium">Hostname</th>
-                  <th className="text-left px-4 py-2 font-medium">Identification</th>
-                  <th className="text-left px-4 py-2 font-medium">Open port</th>
-                  <th className="text-left px-4 py-2 font-medium">RTT</th>
-                  <th className="text-left px-4 py-2 font-medium">Inventory</th>
-                  <th className="px-4 py-2" />
-                </tr>
-              </thead>
-              <tbody>
-                {hosts.map((host) => (
-                  <tr key={host.id} className="border-b border-slate-50">
-                    <td className="px-4 py-2 font-mono">{host.ip_address}</td>
+            <>
+              {importableHosts.length > 0 && (
+                <div className="px-4 py-2.5 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-3 text-xs text-slate-600">
+                    <span className="font-medium">
+                      {selectedHostIds.size > 0
+                        ? `${selectedHostIds.size} of ${importableHosts.length} new host(s) selected`
+                        : `${importableHosts.length} new host(s) available to import`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={toggleSelectAllImportable}
+                      className="text-brandblue hover:underline font-medium"
+                    >
+                      {allImportableSelected ? "Clear selection" : "Select all"}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={selectedHostIds.size === 0 || bulkImporting}
+                    onClick={bulkImportSelected}
+                    className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-40 transition-colors"
+                  >
+                    {bulkImporting
+                      ? "Importing…"
+                      : `Import Selected (${selectedHostIds.size})`}
+                  </button>
+                </div>
+              )}
+              <table className="w-full text-sm">
+                <thead className="text-xs text-slate-500 border-b border-slate-100">
+                  <tr>
+                    <th className="w-10 px-4 py-2 text-left">
+                      {importableHosts.length > 0 && (
+                        <input
+                          type="checkbox"
+                          checked={allImportableSelected}
+                          onChange={toggleSelectAllImportable}
+                          aria-label="Select all importable discovered hosts"
+                          className="rounded border-slate-300"
+                        />
+                      )}
+                    </th>
+                    <th className="text-left px-4 py-2 font-medium">IP</th>
+                    <th className="text-left px-4 py-2 font-medium">Hostname</th>
+                    <th className="text-left px-4 py-2 font-medium">Identification</th>
+                    <th className="text-left px-4 py-2 font-medium">Open port</th>
+                    <th className="text-left px-4 py-2 font-medium">RTT</th>
+                    <th className="text-left px-4 py-2 font-medium">Inventory</th>
+                    <th className="px-4 py-2" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {hosts.map((host) => {
+                    const isImportable = !host.matched_device_id && !host.imported && !host.ignored;
+                    const isChecked = selectedHostIds.has(host.id);
+                    return (
+                    <tr
+                      key={host.id}
+                      className={`border-b border-slate-50 ${isChecked ? "bg-sky-50/50" : ""}`}
+                    >
+                      <td className="px-4 py-2">
+                        {isImportable && (
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleHostSelection(host.id)}
+                            aria-label={`Select ${host.ip_address}`}
+                            className="rounded border-slate-300"
+                          />
+                        )}
+                      </td>
+                      <td className="px-4 py-2 font-mono">{host.ip_address}</td>
                     <td className="px-4 py-2">{host.hostname || "—"}</td>
                     <td className="px-4 py-2">
                       {host.snmp_sys_name || host.vendor_guess ? (
@@ -692,9 +811,11 @@ export default function Discovery() {
                       )}
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                  );
+                })}
+                </tbody>
+              </table>
+            </>
           )}
         </div>
       )}

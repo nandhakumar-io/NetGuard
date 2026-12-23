@@ -42,6 +42,7 @@ export interface Device {
   snmp_priv_protocol?: "DES" | "3DES" | "AES128" | "AES192" | "AES256" | null;
   snmp_credentials_configured?: boolean;
   supports_netconf?: boolean;
+  last_snmp_poll_error?: string | null;
   netconf_port?: number | null;
   supports_restconf?: boolean;
   restconf_url?: string | null;
@@ -2206,9 +2207,13 @@ export interface ArchiveJob {
   kind: RetentionKind;
   status: "running" | "completed" | "failed";
   started_at: string;
+  completed_at?: string | null;
+  duration_seconds?: number | null;
+  triggered_by?: string | null;
   item_count: number | null;
   size_bytes: number | null;
   file_name: string | null;
+  storage_location?: string | null;
   downloadable: boolean;
   offsite_results: { name: string; status: string; error: string | null }[] | null;
   error_message: string | null;

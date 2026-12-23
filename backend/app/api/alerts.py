@@ -107,7 +107,25 @@ def list_alerts(
         q = q.filter(Alert.device_id == device_id)
     if ignored is not None:
         q = q.filter(Alert.ignored_by_rule_id.isnot(None) if ignored else Alert.ignored_by_rule_id.is_(None))
-    results = q.order_by(desc(Alert.created_at)).offset(offset).limit(limit).all()
+    from sqlalchemy import case
+
+    category_priority = case(
+        (Alert.category.in_(("Device Unreachable", "Device Down", "Power Failure")), 0),
+        (Alert.category.ilike("%Backup Failed%"), 1),
+        (Alert.category.ilike("%Drift%"), 2),
+        else_=3,
+    )
+    severity_priority = case(
+        (Alert.severity == AlertSeverity.CRITICAL, 0),
+        (Alert.severity == AlertSeverity.WARNING, 1),
+        else_=2,
+    )
+    results = (
+        q.order_by(category_priority, severity_priority, desc(Alert.created_at))
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
 
     # muted_until is computed (not trusted straight off the possibly-
     # stale muted_by_snooze_id FK -- see AlertRead.muted_until's

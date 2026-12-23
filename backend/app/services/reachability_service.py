@@ -138,6 +138,42 @@ def measure_packet_loss_pct(ip_address: str, timeout: float = 1.0, count: int = 
     return round(100.0 * lost / len(attempted), 1) if attempted else None
 
 
+def _probe_tcp(ip_address: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((ip_address, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _format_downtime(seconds: int) -> str:
+    if seconds >= 86400:
+        days, rem = divmod(seconds, 86400)
+        hours = rem // 3600
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if seconds >= 3600:
+        hours, rem = divmod(seconds, 3600)
+        mins = rem // 60
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    mins = max(1, seconds // 60)
+    return f"{mins}m"
+
+
+def _device_down_since(db: Session, device_id) -> datetime.datetime:
+    row = (
+        db.query(DeviceStatusHistory.changed_at)
+        .filter(DeviceStatusHistory.device_id == device_id, DeviceStatusHistory.status == DeviceStatus.OFFLINE)
+        .order_by(DeviceStatusHistory.changed_at.desc())
+        .first()
+    )
+    ts = row[0] if row else None
+    if ts is None:
+        return datetime.datetime.now(datetime.timezone.utc)
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=datetime.timezone.utc)
+    return ts
+
+
 def check_device(db: Session, device: Device) -> DeviceStatus:
     """Pings a device and updates+commits its Device.status, returning
     the new status. Reachable devices are further downgraded to DEGRADED
@@ -146,6 +182,7 @@ def check_device(db: Session, device: Device) -> DeviceStatus:
     "reachable but unhealthy" is a more useful status than a flat ONLINE
     for a device already flagged as struggling.
     """
+    was_offline_now = device.status == DeviceStatus.OFFLINE
     reachable = is_reachable(device.ip_address, timeout=settings.REACHABILITY_PING_TIMEOUT_SECONDS)
 
     # TCP/ICMP failing doesn't necessarily mean the device is actually down:
@@ -162,17 +199,25 @@ def check_device(db: Session, device: Device) -> DeviceStatus:
     # no last_snmp_poll_error), treat that as reachability evidence too.
     snmp_reachable = False
     if not reachable and device.supports_snmp:
+        effective_interval = max(
+            int(settings.SNMP_POLL_INTERVAL_SECONDS or 60),
+            int(device.snmp_poll_interval_seconds or 0),
+            180,
+        )
         freshness_cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
-            seconds=settings.SNMP_POLL_INTERVAL_SECONDS * 2
+            seconds=effective_interval * 3
         )
         latest = vm_client.latest_device_metrics(device.id)
-        snmp_reachable = bool(
-            latest is not None
-            and latest.get("polled_at") is not None
-            and latest["polled_at"] >= freshness_cutoff
-            and latest.get("uptime_seconds") is not None
-            and not device.last_snmp_poll_error
-        )
+        if latest is not None and latest.get("polled_at") is not None:
+            polled_at = latest["polled_at"]
+            if polled_at.tzinfo is None:
+                polled_at = polled_at.replace(tzinfo=datetime.timezone.utc)
+            has_live_sample = (
+                latest.get("uptime_seconds") is not None
+                or latest.get("cpu_utilization_pct") is not None
+                or latest.get("health_score") is not None
+            )
+            snmp_reachable = bool(polled_at >= freshness_cutoff and has_live_sample)
 
     new_status = status_for_reachability(device, reachable=reachable or snmp_reachable)
 
@@ -192,44 +237,64 @@ def check_device(db: Session, device: Device) -> DeviceStatus:
             status=new_status.value,
         )
 
-        # NOC-style alerting: a device dropping off the network entirely
-        # (unplugged switch, powered off, cable pulled) is the single most
-        # important event this sweep can detect -- raise it the moment
-        # status flips to OFFLINE, and clear it automatically the moment
-        # the device answers again, rather than requiring SNMP (which
-        # obviously can't reach an offline device either) to notice.
-        if new_status == DeviceStatus.OFFLINE:
-            alert, is_new = alert_service.raise_alert(
+    if new_status == DeviceStatus.OFFLINE:
+        netconf_port = int(getattr(device, "netconf_port", None) or 830)
+        ssh_ok = _probe_tcp(device.ip_address, 22, timeout=1.0)
+        netconf_ok = _probe_tcp(device.ip_address, netconf_port, timeout=1.0) if device.supports_netconf else None
+        down_since = _device_down_since(db, device.id)
+        down_seconds = max(0, int((datetime.datetime.now(datetime.timezone.utc) - down_since).total_seconds()))
+        down_label = _format_downtime(down_seconds)
+
+        if down_seconds >= 86400:
+            priority_tag = "P1 · Extended Outage"
+        elif down_seconds >= 3600:
+            priority_tag = "P2 · Prolonged Outage"
+        else:
+            priority_tag = "P3 · Down"
+
+        parts = [
+            f"Ping/TCP: {'OK' if reachable else 'FAIL'}",
+            f"SNMP: {'OK' if snmp_reachable else 'FAIL'}" if device.supports_snmp else "SNMP: n/a",
+        ]
+        if netconf_ok is not None:
+            parts.append(f"NETCONF({netconf_port}): {'OK' if netconf_ok else 'FAIL'}")
+        parts.append(f"SSH(22): {'OK' if ssh_ok else 'FAIL'}")
+
+        msg = (
+            f"{device.hostname} ({device.ip_address}) is unreachable — "
+            + " | ".join(parts)
+            + f" · Down for {down_label} ({priority_tag})"
+        )
+        alert_service.raise_alert(
+            db,
+            device_id=device.id,
+            severity="critical",
+            source=AlertSource.HEALTH_POLL,
+            category="Device Unreachable",
+            message=msg,
+        )
+    elif was_offline_now:
+        resolved_alert = alert_service.auto_resolve(
+            db,
+            device_id=device.id,
+            category="Device Unreachable",
+            note=f"{device.hostname} ({device.ip_address}) is responding again",
+        )
+        for category in ("Scheduled Configuration Backup Skipped", "Scheduled Drift Scan Skipped"):
+            alert_service.auto_resolve(
                 db,
                 device_id=device.id,
-                severity="critical",
-                source=AlertSource.HEALTH_POLL,
-                category="Device Unreachable",
-                message=f"{device.hostname} ({device.ip_address}) is not responding to ping/TCP probes",
+                category=category,
+                note=f"{device.hostname} is responding again.",
             )
-            # Notification fan-out now happens inside alert_service.raise_alert.
-        elif was_offline:
-            resolved_alert = alert_service.auto_resolve(
-                db,
-                device_id=device.id,
-                category="Device Unreachable",
-                note=f"{device.hostname} ({device.ip_address}) is responding again",
+        if resolved_alert is not None:
+            notification_service.notify(
+                event="Device Recovered",
+                message=f"{device.hostname} ({device.ip_address}) is back online",
+                severity="resolved",
+                device_hostname=device.hostname,
+                alert_id=resolved_alert.id,
+                tenant_id=device.tenant_id,
             )
-            for category in ("Scheduled Configuration Backup Skipped", "Scheduled Drift Scan Skipped"):
-                alert_service.auto_resolve(
-                    db,
-                    device_id=device.id,
-                    category=category,
-                    note=f"{device.hostname} is responding again.",
-                )
-            if resolved_alert is not None:
-                notification_service.notify(
-                    event="Device Recovered",
-                    message=f"{device.hostname} ({device.ip_address}) is back online",
-                    severity="resolved",
-                    device_hostname=device.hostname,
-                    alert_id=resolved_alert.id,
-                    tenant_id=device.tenant_id,
-                )
 
     return new_status

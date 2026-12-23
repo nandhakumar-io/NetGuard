@@ -139,6 +139,8 @@ export default function DeviceDetail() {
   const [cyclingPort, setCyclingPort] = useState<string | null>(null);
   const [portTab, setPortTab] = useState<"optical" | "normal">("optical");
   const [macSearch, setMacSearch] = useState("");
+  const [ifaceStatuses, setIfaceStatuses] = useState<Array<{ if_descr: string; status: string }>>([]);
+  const [ifaceMetrics, setIfaceMetrics] = useState<Array<{ if_descr: string; speed_bps?: number | null; utilization_pct?: number | null; errors?: number | null; error_delta?: number | null }>>([]);
 
   const loadOverview = useCallback(() => {
     if (!deviceId) return;
@@ -153,6 +155,14 @@ export default function DeviceDetail() {
       .then((res) => setOptics(res.data))
       .catch(() => setOptics([]));
     api
+      .get<Array<{ if_descr: string; status: string }>>(`/devices/${deviceId}/interfaces`)
+      .then((res) => setIfaceStatuses(res.data || []))
+      .catch(() => setIfaceStatuses([]));
+    api
+      .get<Array<{ if_descr: string; speed_bps?: number | null; utilization_pct?: number | null; errors?: number | null; error_delta?: number | null }>>(`/devices/${deviceId}/metrics/interfaces`)
+      .then((res) => setIfaceMetrics(res.data || []))
+      .catch(() => setIfaceMetrics([]));
+    api
       .get<MacEntry[]>(`/devices/${deviceId}/mac-table`, { params: { include_trunks: !hideTrunks } })
       .then((res) => setMacEntries(res.data))
       .catch(() => setMacEntries([]));
@@ -160,6 +170,10 @@ export default function DeviceDetail() {
       .get<{ advisories: DeviceAdvisory[] }>(`/devices/${deviceId}/advisories`)
       .then((res) => setAdvisories(res.data.advisories || []))
       .catch(() => setAdvisories([]));
+    api
+      .get<FhrpPoeResult>(`/devices/${deviceId}/fhrp-poe`)
+      .then((res) => setFhrpResult(res.data))
+      .catch(() => setFhrpResult(null));
   }, [deviceId, hours, hideTrunks, toast]);
 
   useEffect(() => {
@@ -529,6 +543,25 @@ export default function DeviceDetail() {
               </p>
             );
           }
+          const norm = (name: string) => name.trim().toLowerCase().replace(/\.\d+$/, "");
+          const statusMap = new Map<string, string>();
+          for (const s of ifaceStatuses) {
+            statusMap.set(s.if_descr.trim().toLowerCase(), s.status);
+            statusMap.set(norm(s.if_descr), s.status);
+          }
+          const metricMap = new Map<string, { speed_bps?: number | null; utilization_pct?: number | null; errors?: number | null; error_delta?: number | null }>();
+          for (const m of ifaceMetrics) {
+            metricMap.set(m.if_descr.trim().toLowerCase(), m);
+            metricMap.set(norm(m.if_descr), m);
+          }
+          const formatSpeed = (bps?: number | null) => {
+            if (!bps || bps <= 0) return "—";
+            if (bps >= 1_000_000_000) return `${Math.round((bps / 1_000_000_000) * 10) / 10}G`;
+            if (bps >= 1_000_000) return `${Math.round(bps / 1_000_000)}M`;
+            if (bps >= 1_000) return `${Math.round(bps / 1_000)}K`;
+            return `${bps} bps`;
+          };
+
           return (
             <div className="overflow-x-auto max-h-80 overflow-y-auto">
               <table className="w-full text-xs">
@@ -536,52 +569,101 @@ export default function DeviceDetail() {
                   <tr>
                     <th className="py-2.5 px-5">Interface</th>
                     <th className="py-2.5 px-4">Type</th>
-                    <th className="py-2.5 px-4">Rx Power (dBm)</th>
-                    <th className="py-2.5 px-4">Tx Power (dBm)</th>
-                    <th className="py-2.5 px-4">Temperature</th>
+                    {portTab === "optical" ? (
+                      <>
+                        <th className="py-2.5 px-4">Rx Power (dBm)</th>
+                        <th className="py-2.5 px-4">Tx Power (dBm)</th>
+                        <th className="py-2.5 px-4">Temperature</th>
+                      </>
+                    ) : (
+                      <>
+                        <th className="py-2.5 px-4">Link Status</th>
+                        <th className="py-2.5 px-4">Link Speed</th>
+                        <th className="py-2.5 px-4">Utilization</th>
+                        <th className="py-2.5 px-4">Errors</th>
+                      </>
+                    )}
                     <th className="py-2.5 px-5 text-right">State</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                  {rows.map((o, idx) => (
-                    <tr
-                      key={o.id || `${o.sensor_index}-${idx}`}
-                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="py-2.5 px-5 font-semibold text-navy dark:text-white">{o.interface_name}</td>
-                      <td className="py-2.5 px-4 font-sans">
-                        <span
-                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                            portTab === "optical"
-                              ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
-                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                          }`}
-                        >
-                          {portTab === "optical" ? "Optical / SFP" : "Copper / No DOM"}
-                        </span>
-                      </td>
-                      <td className={`py-2.5 px-4 ${o.rx_power_dbm != null && o.rx_power_dbm < -15 && o.rx_power_dbm !== 0 ? "text-red-600 font-bold" : ""}`}>
-                        {o.rx_power_dbm ?? "—"}
-                      </td>
-                      <td className="py-2.5 px-4">{o.tx_power_dbm ?? "—"}</td>
-                      <td className={`py-2.5 px-4 ${o.temperature_c != null && o.temperature_c >= 65 ? "text-amber-600 font-bold" : ""}`}>
-                        {o.temperature_c != null ? `${o.temperature_c}°C` : "—"}
-                      </td>
-                      <td className="py-2.5 px-5 text-right">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-sans font-bold uppercase ${
-                            o.status === "critical"
-                              ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
-                              : o.status === "warning"
-                                ? "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
-                                : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                          }`}
-                        >
-                          {o.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {rows.map((o, idx) => {
+                    const keyLow = o.interface_name.trim().toLowerCase();
+                    const linkStatus = statusMap.get(keyLow) ?? statusMap.get(norm(o.interface_name)) ?? null;
+                    const metric = metricMap.get(keyLow) ?? metricMap.get(norm(o.interface_name)) ?? null;
+                    const errCount = metric?.error_delta ?? metric?.errors ?? null;
+                    const utilPct = metric?.utilization_pct ?? null;
+                    const displayState =
+                      portTab === "normal" && linkStatus === "down"
+                        ? "down"
+                        : o.status;
+                    return (
+                      <tr
+                        key={o.id || `${o.sensor_index}-${idx}`}
+                        className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <td className="py-2.5 px-5 font-semibold text-navy dark:text-white">{o.interface_name}</td>
+                        <td className="py-2.5 px-4 font-sans">
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                              portTab === "optical"
+                                ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                            }`}
+                          >
+                            {portTab === "optical" ? "Optical / SFP" : "Copper / No DOM"}
+                          </span>
+                        </td>
+                        {portTab === "optical" ? (
+                          <>
+                            <td className={`py-2.5 px-4 ${o.rx_power_dbm != null && o.rx_power_dbm < -15 && o.rx_power_dbm !== 0 ? "text-red-600 font-bold" : ""}`}>
+                              {o.rx_power_dbm ?? "—"}
+                            </td>
+                            <td className="py-2.5 px-4">{o.tx_power_dbm ?? "—"}</td>
+                            <td className={`py-2.5 px-4 ${o.temperature_c != null && o.temperature_c >= 65 ? "text-amber-600 font-bold" : ""}`}>
+                              {o.temperature_c != null ? `${o.temperature_c}°C` : "—"}
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="py-2.5 px-4 font-sans">
+                              {linkStatus ? (
+                                <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                                  linkStatus === "up"
+                                    ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                    : "bg-red-50 text-red-700 dark:bg-red-950/50 dark:text-red-300"
+                                }`}>
+                                  {linkStatus}
+                                </span>
+                              ) : (
+                                "—"
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4">{formatSpeed(metric?.speed_bps)}</td>
+                            <td className={`py-2.5 px-4 ${utilPct != null && utilPct >= 80 ? "text-red-600 font-bold" : utilPct != null && utilPct >= 60 ? "text-amber-600 font-bold" : ""}`}>
+                              {utilPct != null ? `${utilPct.toFixed(1)}%` : "—"}
+                            </td>
+                            <td className={`py-2.5 px-4 ${errCount != null && errCount > 0 ? "text-amber-600 font-bold" : ""}`}>
+                              {errCount != null ? errCount : "—"}
+                            </td>
+                          </>
+                        )}
+                        <td className="py-2.5 px-5 text-right">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-sans font-bold uppercase ${
+                              displayState === "critical" || displayState === "down"
+                                ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                                : displayState === "warning"
+                                  ? "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                                  : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            }`}
+                          >
+                            {displayState}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -679,17 +761,53 @@ export default function DeviceDetail() {
                         <td className="py-2.5 px-4">{m.ip_address || "—"}</td>
                         <td className="py-2.5 px-4">{m.vlan_id ?? "—"}</td>
                         <td className="py-2.5 px-4 font-sans">
-                          <span
-                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                              !fhrpResult
-                                ? "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
-                                : poeSupported && !m.is_trunk
-                                  ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
-                                  : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
-                            }`}
-                          >
-                            {!fhrpResult ? "Check FHRP/PoE" : poeSupported && !m.is_trunk ? "PoE Capable" : "Non-PoE"}
-                          </span>
+                          {(() => {
+                            const ifLow = (m.interface_name || "").toLowerCase();
+                            const isFiberOrLag = /^(xe-|et-|te\d|sfp|qsfp|ae\d|po\d|port-channel|bond)/.test(ifLow);
+                            const isNonPoePort = m.is_trunk || isFiberOrLag || !poeSupported;
+                            const totalMw = (fhrpResult?.poe?.pses || []).reduce(
+                              (sum, p) => sum + (p.consumption_mw || 0),
+                              0
+                            );
+                            const poweredCount = fhrpResult?.poe?.powered_port_count ?? 0;
+
+                            if (isNonPoePort) {
+                              return (
+                                <span
+                                  title={
+                                    m.is_trunk
+                                      ? "Trunk port — PoE disabled/N/A"
+                                      : isFiberOrLag
+                                      ? "Fiber/high-speed/LAG interface — does not carry PoE"
+                                      : "Switch does not report PoE capability"
+                                  }
+                                  className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                                >
+                                  Non-PoE
+                                </span>
+                              );
+                            }
+
+                            if (poweredCount > 0 || totalMw > 0) {
+                              return (
+                                <span
+                                  title={`Switch PoE active: ${poweredCount} powered port(s), ${(totalMw / 1000).toFixed(1)}W total draw`}
+                                  className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                >
+                                  {totalMw > 0 ? `PoE · ${(totalMw / 1000).toFixed(1)}W` : "PoE · Active"}
+                                </span>
+                              );
+                            }
+
+                            return (
+                              <span
+                                title="Switch supports PoE; 0W currently drawn"
+                                className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                              >
+                                PoE · Idle (0W)
+                              </span>
+                            );
+                          })()}
                         </td>
                         {canOperate && (
                           <td className="py-2.5 px-5 text-right">

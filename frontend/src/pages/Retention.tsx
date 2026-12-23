@@ -411,42 +411,111 @@ export default function Retention() {
       <SavedPolicyReference policies={policies} destinations={destinations} />
 
       <div className={`${card} overflow-x-auto`}>
-        <table className="w-full text-xs min-w-[760px] text-slate-600 dark:text-slate-300">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-navy dark:text-white">Archive Run History</h2>
+          <span className="text-[11px] text-slate-400">
+            Local storage: <code className="font-mono">/app/data/archives</code>
+          </span>
+        </div>
+        <table className="w-full text-xs min-w-[860px] text-slate-600 dark:text-slate-300">
           <thead>
-            <tr className="text-left text-slate-400 uppercase">
-              {["Started", "Type", "Status", "Items", "Size", "Off-site", ""].map((h) => (
-                <th key={h} className="py-2 pr-3">{h}</th>
+            <tr className="text-left text-slate-400 uppercase text-[10px] tracking-wider">
+              {["Started", "Type", "Status", "Archive File & Storage", "Items", "Size", "Off-site", "Actions"].map((h) => (
+                <th key={h} className={`py-2 pr-3 ${h === "Actions" ? "text-right pr-0" : ""}`}>{h}</th>
               ))}
             </tr>
           </thead>
           <tbody>
             {jobs.length === 0 && (
-              <tr><td colSpan={7} className="py-6 text-center text-slate-400">No runs yet.</td></tr>
+              <tr><td colSpan={8} className="py-6 text-center text-slate-400">No runs yet.</td></tr>
             )}
-            {jobs.map((j) => (
-              <tr key={j.id} className="border-t border-slate-100 dark:border-slate-800">
-                <td className="py-2 pr-3 whitespace-nowrap">{fmtTime(j.started_at)}</td>
-                <td className="py-2 pr-3">{TITLES[j.kind]}</td>
-                <td className="py-2 pr-3" title={j.error_message ?? ""}>
-                  <span className={j.status === "failed" ? "text-red-600 font-semibold" : j.status === "completed" ? "text-emerald-600 font-semibold" : "text-blue-600 font-semibold"}>
-                    {j.status}
-                  </span>
-                </td>
-                <td className="py-2 pr-3">{j.item_count ?? "—"}</td>
-                <td className="py-2 pr-3">{fmtBytes(j.size_bytes)}</td>
-                <td className="py-2 pr-3" title={j.offsite_results?.map((r) => r.error).filter(Boolean).join("; ")}>
-                  {j.offsite_results ? `${j.offsite_results.filter((r) => r.status === "success").length}/${j.offsite_results.length}` : "—"}
-                </td>
-                <td className="py-2 text-right whitespace-nowrap">
-                  {j.downloadable && (
-                    <button className="text-brandblue font-semibold mr-3" onClick={() => download(j)}>Download</button>
-                  )}
-                  {j.status !== "running" && (
-                    <button className="text-red-500 font-semibold" onClick={() => remove(j)}>Delete</button>
-                  )}
-                </td>
-              </tr>
-            ))}
+            {jobs.map((j) => {
+              const offsiteOk = j.offsite_results ? j.offsite_results.filter((r) => r.status === "success").length : 0;
+              const offsiteTotal = j.offsite_results?.length ?? 0;
+              const isEmptyRun = j.status === "completed" && (j.item_count ?? 0) === 0 && !j.file_name;
+              return (
+                <tr key={j.id} className="border-t border-slate-100 dark:border-slate-800 align-middle">
+                  <td className="py-2.5 pr-3 whitespace-nowrap">
+                    <div className="font-medium text-slate-700 dark:text-slate-200">{fmtTime(j.started_at)}</div>
+                    <div className="text-[10px] text-slate-400">
+                      {j.triggered_by || "system"}
+                      {j.duration_seconds != null ? ` · ${j.duration_seconds}s` : ""}
+                    </div>
+                  </td>
+                  <td className="py-2.5 pr-3 whitespace-nowrap">
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                      j.kind === "device_metrics"
+                        ? "bg-sky-50 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300"
+                        : "bg-purple-50 text-purple-700 dark:bg-purple-950/50 dark:text-purple-300"
+                    }`}>
+                      {TITLES[j.kind]}
+                    </span>
+                  </td>
+                  <td className="py-2.5 pr-3 whitespace-nowrap" title={j.error_message ?? ""}>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                      j.status === "failed"
+                        ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                        : j.status === "completed"
+                        ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                        : "bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"
+                    }`}>
+                      {j.status}
+                    </span>
+                  </td>
+                  <td className="py-2.5 pr-3 max-w-[280px]">
+                    {j.file_name ? (
+                      <div className="min-w-0">
+                        <div className="font-mono text-[11px] font-semibold text-navy dark:text-white truncate" title={j.file_name}>
+                          {j.file_name}
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-400 truncate" title={j.storage_location || "/app/data/archives"}>
+                          {j.storage_location || "/app/data/archives"}
+                        </div>
+                      </div>
+                    ) : j.status === "failed" ? (
+                      <span className="text-[11px] text-red-600 dark:text-red-400 line-clamp-2" title={j.error_message || ""}>
+                        {j.error_message || "Archive failed before creating file"}
+                      </span>
+                    ) : isEmptyRun ? (
+                      <span className="text-[11px] text-slate-400 italic">No new data due in window</span>
+                    ) : (
+                      <span className="text-[11px] text-slate-400 italic">Pending…</span>
+                    )}
+                  </td>
+                  <td className="py-2.5 pr-3 font-mono">{j.item_count ?? 0}</td>
+                  <td className="py-2.5 pr-3 font-mono whitespace-nowrap">
+                    {j.size_bytes != null && j.size_bytes > 0
+                      ? fmtBytes(j.size_bytes)
+                      : isEmptyRun
+                      ? "0 B"
+                      : fmtBytes(j.size_bytes)}
+                  </td>
+                  <td className="py-2.5 pr-3 whitespace-nowrap" title={j.offsite_results?.map((r) => `${r.name}: ${r.status}${r.error ? ` (${r.error})` : ""}`).join("\n")}>
+                    {j.offsite_results && offsiteTotal > 0 ? (
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                        offsiteOk === offsiteTotal
+                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                          : "bg-red-50 text-red-700 dark:bg-red-950/50 dark:text-red-300"
+                      }`}>
+                        {offsiteOk}/{offsiteTotal} · {j.offsite_results.map((r) => r.name).join(", ")}
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        Local only
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-2.5 text-right whitespace-nowrap">
+                    {j.downloadable && (
+                      <button className="text-brandblue font-semibold mr-3 hover:underline" onClick={() => download(j)}>Download</button>
+                    )}
+                    {j.status !== "running" && (
+                      <button className="text-red-500 font-semibold hover:underline" onClick={() => remove(j)}>Delete</button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

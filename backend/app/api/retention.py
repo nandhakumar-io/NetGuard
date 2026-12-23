@@ -47,9 +47,13 @@ def _serialize_job(job: ArchiveJob) -> dict:
         "kind": job.kind,
         "status": job.status,
         "started_at": job.started_at,
+        "completed_at": job.completed_at,
+        "duration_seconds": job.duration_seconds,
+        "triggered_by": job.triggered_by,
         "item_count": job.item_count,
         "size_bytes": job.size_bytes,
         "file_name": archive.name if archive else None,
+        "storage_location": str(archive) if archive else None,
         "downloadable": bool(archive and archive.is_file()),
         "offsite_results": (
             retention_archive_service._load_offsite(job) if job.offsite_results else None

@@ -1168,39 +1168,148 @@ function DeviceInlineDetails({
             <div>
               <p className="text-xs text-slate-500 dark:text-slate-400">Connectivity</p>
               <div className="flex flex-wrap items-center gap-1 mt-1">
-                <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${device.supports_snmp ? "bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400" : "bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500"}`}>SNMP</span>
-                {canManage ? (
-                  <button
-                    onClick={async () => {
-                      try {
-                        const res = await api.patch<Device>(`/devices/${device.id}`, { supports_netconf: !device.supports_netconf, netconf_port: device.netconf_port || 830 });
-                        onDeviceUpdated(res.data);
-                      } catch {
-                        // ignore error
-                      }
-                    }}
-                    title={device.supports_netconf ? "Click to disable NETCONF" : "Click to enable NETCONF"}
-                    className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full cursor-pointer transition-colors hover:ring-2 hover:ring-brandblue/40 ${device.supports_netconf ? "bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400" : "bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500"}`}
-                  >NETCONF</button>
-                ) : (
-                  <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${device.supports_netconf ? "bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400" : "bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500"}`}>NETCONF</span>
-                )}
-                {canManage ? (
-                  <button
-                    onClick={async () => {
-                      try {
-                        const res = await api.patch<Device>(`/devices/${device.id}`, { supports_restconf: !device.supports_restconf });
-                        onDeviceUpdated(res.data);
-                      } catch {
-                        // ignore error
-                      }
-                    }}
-                    title={device.supports_restconf ? "Click to disable RESTCONF" : "Click to enable RESTCONF"}
-                    className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full cursor-pointer transition-colors hover:ring-2 hover:ring-brandblue/40 ${device.supports_restconf ? "bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400" : "bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500"}`}
-                  >RESTCONF</button>
-                ) : (
-                  <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${device.supports_restconf ? "bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400" : "bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500"}`}>RESTCONF</span>
-                )}
+                {(() => {
+                  const isOnline = device.status === "online";
+                  const snmpFailed = Boolean(
+                    device.supports_snmp &&
+                      (device.last_snmp_poll_error || (isOnline && !device.snmp_credentials_configured))
+                  );
+                  const sshFailed = Boolean(isOnline && !device.ssh_credentials_configured);
+                  const netconfFailed = Boolean(
+                    device.supports_netconf && isOnline && !device.ssh_credentials_configured
+                  );
+                  const restconfFailed = Boolean(
+                    device.supports_restconf && isOnline && !device.restconf_url
+                  );
+                  const badgeCls = (enabled: boolean, failed: boolean) =>
+                    !enabled
+                      ? "bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500"
+                      : failed
+                      ? "bg-red-100 dark:bg-red-900/50 text-red-700 dark:text-red-300 ring-1 ring-red-400/50"
+                      : "bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400";
+
+                  return (
+                    <>
+                      <span
+                        title={
+                          device.last_snmp_poll_error
+                            ? `SNMP failed: ${device.last_snmp_poll_error}`
+                            : snmpFailed
+                            ? "Device reachable, but SNMP credentials are missing"
+                            : device.supports_snmp
+                            ? "SNMP healthy"
+                            : "SNMP disabled"
+                        }
+                        className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${badgeCls(
+                          Boolean(device.supports_snmp),
+                          snmpFailed
+                        )}`}
+                      >
+                        SNMP
+                      </span>
+                      <span
+                        title={
+                          sshFailed
+                            ? "Device reachable, but SSH credentials are not configured"
+                            : "SSH configured"
+                        }
+                        className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${badgeCls(
+                          true,
+                          sshFailed
+                        )}`}
+                      >
+                        SSH
+                      </span>
+                      {canManage ? (
+                        <button
+                          onClick={async () => {
+                            try {
+                              const res = await api.patch<Device>(`/devices/${device.id}`, {
+                                supports_netconf: !device.supports_netconf,
+                                netconf_port: device.netconf_port || 830,
+                              });
+                              onDeviceUpdated(res.data);
+                            } catch {
+                              // ignore error
+                            }
+                          }}
+                          title={
+                            netconfFailed
+                              ? "Device reachable, but SSH/NETCONF credentials are missing (click to disable)"
+                              : device.supports_netconf
+                              ? "Click to disable NETCONF"
+                              : "Click to enable NETCONF"
+                          }
+                          className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full cursor-pointer transition-colors hover:ring-2 hover:ring-brandblue/40 ${badgeCls(
+                            Boolean(device.supports_netconf),
+                            netconfFailed
+                          )}`}
+                        >
+                          NETCONF
+                        </button>
+                      ) : (
+                        <span
+                          title={
+                            netconfFailed
+                              ? "Device reachable, but SSH/NETCONF credentials are missing"
+                              : device.supports_netconf
+                              ? "NETCONF enabled"
+                              : "NETCONF disabled"
+                          }
+                          className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${badgeCls(
+                            Boolean(device.supports_netconf),
+                            netconfFailed
+                          )}`}
+                        >
+                          NETCONF
+                        </span>
+                      )}
+                      {canManage ? (
+                        <button
+                          onClick={async () => {
+                            try {
+                              const res = await api.patch<Device>(`/devices/${device.id}`, {
+                                supports_restconf: !device.supports_restconf,
+                              });
+                              onDeviceUpdated(res.data);
+                            } catch {
+                              // ignore error
+                            }
+                          }}
+                          title={
+                            restconfFailed
+                              ? "Device reachable, but RESTCONF URL is missing (click to disable)"
+                              : device.supports_restconf
+                              ? "Click to disable RESTCONF"
+                              : "Click to enable RESTCONF"
+                          }
+                          className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full cursor-pointer transition-colors hover:ring-2 hover:ring-brandblue/40 ${badgeCls(
+                            Boolean(device.supports_restconf),
+                            restconfFailed
+                          )}`}
+                        >
+                          RESTCONF
+                        </button>
+                      ) : (
+                        <span
+                          title={
+                            restconfFailed
+                              ? "Device reachable, but RESTCONF URL is missing"
+                              : device.supports_restconf
+                              ? "RESTCONF enabled"
+                              : "RESTCONF disabled"
+                          }
+                          className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${badgeCls(
+                            Boolean(device.supports_restconf),
+                            restconfFailed
+                          )}`}
+                        >
+                          RESTCONF
+                        </span>
+                      )}
+                    </>
+                  );
+                })()}
                 {canManage && (
                   <button
                     onClick={() => setShowSnmpCredsModal(true)}
