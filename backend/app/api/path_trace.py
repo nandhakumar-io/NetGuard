@@ -48,6 +48,7 @@ def create_path_trace(
         target_input=target_input,
         target_device_id=body.target_device_id,
         requested_by=getattr(current_user, "email", None),
+        resolve_hostnames=body.resolve_hostnames,
     )
     return _to_read(db, trace)
 

@@ -8,6 +8,7 @@ import { useToast, errorMessage } from "../lib/toast";
 import { useConfirm } from "../lib/confirm";
 import SavedViews from "../components/SavedViews";
 import PasswordInput from "../components/PasswordInput";
+import NetworkLoader from "../components/NetworkLoader";
 
 const SEVERITY_CONFIG = {
   critical: { color: "text-riskcrit", bg: "bg-riskcrit", bgLight: "bg-red-50", border: "border-riskcrit/20", icon: "🚨", label: "Critical" },
@@ -1287,9 +1288,8 @@ export default function AlertCenter() {
               </div>
             )}
             {loading ? (
-              <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-12 text-center">
-                <div className="inline-block w-6 h-6 border-2 border-brandblue/30 border-t-brandblue rounded-full animate-spin" />
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-3">Loading alerts…</p>
+              <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-12">
+                <NetworkLoader size="md" label="Loading alerts…" sublabel="Correlating active network events" />
               </div>
             ) : alerts.length === 0 ? (
               <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-12 text-center">

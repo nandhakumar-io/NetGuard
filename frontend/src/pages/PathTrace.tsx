@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { Device, HopStatus, PathTrace } from "../lib/types";
+import NetworkLoader from "../components/NetworkLoader";
 
 const HOP_STATUS_CONFIG: Record<HopStatus, { label: string; color: string; bg: string; dot: string }> = {
   ok: { label: "OK", color: "text-risklow", bg: "bg-green-50", dot: "bg-risklow" },
@@ -39,6 +40,7 @@ export default function PathTracePage() {
   const [sourceId, setSourceId] = useState("");
   const [targetDeviceId, setTargetDeviceId] = useState("");
   const [targetInput, setTargetInput] = useState("");
+  const [resolveHostnames, setResolveHostnames] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -79,7 +81,10 @@ export default function PathTracePage() {
     setError(null);
     setRunning(true);
     try {
-      const body: Record<string, string> = { source_device_id: sourceId };
+      const body: Record<string, string | boolean> = {
+        source_device_id: sourceId,
+        resolve_hostnames: resolveHostnames,
+      };
       if (targetDeviceId) body.target_device_id = targetDeviceId;
       if (targetInput.trim()) body.target_input = targetInput.trim();
       const res = await api.post<PathTrace>("/path-trace", body);
@@ -164,7 +169,7 @@ export default function PathTracePage() {
 
         {error && <p className="text-sm text-riskcrit mt-3">{error}</p>}
 
-        <div className="mt-4">
+        <div className="mt-4 flex items-center gap-4 flex-wrap">
           <button
             onClick={runTrace}
             disabled={running}
@@ -172,6 +177,16 @@ export default function PathTracePage() {
           >
             {running ? "Tracing…" : "Run Trace"}
           </button>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={resolveHostnames}
+              onChange={(e) => setResolveHostnames(e.target.checked)}
+              className="rounded border-slate-300 dark:border-slate-600 text-brandblue focus:ring-brandblue/40"
+            />
+            <span className="font-medium">Resolve hostnames (DNS)</span>
+            <span className="text-[11px] text-slate-400">(slower · extra lookup per hop)</span>
+          </label>
         </div>
       </div>
 
@@ -183,7 +198,9 @@ export default function PathTracePage() {
           </h2>
           <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm divide-y divide-slate-100 dark:divide-slate-700 max-h-[560px] overflow-y-auto">
             {historyLoading ? (
-              <div className="p-6 text-center text-sm text-slate-400">Loading…</div>
+              <div className="py-10">
+                <NetworkLoader size="sm" label="Loading traces…" />
+              </div>
             ) : history.length === 0 ? (
               <div className="p-6 text-center text-sm text-slate-400">No traces yet.</div>
             ) : (
@@ -218,7 +235,15 @@ export default function PathTracePage() {
 
         {/* Selected trace detail */}
         <div className="lg:col-span-2">
-          {!selected ? (
+          {running ? (
+            <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 py-20 px-6">
+              <NetworkLoader
+                size="lg"
+                label="Tracing route across network…"
+                sublabel={resolveHostnames ? "Running live MTR probes + reverse DNS lookups" : "Running live MTR probes"}
+              />
+            </div>
+          ) : !selected ? (
             <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-12 text-center">
               <div className="text-5xl mb-4">🛰️</div>
               <h3 className="text-lg font-semibold text-navy dark:text-white">No trace selected</h3>

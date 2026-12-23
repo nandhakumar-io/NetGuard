@@ -17,6 +17,7 @@ import {
 import { api } from "../lib/api";
 import { DashboardSummary, Alert, DeviceGroup, Device, FleetAvailabilitySummary, UnstableDevice, DashboardPreferenceResponse, DashboardLayoutEntry, DashboardWidgetInfo, DashboardThresholds, MetricThreshold, TimelineEvent } from "../lib/types";
 import Sparkline from "../components/Sparkline";
+import NetworkLoader from "../components/NetworkLoader";
 import DashboardCustomizePanel from "../components/DashboardCustomizePanel"; // Trigger HMR
 import { useAuth } from "../lib/auth";
 
@@ -545,7 +546,9 @@ export default function Dashboard() {
 
   if (loading && !summary) {
     return (
-      <div className="flex items-center justify-center h-96 text-slate-400 text-sm">Loading dashboard…</div>
+      <div className="flex items-center justify-center h-96">
+        <NetworkLoader size="lg" label="Loading dashboard…" sublabel="Syncing live telemetry & device health" />
+      </div>
     );
   }
 
@@ -929,8 +932,8 @@ export default function Dashboard() {
                   Choose a start and end date/time, then select View range.
                 </div>
               ) : historyLoading && deviceHistory.length === 0 ? (
-                <div className="h-60 flex items-center justify-center text-sm text-slate-400">
-                  Loading metrics for {selectedDevice?.hostname || "device"}…
+                <div className="h-60 flex items-center justify-center">
+                  <NetworkLoader size="md" label={`Loading metrics for ${selectedDevice?.hostname || "device"}…`} />
                 </div>
               ) : deviceHistory.length === 0 ? (
                 <div className="h-60 flex items-center justify-center text-sm text-slate-400">
@@ -1298,7 +1301,9 @@ export default function Dashboard() {
                 <span className="text-[11px] text-slate-300 dark:text-slate-500">last 24h</span>
               </div>
               {availability === null ? (
-                <div className="h-24 flex items-center justify-center text-sm text-slate-400">Loading…</div>
+                <div className="h-24 flex items-center justify-center">
+                  <NetworkLoader size="sm" label="Loading availability…" />
+                </div>
               ) : availability.fleet_availability_pct === null ? (
                 <p className="text-sm text-slate-400 italic py-6 text-center">
                   Not enough status history yet — availability builds up as devices are polled/pinged over time.

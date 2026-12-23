@@ -52,3 +52,6 @@ class PathTraceRequest(BaseModel):
     # hostname/IP the operator typed -- at least one must resolve.
     target_device_id: uuid.UUID | None = None
     target_input: str | None = None
+    # Optional reverse DNS lookup per hop (off by default because PTR lookups
+    # add latency and extra DNS traffic).
+    resolve_hostnames: bool = False

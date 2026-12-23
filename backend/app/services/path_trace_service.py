@@ -456,6 +456,48 @@ def _l3_routing_trace(db: Session, source_device: Device, target_ip: str, device
     return hops if len(hops) > 1 else None
 
 
+def _reverse_dns_one(ip: str) -> str | None:
+    try:
+        host, _, _ = socket.gethostbyaddr(ip)
+        return host.rstrip(".") if host and host != ip else None
+    except OSError:
+        return None
+
+
+def _reverse_dns_map(ips: list[str], timeout: float = 3.0) -> dict[str, str]:
+    """Best-effort parallel PTR lookup for unique hop IPs. Kept separate from
+    `mtr` so `mtr` itself continues to run with `-n` and never blocks.
+    Uses a non-blocking shutdown on timeout so slow DNS never stalls the API
+    or mutates the process-global socket timeout."""
+    unique_ips: list[str] = []
+    seen: set[str] = set()
+    for ip in ips:
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        unique_ips.append(ip)
+    if not unique_ips:
+        return {}
+    resolved: dict[str, str] = {}
+    pool = ThreadPoolExecutor(max_workers=min(8, len(unique_ips)), thread_name_prefix="trace-rdns")
+    try:
+        futures = {pool.submit(_reverse_dns_one, ip): ip for ip in unique_ips}
+        try:
+            for fut in as_completed(futures, timeout=timeout):
+                ip = futures[fut]
+                try:
+                    host = fut.result()
+                    if host:
+                        resolved[ip] = host
+                except Exception:  # noqa: BLE001
+                    continue
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return resolved
+
+
 # --- Entry point -----------------------------------------------------------
 
 
@@ -466,6 +508,7 @@ def run_trace(
     target_input: str,
     target_device_id: uuid.UUID | None,
     requested_by: str | None,
+    resolve_hostnames: bool = False,
 ) -> PathTrace:
     """Runs one path trace and persists the full result (PathTrace +
     ordered PathHop rows). `target_input` is whatever the operator typed
@@ -533,6 +576,15 @@ def run_trace(
         else:
             raw_hops = _topology_trace(db, source_device, target_device, target_ip)
 
+    rdns_map: dict[str, str] = {}
+    if resolve_hostnames:
+        ips_to_resolve = [
+            h["ip_address"]
+            for h in raw_hops
+            if h.get("ip_address") and not h.get("hostname") and h["ip_address"] not in device_by_ip
+        ]
+        rdns_map = _reverse_dns_map(ips_to_resolve)
+
     hop_rows: list[PathHop] = []
     reached_target = False
     for h in raw_hops:
@@ -562,7 +614,7 @@ def run_trace(
             PathHop(
                 hop_index=h["hop_index"],
                 ip_address=ip,
-                hostname=h.get("hostname") or (device.hostname if device else None),
+                hostname=h.get("hostname") or (device.hostname if device else None) or (rdns_map.get(ip) if ip else None),
                 device_id=device.id if device else None,
                 rtt_ms=rtt_ms,
                 packet_loss_pct=loss_pct,

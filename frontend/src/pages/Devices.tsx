@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import SavedViews from "../components/SavedViews";
 import ExcelImportModal from "../components/ExcelImportModal";
+import NetworkLoader from "../components/NetworkLoader";
 import {
   Device,
   Snapshot,
@@ -4927,9 +4928,8 @@ export default function Devices() {
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
             {initialLoading && (
               <tr>
-                <td colSpan={canManage ? 12 : 10} className="text-center text-slate-500 dark:text-slate-400 py-12">
-                   <div className="inline-block w-5 h-5 border-2 border-slate-200 dark:border-slate-700 border-t-brandblue rounded-full animate-spin mb-2" />
-                   <p>Loading devices…</p>
+                <td colSpan={canManage ? 12 : 10} className="py-12">
+                  <NetworkLoader size="md" label="Loading devices…" sublabel="Fetching inventory & live reachability" />
                 </td>
               </tr>
             )}
